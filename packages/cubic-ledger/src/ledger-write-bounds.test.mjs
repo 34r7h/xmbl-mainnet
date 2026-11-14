@@ -197,14 +197,21 @@ test('a rebuild that throws does not leave pool persistence switched off', async
   const dir = tmp('throw');
   try {
     const led = await boot(dir, { consensusV2: true });
-    const seal = led._sealReadyFaces;
-    led._sealReadyFaces = async () => { throw new Error('seal failed (test)'); };
+    const seal = led._sealReadyFacesNow;
+    led._sealReadyFacesNow = async () => { throw new Error('seal failed (test)'); };
     await assert.rejects(led.rebuildFromAnchors(rows('th', 20)), /seal failed/);
-    led._sealReadyFaces = seal;
+    led._sealReadyFacesNow = seal;
     const tx = anchorTx('after-throw');
     const r = await led.addTransaction(tx);
     assert.ok(r.id);
     assert.ok((await poolKeysOnDisk(led.db)).has(r.id), 'a block pooled after the failed rebuild is persisted');
+    // v0.1.31: the rebuild runs under the seal lock; a throw inside it must release the lock, or every later seal,
+    // append and rebuild waits forever.
+    const again = await Promise.race([
+      led.rebuildFromAnchors(rows('th2', 20)).then(() => 'done'),
+      new Promise(res => setTimeout(() => res('wedged'), 10000))
+    ]);
+    assert.strictEqual(again, 'done', 'a rebuild after the failed one runs to completion');
     await led.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

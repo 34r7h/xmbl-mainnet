@@ -154,6 +154,27 @@ export class CubeSyncManager {
 
   // ADOPT — append-only, content-keyed, and deliberately does NOT touch the recursion counter or the mempool.
   async adopt(verified, payload) {
+    // v0.1.31: a ledger that adopts for itself does it under its seal lock, in one batch, and keeps its in-memory
+    // view and persisted pool in step with the rows. The raw path below stays for a ledger without it.
+    if (typeof this.ledger.adoptCube === 'function') {
+      try {
+        const plan = await this.ledger.adoptCube(async () => {
+          const have = new Set((await this.localCubes()).map(c => c.id));
+          return planAdoption(verified, payload, {
+            haveCubeIds: have,
+            membershipPool: this.ledger.getMembershipPool ? this.ledger.getMembershipPool() : [],
+            nextSeq: have.size,
+          });
+        });
+        if (!plan) return false;
+        this.stats.adopted++;
+        console.log(`[XCS-SYNC] ADOPTED cube ${plan.cubeRecord.id} (${plan.blocks.length} blocks, ${plan.evictFromPool.length} evicted from pool)`);
+        return true;
+      } catch (e) {
+        console.warn(`[XCS-SYNC] adopt failed for ${verified.id}: ${e.message}`);
+        return false;
+      }
+    }
     const have = new Set((await this.localCubes()).map(c => c.id));
     const plan = planAdoption(verified, payload, {
       haveCubeIds: have,
