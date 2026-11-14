@@ -24,6 +24,10 @@ const PER_FILE_TIMEOUT_MS = 600_000;
 // gate unless a suite turns it on for its own nodes (canonical-self-feed.test.mjs points it at a local feed).
 if (process.env.XMBL_SELF_FEED_MS === undefined) process.env.XMBL_SELF_FEED_MS = '0';
 
+// A node a suite starts does not announce itself or listen on mDNS (@xmbl/networking mdnsEnabled): on a machine that
+// runs a live node, LAN discovery joins the suite's nodes to the live mesh. A suite that needs a second node dials it.
+if (process.env.XMBL_MDNS === undefined) process.env.XMBL_MDNS = '0';
+
 function findTests(dir) {
   const out = [];
   let entries;

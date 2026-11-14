@@ -46,6 +46,16 @@ function wssHttpPathWebSockets(init) {
 
 export { isPublicMultiaddr } from './addr.js';
 
+// mDNS ON OR OFF. mDNS is LAN multicast, and every node on the segment answers it, so a node a test starts on a
+// machine that also runs a live node finds that live node and joins its mesh: the test's peers, gossip and seals
+// reach the live chain. `mdns: false` (or true) in the options decides for one node. With no option,
+// XMBL_MDNS=0 turns it off for every node in the process; scripts/run-node-tests.mjs sets it for every suite.
+// Any other value, or none, keeps it on, as before.
+export function mdnsEnabled(options = {}, env = process.env) {
+  if (options.mdns !== undefined) return options.mdns !== false;
+  return env.XMBL_MDNS !== '0';
+}
+
 export class XNNode extends EventEmitter {
   constructor(options = {}) {
     super();
@@ -137,6 +147,8 @@ export class XNNode extends EventEmitter {
       services.relay = circuitRelayServer({ reservations: { maxReservations: Infinity, defaultDurationLimit: 10 * 60 * 1000 } });
       console.log(`[xn] circuit-relay SERVER enabled (${process.env.XMBL_RELAY_SERVER === '1' ? 'forced by XMBL_RELAY_SERVER=1' : `self-elected: public address ${publicAddrs[0]}`})`);
     }
+    this.mdns = mdnsEnabled(this.options);
+    if (!this.mdns) console.log(`[xn] mDNS off (${this.options.mdns === false ? 'mdns: false' : 'XMBL_MDNS=0'}): no LAN discovery`);
     const libp2pOptions = {
       addresses: {
         listen,
@@ -154,8 +166,9 @@ export class XNNode extends EventEmitter {
       streamMuxers: [yamux()],
       // mdns() stays: LAN discovery is not the bug, being LAN-ONLY was. The WAN half is services.dht,
       // which libp2p registers as a discovery source through the peer-discovery symbol it exposes.
-      // `mdns: false` exists for tests that must prove a peer was reached over the WAN paths and not the LAN.
-      peerDiscovery: this.options.mdns === false ? [] : [mdns()],
+      // `mdns: false` exists for tests that must prove a peer was reached over the WAN paths and not the LAN, and
+      // XMBL_MDNS=0 for every node a test suite starts (mdnsEnabled above).
+      peerDiscovery: this.mdns ? [mdns()] : [],
       services,
     };
     // A5f: use the persisted node key when provided so peer_id is STABLE across
