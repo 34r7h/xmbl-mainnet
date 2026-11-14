@@ -292,11 +292,12 @@ export async function restoreCanonCursor(core) {
   return { restored: true, reason: 'seal log replayed and canonical key set matches', cursor: cursorView(core.canonCursor) };
 }
 
+// The limit's timer is cleared the moment the call settles. Left pending it held a closure over the call for the
+// whole limit after every answered op, and kept a process that had nothing else to do alive until it fired.
 function withTimeout(promise, ms, label) {
-  return Promise.race([
-    promise,
-    new Promise((_, reject) => setTimeout(() => reject(new Error(`${label} timed out`)), ms)),
-  ]);
+  let timer = null;
+  const limit = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${label} timed out`)), ms); });
+  return Promise.race([promise, limit]).finally(() => clearTimeout(timer));
 }
 
 /**

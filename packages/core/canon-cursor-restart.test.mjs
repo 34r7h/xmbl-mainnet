@@ -204,9 +204,4 @@ test('fail closed: a damaged seal log or canon key set restores no cursor and de
   await shut(D);
 });
 
-// withTimeout in the control socket leaves its timer pending for the op's full limit (180 s for a rebuild), which
-// keeps this process alive after the last test; exit once the reporter has written.
-test.after(() => {
-  for (const d of dirs) rmSync(d, { recursive: true, force: true });
-  setTimeout(() => process.exit(), 500);
-});
+test.after(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
