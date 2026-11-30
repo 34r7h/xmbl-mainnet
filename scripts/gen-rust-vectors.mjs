@@ -24,6 +24,9 @@ import { calculateDigitalRoot, calculateDigitalRootFromHash } from '../packages/
 import { micromine, verifyMicromine, oidOf, type6TxBody, type7PointerBody } from '../packages/cubic-ledger/src/micromine.js';
 import { place, placeLevel, normalizeTimestamp, slotOf, merkleRoot, faceRootOf, cubeIdOf, cubeRootOf, memberKey } from '../packages/cubic-ledger/src/deterministic-placement.js';
 import { listModules, enableModule, disableModule, checkModules, XMBL_MODULES } from '../packages/core/modules.js';
+import { candidatePrefix, setHash, decideRound } from '../packages/consensus/src/seal-agreement.js';
+import { SealRoundManager } from '../packages/consensus/src/seal-round.js';
+import { LeaderElection } from '../packages/consensus/src/leader-election.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const CHECK = process.argv.includes('--check');
@@ -227,6 +230,142 @@ const put = (crate, name, obj) => {
   const nine = Array.from({ length: 9 }, (_, i) => hex(sha(`f|${i}`))), three = nine.slice(0, 3);
   put('xmbl-cubic-ledger', 'deterministic_placement', { cases, level2, ts, slots, merkle,
     face: [nine, faceRootOf(nine)], cube: [three, cubeIdOf(three), cubeRootOf(three)] });
+}
+
+// ── consensus: seal agreement (pure policy) ──
+{
+  const item = (id) => ({ id, key: hex(sha(`item|${id}`)) });
+  const prefix = [];
+  for (const n of [0, 1, 2, 3, 8, 9, 10, 17, 18, 27, 30]) for (const [chunk, maxChunks] of [[9, 1], [3, 1], [3, 2], [3, 0], [2, 5], [9, 3]]) {
+    const items = Array.from({ length: n }, (_, i) => item(`p${n}|${i}`));
+    prefix.push({ n, chunk, maxChunks, ids: candidatePrefix(items, (x) => x.key, chunk, maxChunks).map((x) => x.id) });
+  }
+  // duplicate keys keep input order (stable sort)
+  const dup = ['d0', 'd1', 'd2', 'd3'].map((id, i) => ({ id, key: i % 2 ? 'bb' : 'aa' }));
+  const dupIds = candidatePrefix(dup, (x) => x.key, 2, 2).map((x) => x.id);
+  const sets = [0, 1, 2, 9].map((n) => { const ks = Array.from({ length: n }, (_, i) => hex(sha(`sh|${n}|${i}`))); return [ks, setHash(ks.map((k) => ({ k })), (x) => x.k)]; });
+  const rnd = stream('decide', 4096); let ri = 0; const r = (m) => rnd[ri++ % rnd.length] % m;
+  const H = ['h0', 'h1', 'h2', 'h3'];
+  const prop = (nodeId) => { const t = r(6); return { nodeId, setHash: t === 5 ? null : H[t % 4], memberIds: r(4) === 0 ? null : [`m${r(9)}`, `m${r(9)}`] }; };
+  const decide = [];
+  for (let c = 0; c < 400; c++) {
+    const mt = r(5);
+    const mine = mt === 0 ? null : mt === 1 ? { setHash: null, memberIds: ['x'] } : { setHash: H[r(4)], memberIds: [`m${r(9)}`] };
+    const peers = Array.from({ length: r(7) }, (_, i) => prop(`n${i}`));
+    const quorum = r(5);
+    decide.push({ mine, peers, quorum, out: decideRound(mine, peers, quorum) });
+  }
+  put('xmbl-consensus', 'seal_agreement', { prefix, dup: { keys: dup.map((x) => [x.id, x.key]), ids: dupIds }, sets, decide });
+}
+
+// ── consensus: seal round (stateful orchestrator, driven over a scripted in-memory bus) ──
+{
+  if (process.env.XPC_SEAL_DONE_REBROADCAST) throw new Error('unset XPC_SEAL_DONE_REBROADCAST: the vectors pin the default (3)');
+  const item = (id) => ({ id, key: hex(sha(`item|${id}`)) });
+  const run = async (sc) => {
+    let quorum = sc.quorum, partition = null, emitted = [];
+    const queue = [], seen = new Set(), nodes = new Map();
+    const sameSide = (a, b) => !partition || partition.some((g) => g.includes(a) && g.includes(b));
+    for (const [id, ids] of Object.entries(sc.pools)) {
+      const items = ids.map(item), st = { items, sealed: [] };
+      const drop = (set) => { for (const it of set) { const i = items.findIndex((p) => p.id === it.id); if (i >= 0) items.splice(i, 1); } };
+      st.mgr = new SealRoundManager({
+        getItems: () => items, keyFn: (x) => x.key, memberId: (x) => x.id, chunkSize: sc.chunk, quorum: () => quorum,
+        broadcast: (msg) => { emitted.push([id, msg.setHash, msg.memberIds]); queue.push({ from: id, msg }); },
+        sealSet: (set) => { drop(set); st.sealed.push(['seal', set.map((x) => x.id)]); },
+        adoptSet: async (h, memberIds) => {
+          const set = memberIds.map((m) => items.find((p) => p.id === m)).filter(Boolean);
+          if (set.length < memberIds.length) return false;
+          drop(set); st.sealed.push(['adopt', set.map((x) => x.id)]); return true;
+        },
+      });
+      nodes.set(id, st);
+    }
+    const trace = [];
+    for (const op of sc.ops) {
+      emitted = []; let result = null;
+      if (op.tick) result = await nodes.get(op.tick).mgr.tick();
+      else if (op.drain) {
+        while (queue.length) {
+          const { from, msg } = queue.shift();
+          for (const [id, st] of nodes) {
+            if (id === from || !sameSide(from, id)) continue;
+            const k = `${from}>${id}:${msg.setHash}`;
+            if (seen.has(k)) continue;
+            seen.add(k);
+            st.mgr.onPeerProposal({ nodeId: from, setHash: msg.setHash, memberIds: msg.memberIds });
+          }
+        }
+      } else if (op.inject) nodes.get(op.inject.to).mgr.onPeerProposal(op.inject.p);
+      else if (op.add) nodes.get(op.add.to).items.push(...op.add.ids.map(item));
+      else if (op.quorum !== undefined) quorum = op.quorum;
+      else if (op.partition) partition = op.partition;
+      else if (op.heal) partition = null;
+      trace.push({ result, emitted });
+    }
+    return { ...sc, trace, final: Object.fromEntries([...nodes].map(([id, st]) => [id, { sealed: st.sealed, left: st.items.map((x) => x.id), done: st.mgr._doneOrder.length, vouching: st.mgr._doneMembers.size }])) };
+  };
+  const ids = (p, n) => Array.from({ length: n }, (_, i) => `${p}${i}`);
+  const rounds = (who, n) => Array.from({ length: n }, () => [...who.map((t) => ({ tick: t })), { drain: true }]).flat();
+  const scenarios = [];
+  const all30 = ids('i', 30);
+  scenarios.push({ name: 'three honest converge over 15 rounds (vouching window capped)', chunk: 2, quorum: 2,
+    pools: { a: all30, b: [...all30].reverse(), c: all30 }, ops: rounds(['a', 'b', 'c'], 40) });
+  const six = ids('j', 6);
+  const lowest = [...six].sort((x, y) => (item(x).key < item(y).key ? -1 : 1))[0];   // c lacks the lowest-key member → its candidate differs
+  scenarios.push({ name: 'minority adopts; withheld member stalls until delivered', chunk: 2, quorum: 2,
+    pools: { a: six, b: six, c: [...six.filter((x) => x !== lowest), 'jx'] },
+    ops: [...rounds(['a', 'b', 'c'], 2), { add: { to: 'c', ids: [lowest] } }, ...rounds(['c', 'a', 'b'], 4)] });
+  scenarios.push({ name: 'full partition stalls, heal converges', chunk: 2, quorum: 2,
+    pools: { a: six, b: six, c: six }, ops: [{ partition: [['a'], ['b'], ['c']] }, ...rounds(['a', 'b', 'c'], 2), { heal: true }, ...rounds(['a', 'b', 'c'], 4)] });
+  const ev = item('evil'), ev2 = item('evil2');
+  scenarios.push({ name: 'byzantine injector cannot carry a set alone; lagging peer is vouched for', chunk: 2, quorum: 2,
+    pools: { a: six, b: six },
+    ops: [{ inject: { to: 'a', p: { nodeId: 'z', setHash: setHash([ev], (x) => x.key), memberIds: ['evil'] } } },
+      { inject: { to: 'b', p: { nodeId: 'z', setHash: setHash([ev2], (x) => x.key), memberIds: ['evil2'] } } },
+      { inject: { to: 'a', p: { nodeId: 'z', setHash: null, memberIds: [] } } },
+      { inject: { to: 'a', p: { nodeId: '', setHash: 'x', memberIds: [] } } },
+      { tick: 'a' }, { tick: 'b' }, { drain: true }, { tick: 'a' }, { tick: 'a' }, { drain: true }, { tick: 'b' }, { drain: true },
+      { quorum: 3 }, ...rounds(['a', 'b'], 2), { quorum: 1 }, ...rounds(['b', 'a'], 3)] });
+  scenarios.push({ name: 'idle below one chunk still re-announces resolved sets', chunk: 3, quorum: 1,
+    pools: { a: ids('k', 4) }, ops: [{ tick: 'a' }, { tick: 'a' }, { tick: 'a' }, { inject: { to: 'a', p: { nodeId: 'q', setHash: 'unknown', memberIds: null } } }, { tick: 'a' }] });
+  const out = [];
+  for (const sc of scenarios) out.push(await run(sc));
+  put('xmbl-consensus', 'seal_round', { doneRebroadcast: 3, scenarios: out });
+}
+
+// ── consensus: leader election (Date.now stubbed: the Rust API takes `now` explicitly) ──
+{
+  const realNow = Date.now; let clock = 1_700_000_000_000; Date.now = () => clock;
+  try {
+    const rnd = stream('leader', 8192); let ri = 0; const r = (m) => rnd[ri++ % rnd.length] % m;
+    const e = new LeaderElection();
+    const start = clock, ops = [];
+    for (let i = 0; i < 600; i++) {
+      const k = r(20);
+      clock += k === 0 ? 61_000 + r(5) * 1000 : k === 1 ? 4 * 3600_000 : k === 2 ? 60_000 : r(25) * 1000;
+      const t = clock - start, kind = r(10);
+      if (kind < 6) {
+        const n = r(9), rt = r(5) === 0 ? null : r(4) === 0 ? 0 : r(300) + r(7) / 8;
+        const nodeId = `node-${n}`, ip = `10.0.0.${n % 7}`;
+        e.recordPulse(nodeId, ip, rt);
+        ops.push({ t, op: 'pulse', nodeId, ip, rt });
+      } else if (kind === 6) { const count = r(5); ops.push({ t, op: 'elect', count, out: e.electLeaders(count) }); }
+      else if (kind === 7) { const count = r(5); ops.push({ t, op: 'force', count, out: e.forceElection(count) }); }
+      else if (kind === 8) { const nodeId = `node-${r(11)}`; const u = e.getUptime(nodeId); ops.push({ t, op: 'uptime', nodeId, out: u && { t: u.timestamp - start, count: u.count, avg: u.avgResponseTime } }); }
+      else ops.push({ t, op: 'next', out: e.getTimeUntilNextElection(), leaders: e.getCurrentLeaders() });
+    }
+    // exact boundaries: a pulse exactly `timeout` after the last still counts, 1 ms later resets; rotation at exactly 4 h
+    const at = (dt) => { clock += dt; return clock - start; };
+    const pulse = (dt, rt) => { const t = at(dt); e.recordPulse('edge', '10.9.9.9', rt); ops.push({ t, op: 'pulse', nodeId: 'edge', ip: '10.9.9.9', rt }); };
+    const look = () => { const u = e.getUptime('edge'); ops.push({ t: clock - start, op: 'uptime', nodeId: 'edge', out: { t: u.timestamp - start, count: u.count, avg: u.avgResponseTime } }); };
+    pulse(1000, 10); pulse(60_000, 20); look(); pulse(60_001, 30); look(); pulse(59_999, null); look();
+    { const t = at(0); ops.push({ t, op: 'force', count: 2, out: e.forceElection(2) }); }
+    pulse(1, 0); pulse(1, 0);
+    for (const dt of [4 * 3600_000 - 1 - 2, 1]) {   // since the forced election: exactly 4 h - 1 ms, then exactly 4 h
+      const t = at(dt); ops.push({ t, op: 'next', out: e.getTimeUntilNextElection(), leaders: e.getCurrentLeaders() }); ops.push({ t, op: 'elect', count: 3, out: e.electLeaders(3) }); }
+    put('xmbl-consensus', 'leader_election', { start, ops });
+  } finally { Date.now = realNow; }
 }
 
 // ── identity: SEV-SNP (openssl-minted chain; regenerated only when absent or --snp) ──

@@ -33,6 +33,9 @@ not the test.
 | cubic-ledger `micromine-memo.test` (answers) | `micromine` (no memo: every call searches) | the memo's contract is "same answer as an unmemoised search"; Rust IS the unmemoised search and matches the JS answers |
 | cubic-ledger `deterministic-placement.test` | `xmbl_cubic_ledger::deterministic_placement` | faces, cubes, placements, pending, unplaceable for 0-500 blocks; reversed input identical; level-2 from 109 cubes; timestamp / slot / merkle / face / cube primitives |
 | identity `attestation.test` (SEV-SNP) | `xmbl_identity::snp` | REPORT_DATA binding, parser, every non-chain verdict reason-for-reason, policy edges, opening a JS-sealed key |
+| consensus `seal-agreement` (pure policy; `byzantine-matrix` imports it) | `xmbl_consensus::seal_agreement` | candidate prefix for 66 size/chunk cases incl. `maxChunks` 0 and equal keys, order-free set hash, 400 `decideRound` cases (seal/adopt/stall all >50) |
+| consensus `seal-round` (orchestrator under `byzantine-matrix`) | `xmbl_consensus::seal_round` | 5 scripted bus scenarios replayed step by step: every tick result, every broadcast in order, final sealed sets, vouching window capped at 12; idle/seal/adopt/stall-adopt/stall all hit. The `byzantine-matrix` suite's own matrix is not replayed |
+| consensus `leader-election.test` | `xmbl_consensus::leader_election` (explicit `now`) | 600 random ops + exact edges: pulse at exactly 60 000 ms counts, +1 ms resets, rotation at exactly 4 h; running mean bit-identical |
 
 ### ⛔ SEV-SNP gap
 `xmbl_identity::snp` does **not** verify the ARK → ASK → VCEK chain, certificate validity periods, or the ARK pin.
@@ -57,9 +60,18 @@ attestation decision until the chain check is ported.
 - **identity**: `agent-keystore`, `bfv`, `cubic-crypto`, `delegation`, `durable-nonce-registry`, `fhew`,
   `mayo-cache`, `seal`, `settlement`, `signing-status`, `signtx-invariant` — MAYO, FHE and keystore code with no
   Rust implementation yet.
-- **consensus** (10), **state-machine** (9), **networking** (12), **zero-knowledge** (2): those crates hold only
-  type stubs (`PeerId`, `StateRoot`, `StateDiff`, `Params`, `Proof`, `MempoolStage::pipeline`); there is no Rust
-  workflow, Verkle tree, libp2p node or AIR prover to test yet.
+- **consensus** (8 left, plus `byzantine-matrix`'s own matrix): `recovery-sweep`, `validation-tasks`, `processing-tier`, `ingress-guard`,
+  `invalid-eviction` drive `workflow.js` (SQLite mempool + the cubic-ledger `Ledger`); `gossip-batch` needs the
+  gossip transport (`events` + network); `validation-worker` the worker's event loop over the workflow;
+  `signer-keys` needs `@xmbl/identity` MAYO keys.
+- **state-machine** (9): the `verkle-*` suites construct `verkle-tree.js`, which persists through `level` (LevelDB);
+  `apply-path`, `rehydration`, `restart-append`, `state-diff-confinement`, `verkle-integration`, `applied-count`
+  drive the `StateMachine` over the cubic-ledger `Ledger`.
+- **networking** (12): libp2p — `node.js` (join, relay election, random walk, mDNS, WAN discovery, streams, peer
+  cache), `@libp2p/crypto` keys (`peer-identity`), `@multiformats/multiaddr` (`own-logic`, `join-warn-throttle`
+  via `discovery.js`).
+- **zero-knowledge** (2): `air` and `xzk` test the AIR/FRI prover (`air.js` 354 + `fri.js` 306 + `xzk.js` 120 lines,
+  `node:crypto` only). Portable, not yet ported; proofs draw `randomBytes`, so vectors need a seeded source first.
 - **contracts** (5), **lng** (10), **cli** (12), **desktop-app** (3), **browser-extension** (2), **simulator** (2):
   toolchains and shells, not protocol crates; they stay JS.
 
