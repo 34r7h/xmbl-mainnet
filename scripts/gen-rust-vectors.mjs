@@ -21,6 +21,8 @@ import { PlacementService } from '../packages/storage-compute/src/placement.js';
 import { snpReportData, parseSnpReport, snpVerifier, SNP_REPORT_SIZE, keyReleaseBinding, releaseKeyToAttested } from '../packages/identity/src/attestation.js';
 import { validateConfig, normalizeConfig, defaultConfig } from '../packages/core/node-config.js';
 import { calculateDigitalRoot, calculateDigitalRootFromHash } from '../packages/cubic-ledger/src/digital-root.js';
+import { micromine, verifyMicromine, oidOf, type6TxBody, type7PointerBody } from '../packages/cubic-ledger/src/micromine.js';
+import { place, placeLevel, normalizeTimestamp, slotOf, merkleRoot, faceRootOf, cubeIdOf, cubeRootOf, memberKey } from '../packages/cubic-ledger/src/deterministic-placement.js';
 import { listModules, enableModule, disableModule, checkModules, XMBL_MODULES } from '../packages/core/modules.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -165,6 +167,66 @@ const put = (crate, name, obj) => {
   }
   const hashes = ['', '0', 'f'.repeat(64), ...Array.from({ length: 50 }, (_, i) => createHash('sha256').update('dr' + i).digest('hex')), 'xyz', 'A1b2'].map((h) => ({ hash: h, root: calculateDigitalRootFromHash(h) }));
   put('xmbl-cubic-ledger', 'digital_root', { cases, hashes });
+}
+
+// ── cubic-ledger: content-addressed micromining (oid, nonce search, xid) ──
+{
+  const bodies = [
+    type6TxBody({ chain: 'xmbl', from: [], to: [], asset: 'XMBL', amount: '1', seq: 0, prev: '', unspent: '1' }),
+    type6TxBody({ chain: 'xmbl', from: ['alice'], to: ['bob'], asset: 'USDC', amount: '1.50', seq: 0, prev: '', unspent: '1.50' }),
+    type6TxBody({ chain: 'xmbl', from: ['alice'], to: ['bob'], asset: 'USDC', amount: '1.50', seq: 0, prev: '', unspent: '' }),
+    type7PointerBody({ from: ['06aa'], to: ['06bb'], how: 'spend' }),
+    { probe: 'memo', unicode: 'é✓', n: 1.5, nested: { a: [1, null, true] } },
+  ];
+  for (let i = 0; i < 40; i++) bodies.push({ i, s: hex(stream(`mm|${i}`, 1 + (i % 23))) });
+  const cases = [];
+  bodies.forEach((data, i) => {
+    const type = i < 3 ? 6 : i === 3 ? 7 : i % 10;   // the golden type-6 bodies and the type-7 pointer at their real types
+    const json = JSON.stringify(data);
+    const m = micromine(data, type);
+    cases.push({ json, type, oid: oidOf(data), nonce: m.nonce, xid: m.xid, key: m.key,
+      verify: [[m.nonce, m.xid, type, verifyMicromine(data, m.nonce, m.xid, type)], [m.nonce + 1, m.xid, type, verifyMicromine(data, m.nonce + 1, m.xid, type)],
+               [m.nonce, m.xid, (type + 1) % 10, verifyMicromine(data, m.nonce, m.xid, (type + 1) % 10)]] });
+  });
+  put('xmbl-cubic-ledger', 'micromine', { cases });
+}
+
+// ── cubic-ledger: deterministic placement (blocks -> faces -> cubes -> level 2) ──
+{
+  const blocks = (n, salt) => Array.from({ length: n }, (_, i) => {
+    const tx = { type: 'anchor', id: `tx${salt}${i}`, validationTimestamp: String(1784758606627666688n + BigInt(i)) };
+    return { hash: createHash('sha256').update(JSON.stringify(tx)).digest('hex'), validationTimestamp: tx.validationTimestamp };
+  });
+  const digest = (r) => ({
+    faces: r.faces.map((f) => ({ index: f.index, root: f.merkleRoot, keys: f.members.map((m) => memberKey(m.member)) })),
+    cubes: r.cubes.map((c) => ({ id: c.id, root: c.merkleRoot, faceRoots: c.faceRoots, seq: c.cubeSequentialIndex, level: c.level,
+      placements: c.placements.map((p) => [memberKey(p.member), p.location.faceIndex, p.location.position]) })),
+    pendingBlocks: (r.pendingBlocks || r.pendingMembers).map(memberKey),
+    pendingFaces: r.pendingFaces.map((row) => row.map(({ member, slot }) => [slot, member.merkleRoot])),
+    unplaceable: (r.unplaceable || []).map((m) => m.hash ?? null),
+  });
+  const cases = [];
+  for (const n of [0, 8, 9, 26, 27, 100, 500]) {
+    const bs = blocks(n, `p${n}|`);
+    cases.push({ name: `${n} blocks`, blocks: bs, opts: {}, out: digest(place(bs)) });
+  }
+  const odd = [...blocks(30, 'odd|'),
+    { hash: hex(sha('no-ts')), validationTimestamp: null },
+    { hash: hex(sha('wide-ts')), validationTimestamp: '1'.repeat(33) },
+    { hash: hex(sha('neg-ts')), validationTimestamp: '-5' },
+    { hash: 'NOTHEX', validationTimestamp: '1' },
+    { hash: hex(sha('short-ts')), validationTimestamp: '7' }];
+  cases.push({ name: 'unplaceable mix', blocks: odd, opts: { startFaceIndex: 5, startCubeIndex: 2 }, out: digest(place(odd, { startFaceIndex: 5, startCubeIndex: 2 })) });
+  const big = blocks(3000, 'lvl|');
+  const l1 = place(big);
+  const l2 = placeLevel(l1.cubes, { level: 1 });
+  const level2 = { blocks: 'blocks(3000, "lvl|")', cubeIds: l1.cubes.map((c) => c.id), out: digest(l2) };
+  const ts = [null, '0', '1784758606627666688', '1784758606627666688000000', '9'.repeat(32), '9'.repeat(33), '-1', '1.5', 'abc', ''].map((v) => [v, normalizeTimestamp(v)]);
+  const slots = Array.from({ length: 20 }, (_, i) => { const k = hex(sha(`slot|${i}`)); return [k, slotOf(k, 3), slotOf(k, 9)]; });
+  const merkle = [1, 2, 3, 5, 9].map((n) => { const hs = Array.from({ length: n }, (_, i) => hex(sha(`mk|${n}|${i}`))); return [hs, merkleRoot(hs)]; });
+  const nine = Array.from({ length: 9 }, (_, i) => hex(sha(`f|${i}`))), three = nine.slice(0, 3);
+  put('xmbl-cubic-ledger', 'deterministic_placement', { cases, level2, ts, slots, merkle,
+    face: [nine, faceRootOf(nine)], cube: [three, cubeIdOf(three), cubeRootOf(three)] });
 }
 
 // ── identity: SEV-SNP (openssl-minted chain; regenerated only when absent or --snp) ──

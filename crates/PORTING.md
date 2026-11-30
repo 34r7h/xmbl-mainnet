@@ -29,6 +29,9 @@ not the test.
 | core `modules.test` (pure part) | `xmbl_core::modules` | manifest, list / enable / disable / check, every refusal message |
 | core node-config | `xmbl_core::node_config` | defaults, normalize, validate messages |
 | cubic-ledger `digital-root.test` | `xmbl_cubic_ledger::placement_root` | 300 tx roots (all of 1-9 reached), hash roots |
+| cubic-ledger `micromine.golden.test` | `xmbl_cubic_ledger::micromine` | golden v1/v2 oid, nonce, xid; 45 bodies across types 0-9; verify incl. wrong nonce / wrong type |
+| cubic-ledger `micromine-memo.test` (answers) | `micromine` (no memo: every call searches) | the memo's contract is "same answer as an unmemoised search"; Rust IS the unmemoised search and matches the JS answers |
+| cubic-ledger `deterministic-placement.test` | `xmbl_cubic_ledger::deterministic_placement` | faces, cubes, placements, pending, unplaceable for 0-500 blocks; reversed input identical; level-2 from 109 cubes; timestamp / slot / merkle / face / cube primitives |
 | identity `attestation.test` (SEV-SNP) | `xmbl_identity::snp` | REPORT_DATA binding, parser, every non-chain verdict reason-for-reason, policy edges, opening a JS-sealed key |
 
 ### ⛔ SEV-SNP gap
@@ -46,14 +49,17 @@ attestation decision until the chain check is ported.
   `ledger-capabilities`, `ledger-op-lock`, `lifecycle-log`, `ota-preflight`, `ota-restart`, `processing-role`,
   `release`, `runtime-primitives`, `seal-quorum`, `storage-wiring`, `suspension`, `version-guard`,
   `workspace-ranges`, `zk-additive`, and the boot/CLI/control-socket half of `modules`.
-- **cubic-ledger**: every suite except `digital-root` drives the SQLite store, anchoring pipeline, cube sync or
-  eviction (`anchor-timestamp` … `xid-poisoning`). `micromine.golden` / `micromine-memo` and
-  `deterministic-placement` are the next pure candidates.
+- **cubic-ledger**: the remaining 18 suites (`anchor-timestamp`, `anchoring-pipeline`, `content-id-*`,
+  `cube-extraction`, `cube-membership-persist`, `cube-sync*`, `eviction-survives-rebuild`, `ledger-determinism`,
+  `ledger-write-bounds`, `membership-backfill`, `rebuild-*`, `store-*`, `xid-poisoning`) construct the SQLite
+  `Ledger` or the cube-sync manager. `micromine-memo`'s memo bounds and poisoning checks are about the JS cache,
+  which Rust does not have. `verifyPlacement` (consensus stage 3) has no suite of its own and is not ported yet.
 - **identity**: `agent-keystore`, `bfv`, `cubic-crypto`, `delegation`, `durable-nonce-registry`, `fhew`,
   `mayo-cache`, `seal`, `settlement`, `signing-status`, `signtx-invariant` — MAYO, FHE and keystore code with no
   Rust implementation yet.
-- **consensus** (10), **state-machine** (9), **networking** (12), **zero-knowledge** (2): no Rust implementation of
-  the workflow, Verkle tree, libp2p node or AIR prover yet.
+- **consensus** (10), **state-machine** (9), **networking** (12), **zero-knowledge** (2): those crates hold only
+  type stubs (`PeerId`, `StateRoot`, `StateDiff`, `Params`, `Proof`, `MempoolStage::pipeline`); there is no Rust
+  workflow, Verkle tree, libp2p node or AIR prover to test yet.
 - **contracts** (5), **lng** (10), **cli** (12), **desktop-app** (3), **browser-extension** (2), **simulator** (2):
   toolchains and shells, not protocol crates; they stay JS.
 
@@ -70,3 +76,9 @@ xmbl-node modules disable <module>
 xmbl-node modules check
 xmbl-node modules status [--json]      # asks the RUNNING node (control-socket op `modules`)
 ```
+
+## Rust-only helpers
+`xmbl_cubic_ledger::sealed_faces(n)` equals the JS face count for `n` placeable blocks (checked in the placement
+test). `sealed_cubes(faces)` is only an **upper bound**: cubes are slotted by face root mod 3, so the real count is
+set by the emptiest slot; use `deterministic_placement::place` for it. `digital_root(u64)` is numeric and has no JS
+counterpart.
