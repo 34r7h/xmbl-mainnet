@@ -1,0 +1,129 @@
+{
+ "cands": [
+  {
+   "peer": "p1",
+   "free": 500,
+   "domain": "a"
+  },
+  {
+   "peer": "p2",
+   "free": 900,
+   "domain": "a"
+  },
+  {
+   "peer": "p3",
+   "free": 300,
+   "domain": "b"
+  },
+  {
+   "peer": "p4",
+   "free": 900,
+   "domain": "c"
+  },
+  {
+   "peer": "p5",
+   "free": 100,
+   "domain": "b"
+  },
+  {
+   "peer": "p6",
+   "free": 700,
+   "domain": "d"
+  },
+  {
+   "peer": "p7",
+   "free": 700,
+   "domain": "peer:p7"
+  }
+ ],
+ "cases": [
+  {
+   "n": 1,
+   "used": [],
+   "picked": [
+    "p2"
+   ],
+   "error": null
+  },
+  {
+   "n": 3,
+   "used": [],
+   "picked": [
+    "p2",
+    "p4",
+    "p6"
+   ],
+   "error": null
+  },
+  {
+   "n": 4,
+   "used": [],
+   "picked": [
+    "p2",
+    "p4",
+    "p6",
+    "p7"
+   ],
+   "error": null
+  },
+  {
+   "n": 6,
+   "used": [],
+   "picked": [
+    "p2",
+    "p4",
+    "p6",
+    "p7",
+    "p3",
+    "p1"
+   ],
+   "error": null
+  },
+  {
+   "n": 7,
+   "used": [],
+   "picked": [
+    "p2",
+    "p4",
+    "p6",
+    "p7",
+    "p3",
+    "p1",
+    "p5"
+   ],
+   "error": null
+  },
+  {
+   "n": 2,
+   "used": [
+    "a",
+    "c"
+   ],
+   "picked": [
+    "p6",
+    "p7"
+   ],
+   "error": null
+  },
+  {
+   "n": 5,
+   "used": [
+    "d"
+   ],
+   "picked": [
+    "p2",
+    "p4",
+    "p7",
+    "p3",
+    "p6"
+   ],
+   "error": null
+  },
+  {
+   "n": 8,
+   "used": [],
+   "picked": null,
+   "error": "placement needs 8 distinct peers with room; only 7 qualify"
+  }
+ ]
+}

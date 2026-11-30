@@ -20,6 +20,7 @@
     ".": "./index.js",
     "./control-socket.js": "./control-socket.js",
     "./node-config.js": "./node-config.js",
+    "./modules.js": "./modules.js",
     "./metrics-server.js": "./metrics-server.js",
     "./release.js": "./release.js",
     "./package.json": "./package.json"

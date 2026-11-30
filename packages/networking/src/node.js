@@ -68,6 +68,7 @@ export class XNNode extends EventEmitter {
     };
     this.node = null;
     this.started = false;
+    this.relayServer = false;
     this.discovery = null;
     this.pubsub = null;
     this.connectionManager = new ConnectionManager(options.connectionManager || {});
@@ -141,8 +142,11 @@ export class XNNode extends EventEmitter {
     // SELF-ELECTING RELAY SERVER (see isPublicMultiaddr in addr.js). '1' forces on, '0' forces off, and a box
     // that can already be dialed elects itself — so the mesh has a relay the moment one public node exists,
     // instead of the moment somebody remembers to touch a marker file.
-    const relayServer = process.env.XMBL_RELAY_SERVER === '1'
+    // `relayServer: true` (the node config's roles.relay, via the module manager) forces it on like '1'.
+    const forced = process.env.XMBL_RELAY_SERVER === '1' || (process.env.XMBL_RELAY_SERVER !== '0' && this.options.relayServer === true);
+    const relayServer = forced
       || (process.env.XMBL_RELAY_SERVER !== '0' && publicAddrs.length > 0);
+    this.relayServer = relayServer;   // read by core/modules.js moduleStatus: what ran, not what was asked
     if (relayServer) {
       // The public, dialable box hops traffic for the NAT'd ones. Generous reservation limits — this is a
       // trusted first-party mesh, not an open relay, and starving reservations is what leaves a node undialable.
@@ -151,7 +155,7 @@ export class XNNode extends EventEmitter {
       // raises it on a relay that chooses to carry bulk; unset keeps the library default.
       const relayDataLimit = /^\d+$/.test(process.env.XMBL_RELAY_DATA_LIMIT || '') ? BigInt(process.env.XMBL_RELAY_DATA_LIMIT) : undefined;
       services.relay = circuitRelayServer({ reservations: { maxReservations: Infinity, defaultDurationLimit: 10 * 60 * 1000, ...(relayDataLimit ? { defaultDataLimit: relayDataLimit } : {}) } });
-      console.log(`[xn] circuit-relay SERVER enabled (${process.env.XMBL_RELAY_SERVER === '1' ? 'forced by XMBL_RELAY_SERVER=1' : `self-elected: public address ${publicAddrs[0]}`})`);
+      console.log(`[xn] circuit-relay SERVER enabled (${process.env.XMBL_RELAY_SERVER === '1' ? 'forced by XMBL_RELAY_SERVER=1' : forced ? 'roles.relay' : `self-elected: public address ${publicAddrs[0]}`})`);
     }
     this.mdns = mdnsEnabled(this.options);
     if (!this.mdns) console.log(`[xn] mDNS off (${this.options.mdns === false ? 'mdns: false' : 'XMBL_MDNS=0'}): no LAN discovery`);

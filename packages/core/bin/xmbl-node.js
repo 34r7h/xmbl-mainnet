@@ -30,8 +30,10 @@
 import fs from 'fs';
 import path from 'path';
 import { spawn } from 'child_process';
+import net from 'net';
 import { fileURLToPath } from 'url';
 import { loadConfig } from '../node-config.js';
+import { modulesCommand } from '../modules.js';
 import { STORE_FAULT_EXIT_CODE } from '@xmbl/cubic-ledger';
 import { fetchLatestVersion, otaDecision, installRootOf, updateCommand, otaRestartMode, respawnArgv, respawnEnv, OTA_EXIT_CODE, DEFAULT_RELEASE_URL,
   PeerReleaseTrigger, installedVersions, acquireInstallLock, installPreflight, guardFloodsub, XMBL_PACKAGES } from '../release.js';
@@ -291,6 +293,22 @@ const pidFile = (dataDir) => path.join(dataDir, 'node.pid');
 const statusFile = (dataDir) => path.join(dataDir, 'node.status.json');
 const sockFile = (dataDir) => path.join(dataDir, 'node.sock');
 
+// One request/reply over the running node's control socket (newline-delimited JSON).
+function controlRequest(sockPath, req, timeoutMs = 10000) {
+  return new Promise((resolve, reject) => {
+    const c = net.connect(sockPath);
+    let buf = '';
+    const t = setTimeout(() => { c.destroy(); reject(new Error(`no answer from ${sockPath} in ${timeoutMs} ms`)); }, timeoutMs);
+    c.on('connect', () => c.write(JSON.stringify(req) + '\n'));
+    c.on('data', (d) => {
+      buf += d;
+      const i = buf.indexOf('\n');
+      if (i >= 0) { clearTimeout(t); c.end(); try { resolve(JSON.parse(buf.slice(0, i))); } catch (e) { reject(e); } }
+    });
+    c.on('error', (e) => { clearTimeout(t); reject(new Error(`node not reachable at ${sockPath}: ${e.code || e.message}`)); });
+  });
+}
+
 function readPid(dataDir) {
   try {
     const pid = parseInt(fs.readFileSync(pidFile(dataDir), 'utf8').trim(), 10);
@@ -322,7 +340,8 @@ function toCoreConfig(cfg, dataDir) {
     ledger: { dbPath: path.join(dataDir, 'ledger') },
     stateMachine: { dbPath: path.join(dataDir, 'xvsm'), totalShards: 4 },
     consensus: { dbPath: path.join(dataDir, 'xpc') },
-    storage: { dbPath: path.join(dataDir, 'storage'), capacity: cfg.resource_caps.disk_mb * 1024 * 1024 },
+    // roles.storage → StorageNode.acceptPeerPuts (XMBLCore); failure_domain → shard placement spread.
+    storage: { dbPath: path.join(dataDir, 'storage'), capacity: cfg.resource_caps.disk_mb * 1024 * 1024, failureDomain: cfg.failure_domain || undefined },
     // E3: this node's own compute-job caps (A5a resource_caps), read by
     // XMBLCore.start() when constructing the opt-in ComputeNode.
     compute: { cpuMs: cfg.resource_caps.compute_cpu_ms, memMb: cfg.resource_caps.compute_mem_mb },
@@ -662,8 +681,19 @@ async function main() {
     case 'status':
       cmdStatus(cfgPath);
       break;
+    case 'modules': {
+      // Which xmbl modules this node enables (core/modules.js). status asks the RUNNING node over its socket.
+      const args = process.argv.slice(3).filter((a, i, all) => a !== '--config' && all[i - 1] !== '--config');
+      const callOp = async (req) => {
+        const cfg = loadConfig(cfgPath);
+        return controlRequest(sockFile(path.resolve(cfg.data_dir)), req);
+      };
+      const { code, out } = await modulesCommand(args, { configPath: cfgPath, callOp });
+      (code ? console.error : console.log)(out);
+      process.exit(code);
+    }
     default:
-      console.error('usage: xmbl-node <start|stop|status> [--config <path>]');
+      console.error('usage: xmbl-node <start|stop|status|modules> [--config <path>]');
       process.exit(1);
   }
 }

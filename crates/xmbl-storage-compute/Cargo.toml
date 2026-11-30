@@ -15,5 +15,8 @@ categories = ["cryptography::cryptocurrencies"]
 sha2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+hkdf = "0.12"
+aes-gcm = "0.10"
+hex = "0.4"
 xmbl-cubic-ledger = { version = "0.1.11", path = "../xmbl-cubic-ledger" }
 xmbl-identity = { version = "0.1.11", path = "../xmbl-identity" }

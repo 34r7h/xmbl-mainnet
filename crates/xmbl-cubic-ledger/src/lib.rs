@@ -15,6 +15,11 @@
 //! This crate is the Rust port target of `packages/cubic-ledger` (JS/WASM). The geometry
 //! constants and `digital_root` below are the real, verified primitives; ledger/cube/face
 //! assembly is ported from the JS reference module by module.
+//!
+//! PORTED against JS-emitted vectors: [`placement_root`] (the 1-9 face-placement root). NOT ported: the
+//! SQLite store, anchoring pipeline, cube sync and eviction.
+
+pub mod placement_root;
 
 /// A face is sealed from exactly this many blocks.
 pub const FACE_SIZE: usize = 9;

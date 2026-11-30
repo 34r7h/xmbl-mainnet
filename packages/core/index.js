@@ -4,7 +4,7 @@ import { Ledger, micromineTx } from '@xmbl/cubic-ledger';
 import { StateMachine } from '@xmbl/state-machine';
 import { ConsensusWorkflow, ConsensusGossip, everyLivePeerHas, ValidationWorker, runValidationRetryTick, SealRoundManager, sealSetHash, SignerKeys } from '@xmbl/consensus';
 import { StorageNode, MarketPricing, ComputeNode } from '@xmbl/storage-compute';
-import { ContractHost } from '@xmbl/contracts';
+import { loadModule } from './modules.js';
 import { LeadWorker } from './lead-worker.js';
 import { compareVersions } from './release.js';
 
@@ -59,7 +59,8 @@ export class XMBLCore {
     this._consensusV2 = process.env.XPC_CONSENSUS_V2 === '1';
 
     // Initialize network first
-    this.xn = new XNNode(config.network || {});
+    // roles.relay (core/modules.js) forces this node's circuit-relay server on; off leaves the self-election.
+    this.xn = new XNNode({ ...(config.network || {}), ...(config.roles?.relay === true ? { relayServer: true } : {}) });
 
     // Initialize identity system
     this.xid = null; // Will be set when identity is created
@@ -152,7 +153,8 @@ export class XMBLCore {
       xn: this.xn,
       xpc: this.xpc,
       xclt: this.xclt,
-      acceptPeerPuts: config.storage?.acceptPeerPuts === true,
+      // roles.storage IS this switch (core/modules.js): a storage-role node holds other nodes' shards.
+      acceptPeerPuts: config.storage?.acceptPeerPuts === true || config.roles?.storage === true,
       failureDomain: config.storage?.failureDomain,
     });
   }
@@ -218,6 +220,8 @@ export class XMBLCore {
       // Requires the compute role because the runtime IS the sandbox: without it there is nowhere
       // safe to execute guest WASM, so the role is refused rather than run unsandboxed.
       if (this.config.roles?.contracts) {
+        // Loaded only here: a node without roles.contracts never imports @xmbl/contracts (core/modules.js).
+        const { ContractHost } = await loadModule(this.config, 'contracts');
         this.contractHost = new ContractHost({
           runtime: this.computeNode.runtime,
           state: this.xvsm?.stateTree,

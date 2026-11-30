@@ -1,0 +1,589 @@
+{
+ "default": {
+  "identity_path": "",
+  "data_dir": "./xmbl-data",
+  "listen_addrs": [
+   "/ip4/0.0.0.0/tcp/0"
+  ],
+  "bootstrap_peers": [],
+  "announce_addrs": [],
+  "failure_domain": "",
+  "roles": {
+   "validate": false,
+   "storage": false,
+   "compute": false,
+   "relay": false,
+   "lead": false,
+   "contracts": false
+  },
+  "resource_caps": {
+   "disk_mb": 1024,
+   "compute_cpu_ms": 10000,
+   "compute_mem_mb": 512
+  }
+ },
+ "cases": [
+  {
+   "input": {
+    "identity_path": "/x/id.json"
+   },
+   "result": {
+    "valid": true,
+    "errors": []
+   },
+   "normalized": {
+    "identity_path": "/x/id.json",
+    "data_dir": "./xmbl-data",
+    "listen_addrs": [
+     "/ip4/0.0.0.0/tcp/0"
+    ],
+    "bootstrap_peers": [],
+    "announce_addrs": [],
+    "failure_domain": "",
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    },
+    "resource_caps": {
+     "disk_mb": 1024,
+     "compute_cpu_ms": 10000,
+     "compute_mem_mb": 512
+    }
+   }
+  },
+  {
+   "input": {},
+   "result": {
+    "valid": false,
+    "errors": [
+     "missing required field: identity_path"
+    ]
+   },
+   "normalized": {
+    "identity_path": "",
+    "data_dir": "./xmbl-data",
+    "listen_addrs": [
+     "/ip4/0.0.0.0/tcp/0"
+    ],
+    "bootstrap_peers": [],
+    "announce_addrs": [],
+    "failure_domain": "",
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    },
+    "resource_caps": {
+     "disk_mb": 1024,
+     "compute_cpu_ms": 10000,
+     "compute_mem_mb": 512
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": ""
+   },
+   "result": {
+    "valid": false,
+    "errors": [
+     "field identity_path is required and must not be empty"
+    ]
+   },
+   "normalized": {
+    "identity_path": "",
+    "data_dir": "./xmbl-data",
+    "listen_addrs": [
+     "/ip4/0.0.0.0/tcp/0"
+    ],
+    "bootstrap_peers": [],
+    "announce_addrs": [],
+    "failure_domain": "",
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    },
+    "resource_caps": {
+     "disk_mb": 1024,
+     "compute_cpu_ms": 10000,
+     "compute_mem_mb": 512
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "  "
+   },
+   "result": {
+    "valid": false,
+    "errors": [
+     "field identity_path is required and must not be empty"
+    ]
+   },
+   "normalized": {
+    "identity_path": "  ",
+    "data_dir": "./xmbl-data",
+    "listen_addrs": [
+     "/ip4/0.0.0.0/tcp/0"
+    ],
+    "bootstrap_peers": [],
+    "announce_addrs": [],
+    "failure_domain": "",
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    },
+    "resource_caps": {
+     "disk_mb": 1024,
+     "compute_cpu_ms": 10000,
+     "compute_mem_mb": 512
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": 5
+   },
+   "result": {
+    "valid": false,
+    "errors": [
+     "field identity_path must be string"
+    ]
+   },
+   "normalized": {
+    "identity_path": 5,
+    "data_dir": "./xmbl-data",
+    "listen_addrs": [
+     "/ip4/0.0.0.0/tcp/0"
+    ],
+    "bootstrap_peers": [],
+    "announce_addrs": [],
+    "failure_domain": "",
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    },
+    "resource_caps": {
+     "disk_mb": 1024,
+     "compute_cpu_ms": 10000,
+     "compute_mem_mb": 512
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "foo": 1
+   },
+   "result": {
+    "valid": false,
+    "errors": [
+     "unknown field: foo"
+    ]
+   },
+   "normalized": {
+    "identity_path": "/x/id.json",
+    "data_dir": "./xmbl-data",
+    "listen_addrs": [
+     "/ip4/0.0.0.0/tcp/0"
+    ],
+    "bootstrap_peers": [],
+    "announce_addrs": [],
+    "failure_domain": "",
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    },
+    "resource_caps": {
+     "disk_mb": 1024,
+     "compute_cpu_ms": 10000,
+     "compute_mem_mb": 512
+    },
+    "foo": 1
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "roles": {
+     "validat": true
+    }
+   },
+   "result": {
+    "valid": false,
+    "errors": [
+     "unknown field: roles.validat"
+    ]
+   },
+   "normalized": {
+    "identity_path": "/x/id.json",
+    "data_dir": "./xmbl-data",
+    "listen_addrs": [
+     "/ip4/0.0.0.0/tcp/0"
+    ],
+    "bootstrap_peers": [],
+    "announce_addrs": [],
+    "failure_domain": "",
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false,
+     "validat": true
+    },
+    "resource_caps": {
+     "disk_mb": 1024,
+     "compute_cpu_ms": 10000,
+     "compute_mem_mb": 512
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "roles": {
+     "validate": "yes"
+    }
+   },
+   "result": {
+    "valid": false,
+    "errors": [
+     "field roles.validate must be boolean"
+    ]
+   },
+   "normalized": {
+    "identity_path": "/x/id.json",
+    "data_dir": "./xmbl-data",
+    "listen_addrs": [
+     "/ip4/0.0.0.0/tcp/0"
+    ],
+    "bootstrap_peers": [],
+    "announce_addrs": [],
+    "failure_domain": "",
+    "roles": {
+     "validate": "yes",
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    },
+    "resource_caps": {
+     "disk_mb": 1024,
+     "compute_cpu_ms": 10000,
+     "compute_mem_mb": 512
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "resource_caps": {
+     "disk_mb": -1
+    }
+   },
+   "result": {
+    "valid": false,
+    "errors": [
+     "field resource_caps.disk_mb must be >= 0"
+    ]
+   },
+   "normalized": {
+    "identity_path": "/x/id.json",
+    "data_dir": "./xmbl-data",
+    "listen_addrs": [
+     "/ip4/0.0.0.0/tcp/0"
+    ],
+    "bootstrap_peers": [],
+    "announce_addrs": [],
+    "failure_domain": "",
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    },
+    "resource_caps": {
+     "disk_mb": -1,
+     "compute_cpu_ms": 10000,
+     "compute_mem_mb": 512
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "resource_caps": {
+     "disk_mb": "x"
+    }
+   },
+   "result": {
+    "valid": false,
+    "errors": [
+     "field resource_caps.disk_mb must be number"
+    ]
+   },
+   "normalized": {
+    "identity_path": "/x/id.json",
+    "data_dir": "./xmbl-data",
+    "listen_addrs": [
+     "/ip4/0.0.0.0/tcp/0"
+    ],
+    "bootstrap_peers": [],
+    "announce_addrs": [],
+    "failure_domain": "",
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    },
+    "resource_caps": {
+     "disk_mb": "x",
+     "compute_cpu_ms": 10000,
+     "compute_mem_mb": 512
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "listen_addrs": [
+     "/ip4/0.0.0.0/tcp/1",
+     3
+    ]
+   },
+   "result": {
+    "valid": false,
+    "errors": [
+     "field listen_addrs must be string[]"
+    ]
+   },
+   "normalized": {
+    "identity_path": "/x/id.json",
+    "data_dir": "./xmbl-data",
+    "listen_addrs": [
+     "/ip4/0.0.0.0/tcp/1",
+     3
+    ],
+    "bootstrap_peers": [],
+    "announce_addrs": [],
+    "failure_domain": "",
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    },
+    "resource_caps": {
+     "disk_mb": 1024,
+     "compute_cpu_ms": 10000,
+     "compute_mem_mb": 512
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "roles": []
+   },
+   "result": {
+    "valid": false,
+    "errors": [
+     "field roles must be object"
+    ]
+   },
+   "normalized": {
+    "identity_path": "/x/id.json",
+    "data_dir": "./xmbl-data",
+    "listen_addrs": [
+     "/ip4/0.0.0.0/tcp/0"
+    ],
+    "bootstrap_peers": [],
+    "announce_addrs": [],
+    "failure_domain": "",
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    },
+    "resource_caps": {
+     "disk_mb": 1024,
+     "compute_cpu_ms": 10000,
+     "compute_mem_mb": 512
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "failure_domain": "rack-a1"
+   },
+   "result": {
+    "valid": true,
+    "errors": []
+   },
+   "normalized": {
+    "identity_path": "/x/id.json",
+    "data_dir": "./xmbl-data",
+    "listen_addrs": [
+     "/ip4/0.0.0.0/tcp/0"
+    ],
+    "bootstrap_peers": [],
+    "announce_addrs": [],
+    "failure_domain": "rack-a1",
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    },
+    "resource_caps": {
+     "disk_mb": 1024,
+     "compute_cpu_ms": 10000,
+     "compute_mem_mb": 512
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "failure_domain": 7
+   },
+   "result": {
+    "valid": false,
+    "errors": [
+     "field failure_domain must be string"
+    ]
+   },
+   "normalized": {
+    "identity_path": "/x/id.json",
+    "data_dir": "./xmbl-data",
+    "listen_addrs": [
+     "/ip4/0.0.0.0/tcp/0"
+    ],
+    "bootstrap_peers": [],
+    "announce_addrs": [],
+    "failure_domain": 7,
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    },
+    "resource_caps": {
+     "disk_mb": 1024,
+     "compute_cpu_ms": 10000,
+     "compute_mem_mb": 512
+    }
+   }
+  },
+  {
+   "input": null,
+   "result": {
+    "valid": false,
+    "errors": [
+     "config must be an object"
+    ]
+   },
+   "normalized": null
+  },
+  {
+   "input": [],
+   "result": {
+    "valid": false,
+    "errors": [
+     "config must be an object"
+    ]
+   },
+   "normalized": null
+  },
+  {
+   "input": "str",
+   "result": {
+    "valid": false,
+    "errors": [
+     "config must be an object"
+    ]
+   },
+   "normalized": null
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "roles": {
+     "contracts": true,
+     "compute": true
+    },
+    "resource_caps": {
+     "compute_mem_mb": 64
+    }
+   },
+   "result": {
+    "valid": true,
+    "errors": []
+   },
+   "normalized": {
+    "identity_path": "/x/id.json",
+    "data_dir": "./xmbl-data",
+    "listen_addrs": [
+     "/ip4/0.0.0.0/tcp/0"
+    ],
+    "bootstrap_peers": [],
+    "announce_addrs": [],
+    "failure_domain": "",
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": true,
+     "relay": false,
+     "lead": false,
+     "contracts": true
+    },
+    "resource_caps": {
+     "disk_mb": 1024,
+     "compute_cpu_ms": 10000,
+     "compute_mem_mb": 64
+    }
+   }
+  }
+ ]
+}

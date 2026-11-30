@@ -7,6 +7,14 @@
 //! Orchestrates the protocol crates — identity, networking, cubic ledger, state machine,
 //! consensus, storage/compute (and, when wired, zero-knowledge) — into one supervised node.
 //! Rust port target of `packages/core`.
+//!
+//! PORTED against JS-emitted vectors (`tests/vectors/`): [`node_config`] (defaults, normalize, validate —
+//! same error strings) and [`modules`] (the module manager: which xmbl modules a node enables, with the same
+//! refusals `xmbl-node modules enable|disable|check` gives). NOT ported: the daemon, control socket and
+//! the runtime that boots the other modules.
+
+pub mod modules;
+pub mod node_config;
 
 pub use xmbl_consensus as consensus;
 pub use xmbl_cubic_ledger as cubic_ledger;

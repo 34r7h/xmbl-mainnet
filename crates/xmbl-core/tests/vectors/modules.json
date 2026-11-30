@@ -1,0 +1,516 @@
+{
+ "manifest": [
+  {
+   "name": "identity",
+   "kind": "base",
+   "pkg": "@xmbl/identity",
+   "role": null,
+   "requires": [],
+   "summary": "MAYO identity, signing, delegation"
+  },
+  {
+   "name": "networking",
+   "kind": "base",
+   "pkg": "@xmbl/networking",
+   "role": null,
+   "requires": [],
+   "summary": "libp2p mesh, pubsub, direct streams"
+  },
+  {
+   "name": "cubic-ledger",
+   "kind": "base",
+   "pkg": "@xmbl/cubic-ledger",
+   "role": null,
+   "requires": [],
+   "summary": "cubic ledger"
+  },
+  {
+   "name": "state-machine",
+   "kind": "base",
+   "pkg": "@xmbl/state-machine",
+   "role": null,
+   "requires": [],
+   "summary": "Verkle state machine"
+  },
+  {
+   "name": "consensus",
+   "kind": "base",
+   "pkg": "@xmbl/consensus",
+   "role": null,
+   "requires": [],
+   "summary": "transaction workflow and gossip"
+  },
+  {
+   "name": "storage",
+   "kind": "optional",
+   "pkg": "@xmbl/storage-compute",
+   "role": "storage",
+   "requires": [],
+   "summary": "hold other nodes' shards (StorageNode acceptPeerPuts); off = this node stores only its own data"
+  },
+  {
+   "name": "compute",
+   "kind": "optional",
+   "pkg": "@xmbl/storage-compute",
+   "role": "compute",
+   "requires": [],
+   "summary": "sell sandboxed WASM compute jobs (ComputeNode)"
+  },
+  {
+   "name": "contracts",
+   "kind": "optional",
+   "pkg": "@xmbl/contracts",
+   "role": "contracts",
+   "requires": [
+    "compute"
+   ],
+   "summary": "execute XCL contracts against this node's Verkle state (ContractHost)"
+  },
+  {
+   "name": "validate",
+   "kind": "optional",
+   "pkg": "@xmbl/consensus",
+   "role": "validate",
+   "requires": [],
+   "summary": "claim and complete validation tasks (ValidationWorker)"
+  },
+  {
+   "name": "lead",
+   "kind": "optional",
+   "pkg": "@xmbl/core",
+   "role": "lead",
+   "requires": [],
+   "summary": "finalize transactions and seal batches (LeadWorker)"
+  },
+  {
+   "name": "relay",
+   "kind": "optional",
+   "pkg": "@xmbl/networking",
+   "role": "relay",
+   "requires": [],
+   "summary": "run the circuit-relay server for NAT'd peers; off = self-elect only when this box has a public address"
+  }
+ ],
+ "ops": [
+  {
+   "label": "list default",
+   "ok": [
+    {
+     "name": "identity",
+     "kind": "base",
+     "pkg": "@xmbl/identity",
+     "role": null,
+     "requires": [],
+     "enabled": true,
+     "summary": "MAYO identity, signing, delegation"
+    },
+    {
+     "name": "networking",
+     "kind": "base",
+     "pkg": "@xmbl/networking",
+     "role": null,
+     "requires": [],
+     "enabled": true,
+     "summary": "libp2p mesh, pubsub, direct streams"
+    },
+    {
+     "name": "cubic-ledger",
+     "kind": "base",
+     "pkg": "@xmbl/cubic-ledger",
+     "role": null,
+     "requires": [],
+     "enabled": true,
+     "summary": "cubic ledger"
+    },
+    {
+     "name": "state-machine",
+     "kind": "base",
+     "pkg": "@xmbl/state-machine",
+     "role": null,
+     "requires": [],
+     "enabled": true,
+     "summary": "Verkle state machine"
+    },
+    {
+     "name": "consensus",
+     "kind": "base",
+     "pkg": "@xmbl/consensus",
+     "role": null,
+     "requires": [],
+     "enabled": true,
+     "summary": "transaction workflow and gossip"
+    },
+    {
+     "name": "storage",
+     "kind": "optional",
+     "pkg": "@xmbl/storage-compute",
+     "role": "storage",
+     "requires": [],
+     "enabled": false,
+     "summary": "hold other nodes' shards (StorageNode acceptPeerPuts); off = this node stores only its own data"
+    },
+    {
+     "name": "compute",
+     "kind": "optional",
+     "pkg": "@xmbl/storage-compute",
+     "role": "compute",
+     "requires": [],
+     "enabled": false,
+     "summary": "sell sandboxed WASM compute jobs (ComputeNode)"
+    },
+    {
+     "name": "contracts",
+     "kind": "optional",
+     "pkg": "@xmbl/contracts",
+     "role": "contracts",
+     "requires": [
+      "compute"
+     ],
+     "enabled": false,
+     "summary": "execute XCL contracts against this node's Verkle state (ContractHost)"
+    },
+    {
+     "name": "validate",
+     "kind": "optional",
+     "pkg": "@xmbl/consensus",
+     "role": "validate",
+     "requires": [],
+     "enabled": false,
+     "summary": "claim and complete validation tasks (ValidationWorker)"
+    },
+    {
+     "name": "lead",
+     "kind": "optional",
+     "pkg": "@xmbl/core",
+     "role": "lead",
+     "requires": [],
+     "enabled": false,
+     "summary": "finalize transactions and seal batches (LeadWorker)"
+    },
+    {
+     "name": "relay",
+     "kind": "optional",
+     "pkg": "@xmbl/networking",
+     "role": "relay",
+     "requires": [],
+     "enabled": false,
+     "summary": "run the circuit-relay server for NAT'd peers; off = self-elect only when this box has a public address"
+    }
+   ]
+  },
+  {
+   "label": "list storage+relay",
+   "ok": [
+    {
+     "name": "identity",
+     "kind": "base",
+     "pkg": "@xmbl/identity",
+     "role": null,
+     "requires": [],
+     "enabled": true,
+     "summary": "MAYO identity, signing, delegation"
+    },
+    {
+     "name": "networking",
+     "kind": "base",
+     "pkg": "@xmbl/networking",
+     "role": null,
+     "requires": [],
+     "enabled": true,
+     "summary": "libp2p mesh, pubsub, direct streams"
+    },
+    {
+     "name": "cubic-ledger",
+     "kind": "base",
+     "pkg": "@xmbl/cubic-ledger",
+     "role": null,
+     "requires": [],
+     "enabled": true,
+     "summary": "cubic ledger"
+    },
+    {
+     "name": "state-machine",
+     "kind": "base",
+     "pkg": "@xmbl/state-machine",
+     "role": null,
+     "requires": [],
+     "enabled": true,
+     "summary": "Verkle state machine"
+    },
+    {
+     "name": "consensus",
+     "kind": "base",
+     "pkg": "@xmbl/consensus",
+     "role": null,
+     "requires": [],
+     "enabled": true,
+     "summary": "transaction workflow and gossip"
+    },
+    {
+     "name": "storage",
+     "kind": "optional",
+     "pkg": "@xmbl/storage-compute",
+     "role": "storage",
+     "requires": [],
+     "enabled": true,
+     "summary": "hold other nodes' shards (StorageNode acceptPeerPuts); off = this node stores only its own data"
+    },
+    {
+     "name": "compute",
+     "kind": "optional",
+     "pkg": "@xmbl/storage-compute",
+     "role": "compute",
+     "requires": [],
+     "enabled": false,
+     "summary": "sell sandboxed WASM compute jobs (ComputeNode)"
+    },
+    {
+     "name": "contracts",
+     "kind": "optional",
+     "pkg": "@xmbl/contracts",
+     "role": "contracts",
+     "requires": [
+      "compute"
+     ],
+     "enabled": false,
+     "summary": "execute XCL contracts against this node's Verkle state (ContractHost)"
+    },
+    {
+     "name": "validate",
+     "kind": "optional",
+     "pkg": "@xmbl/consensus",
+     "role": "validate",
+     "requires": [],
+     "enabled": false,
+     "summary": "claim and complete validation tasks (ValidationWorker)"
+    },
+    {
+     "name": "lead",
+     "kind": "optional",
+     "pkg": "@xmbl/core",
+     "role": "lead",
+     "requires": [],
+     "enabled": false,
+     "summary": "finalize transactions and seal batches (LeadWorker)"
+    },
+    {
+     "name": "relay",
+     "kind": "optional",
+     "pkg": "@xmbl/networking",
+     "role": "relay",
+     "requires": [],
+     "enabled": true,
+     "summary": "run the circuit-relay server for NAT'd peers; off = self-elect only when this box has a public address"
+    }
+   ]
+  },
+  {
+   "label": "enable contracts",
+   "error": "contracts requires compute, which is disabled — enable compute first (or pass --with-required)"
+  },
+  {
+   "label": "enable contracts with required",
+   "ok": {
+    "config": {
+     "identity_path": "",
+     "data_dir": "./xmbl-data",
+     "listen_addrs": [
+      "/ip4/0.0.0.0/tcp/0"
+     ],
+     "bootstrap_peers": [],
+     "announce_addrs": [],
+     "failure_domain": "",
+     "roles": {
+      "validate": false,
+      "storage": false,
+      "compute": true,
+      "relay": false,
+      "lead": false,
+      "contracts": true
+     },
+     "resource_caps": {
+      "disk_mb": 1024,
+      "compute_cpu_ms": 10000,
+      "compute_mem_mb": 512
+     }
+    },
+    "changed": [
+     "compute",
+     "contracts"
+    ]
+   }
+  },
+  {
+   "label": "enable compute",
+   "ok": {
+    "config": {
+     "identity_path": "",
+     "data_dir": "./xmbl-data",
+     "listen_addrs": [
+      "/ip4/0.0.0.0/tcp/0"
+     ],
+     "bootstrap_peers": [],
+     "announce_addrs": [],
+     "failure_domain": "",
+     "roles": {
+      "validate": false,
+      "storage": false,
+      "compute": true,
+      "relay": false,
+      "lead": false,
+      "contracts": false
+     },
+     "resource_caps": {
+      "disk_mb": 1024,
+      "compute_cpu_ms": 10000,
+      "compute_mem_mb": 512
+     }
+    },
+    "changed": [
+     "compute"
+    ]
+   }
+  },
+  {
+   "label": "enable compute twice",
+   "ok": {
+    "config": {
+     "identity_path": "",
+     "data_dir": "./xmbl-data",
+     "listen_addrs": [
+      "/ip4/0.0.0.0/tcp/0"
+     ],
+     "bootstrap_peers": [],
+     "announce_addrs": [],
+     "failure_domain": "",
+     "roles": {
+      "validate": false,
+      "storage": false,
+      "compute": true,
+      "relay": false,
+      "lead": false,
+      "contracts": false
+     },
+     "resource_caps": {
+      "disk_mb": 1024,
+      "compute_cpu_ms": 10000,
+      "compute_mem_mb": 512
+     }
+    },
+    "changed": []
+   }
+  },
+  {
+   "label": "enable base",
+   "ok": {
+    "config": {
+     "identity_path": "",
+     "data_dir": "./xmbl-data",
+     "listen_addrs": [
+      "/ip4/0.0.0.0/tcp/0"
+     ],
+     "bootstrap_peers": [],
+     "announce_addrs": [],
+     "failure_domain": "",
+     "roles": {
+      "validate": false,
+      "storage": false,
+      "compute": false,
+      "relay": false,
+      "lead": false,
+      "contracts": false
+     },
+     "resource_caps": {
+      "disk_mb": 1024,
+      "compute_cpu_ms": 10000,
+      "compute_mem_mb": 512
+     }
+    },
+    "changed": [],
+    "note": "identity is a base module and always enabled"
+   }
+  },
+  {
+   "label": "enable unknown",
+   "error": "unknown module \"storag\" (known: identity, networking, cubic-ledger, state-machine, consensus, storage, compute, contracts, validate, lead, relay)"
+  },
+  {
+   "label": "disable compute under contracts",
+   "error": "cannot disable compute: contracts requires it — disable contracts first"
+  },
+  {
+   "label": "disable contracts",
+   "ok": {
+    "config": {
+     "identity_path": "",
+     "data_dir": "./xmbl-data",
+     "listen_addrs": [
+      "/ip4/0.0.0.0/tcp/0"
+     ],
+     "bootstrap_peers": [],
+     "announce_addrs": [],
+     "failure_domain": "",
+     "roles": {
+      "validate": false,
+      "storage": false,
+      "compute": true,
+      "relay": false,
+      "lead": false,
+      "contracts": false
+     },
+     "resource_caps": {
+      "disk_mb": 1024,
+      "compute_cpu_ms": 10000,
+      "compute_mem_mb": 512
+     }
+    },
+    "changed": [
+     "contracts"
+    ]
+   }
+  },
+  {
+   "label": "disable off module",
+   "ok": {
+    "config": {
+     "identity_path": "",
+     "data_dir": "./xmbl-data",
+     "listen_addrs": [
+      "/ip4/0.0.0.0/tcp/0"
+     ],
+     "bootstrap_peers": [],
+     "announce_addrs": [],
+     "failure_domain": "",
+     "roles": {
+      "validate": false,
+      "storage": false,
+      "compute": false,
+      "relay": false,
+      "lead": false,
+      "contracts": false
+     },
+     "resource_caps": {
+      "disk_mb": 1024,
+      "compute_cpu_ms": 10000,
+      "compute_mem_mb": 512
+     }
+    },
+    "changed": []
+   }
+  },
+  {
+   "label": "disable base",
+   "error": "consensus is a base module; every node runs it and it cannot be disabled"
+  },
+  {
+   "label": "check contracts alone",
+   "ok": [
+    "contracts requires compute, which is disabled"
+   ]
+  },
+  {
+   "label": "check consistent",
+   "ok": []
+  }
+ ]
+}

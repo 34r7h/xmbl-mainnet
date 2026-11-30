@@ -13,6 +13,7 @@ import { VERSION as CORE_VERSION } from './index.js';
 import { codeDigest } from './release.js';   // the VERSION PROOF: a digest of the @xmbl code this process loaded
 import { feedState, noteCanonicalApplied } from './canonical-feed.js';   // which set this node holds, and who handed it over
 import { CANON_D0, verifyCanonRun } from './canon-digest.js';   // the broker's journal hash chain, recomputed here
+import { moduleStatus } from './modules.js';   // which xmbl modules are live (the `modules` op)
 
 // THE VERSIONS THIS PROCESS IS RUNNING. Each package reads its own manifest at import time (see the VERSION
 // export in every @xmbl/* root), so this names the code in memory — an install that lands on disk after boot
@@ -378,6 +379,10 @@ export async function createControlServer({ core, config, sockPath, statusSnapsh
           : { ok: false, error: 'identity not initialized' };
       case 'roles':
         return { ok: true, roles: config.roles };
+      case 'modules':
+        // Which xmbl modules are LIVE in this process, read from each module's runtime object (core/modules.js),
+        // next to what the config asked for — a flag that did not take shows ok:false.
+        return { ok: true, modules: moduleStatus(core) };
       case 'detach': {
         // Cancel the `--ppid` self-shutdown watch so this node SURVIVES its launching coordinator being
         // restarted (auto-update). Without it a coordinator reload takes its own node down, and this node
