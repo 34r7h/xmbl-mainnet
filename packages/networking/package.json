@@ -1,7 +1,7 @@
 {
   "name": "@xmbl/networking",
   "version": "0.1.30",
-  "description": "XMBL P2P — libp2p with Kademlia WAN discovery, circuit-relay self-election and deny-by-default routing.",
+  "description": "XMBL P2P \u2014 libp2p with Kademlia WAN discovery, circuit-relay self-election and deny-by-default routing.",
   "type": "module",
   "main": "index.js",
   "exports": {
@@ -29,8 +29,9 @@
     "@libp2p/identify": "^4.0.9",
     "@libp2p/interface": "^3.0.0",
     "@libp2p/kad-dht": "^16.1.2",
-    "@libp2p/ping": "^3.1.13",
     "@libp2p/mdns": "^12.0.10",
+    "@libp2p/peer-id": "^6.0.15",
+    "@libp2p/ping": "^3.1.13",
     "@libp2p/tcp": "^11.0.9",
     "@libp2p/websockets": "^10.1.2",
     "@multiformats/multiaddr": "^13.0.3",

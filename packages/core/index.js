@@ -151,7 +151,9 @@ export class XMBLCore {
       dbPath: config.storage?.dbPath,
       xn: this.xn,
       xpc: this.xpc,
-      xclt: this.xclt
+      xclt: this.xclt,
+      acceptPeerPuts: config.storage?.acceptPeerPuts === true,
+      failureDomain: config.storage?.failureDomain,
     });
   }
   
@@ -178,6 +180,10 @@ export class XMBLCore {
 
     // Start network
     await this.xn.start();
+    // STORAGE GOES ON THE NETWORK NOW. xsc is built in the constructor, before the network starts, and its
+    // topic subscriptions only take on a started node — so until this call every node stored shards it never
+    // served to a peer. attachNetwork() subscribes the shard/probe topics and serves /xmbl/shard/1.0.0.
+    await this.xsc.attachNetwork();
 
     // WAIT FOR THE STORES. The ledger and the state machine open their LevelDBs and rehydrate (pools, the
     // anchor-dedup set, the eviction list, the verkle trie) from their constructors, asynchronously. Nothing

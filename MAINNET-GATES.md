@@ -39,6 +39,14 @@ continue-on-error, and in the release workflow before any publish).
       revocation) and is the primitive a load-bearing seam calls to REJECT. TEE attestation is
       trusting by default (`NO_ATTESTATION` asserts nothing; a real quote verifier is injected).
       36 conformance checks incl. real MAYO end-to-end. — *delegation.js; delegation.test.mjs*
+- [ ] ⛔ AUDIT — **SEV-SNP attestation verifier + attested key release** (`attestation.js`). `snpVerifier`
+      checks ARK→ASK→VCEK against a caller-PINNED ARK (no built-in anchor), the report's P-384 signature,
+      VCEK TCB/hwID extensions = reported_tcb/chip_id, measurement allowlist, DEBUG bit, VMPL, and
+      REPORT_DATA = SHA-512("xmbl-snp-v1|"+bind); `verifyChain` now passes `{ grant }` so a grant's report
+      binds its coordinator_pub. `releaseKeyToAttested` seals a key (X25519+HKDF+AES-GCM) only to the key a
+      verified report binds with a fresh nonce. 31 checks against a SYNTHETIC openssl chain — *attestation.test.mjs*.
+      OPEN: never run against a real report under AMD's real ARK; VLEK, Turin TCB layout, CRL checks and
+      Intel TDX (answers `tdx-unsupported`) are not implemented; unaudited.
 - [x] **Action authorization is SINGLE-USE** (no replay / double-spend). Each action-sig binds a
       fresh nonce; `makeAuthorizer` verifies the chain and then CONSUMES `(tokenHash, nonce)`
       exactly once (`NonceRegistry`), so re-presenting the same signed action is rejected

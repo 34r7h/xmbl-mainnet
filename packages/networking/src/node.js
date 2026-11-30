@@ -20,6 +20,8 @@ import { ConnectionManager } from './connection.js';
 import { isPublicMultiaddr } from './addr.js';
 import { PeerCache } from './peer-cache.js';
 import { plugRandomWalkLeak } from './random-walk-leak.js';
+import { peerIdFromString } from '@libp2p/peer-id';
+import { isRelayed } from './streams.js';
 
 // The mesh's OWN Kademlia namespace — see the dht service in start(). Exported so a test can hold it.
 export const XMBL_KAD_PROTOCOL = '/xmbl/kad/1.0.0';
@@ -144,7 +146,11 @@ export class XNNode extends EventEmitter {
     if (relayServer) {
       // The public, dialable box hops traffic for the NAT'd ones. Generous reservation limits — this is a
       // trusted first-party mesh, not an open relay, and starving reservations is what leaves a node undialable.
-      services.relay = circuitRelayServer({ reservations: { maxReservations: Infinity, defaultDurationLimit: 10 * 60 * 1000 } });
+      // RELAYED BULK DATA. circuit-relay-v2 caps every relayed connection at 128 KiB unless the server says
+      // otherwise, which makes a relayed direct stream useless for replication. XMBL_RELAY_DATA_LIMIT (bytes)
+      // raises it on a relay that chooses to carry bulk; unset keeps the library default.
+      const relayDataLimit = /^\d+$/.test(process.env.XMBL_RELAY_DATA_LIMIT || '') ? BigInt(process.env.XMBL_RELAY_DATA_LIMIT) : undefined;
+      services.relay = circuitRelayServer({ reservations: { maxReservations: Infinity, defaultDurationLimit: 10 * 60 * 1000, ...(relayDataLimit ? { defaultDataLimit: relayDataLimit } : {}) } });
       console.log(`[xn] circuit-relay SERVER enabled (${process.env.XMBL_RELAY_SERVER === '1' ? 'forced by XMBL_RELAY_SERVER=1' : `self-elected: public address ${publicAddrs[0]}`})`);
     }
     this.mdns = mdnsEnabled(this.options);
@@ -322,5 +328,46 @@ export class XNNode extends EventEmitter {
 
   isSubscribed(topic) {
     return this.pubsub ? this.pubsub.isSubscribed(topic) : false;
+  }
+
+  // ── DIRECT STREAMS (see src/streams.js) ──────────────────────────────────────────────────────────────
+  /**
+   * Serve `protocol` (e.g. '/microbox/replicate/1.0.0'). `handler(stream, { peer, relayed, connection })` is
+   * called for every inbound stream. `allowRelay` (default true) admits streams over a relayed link.
+   */
+  async handleStream(protocol, handler, { allowRelay = true, maxInboundStreams = 64 } = {}) {
+    if (!this.started) throw new Error('Node must be started before handling streams');
+    await this.node.handle(protocol, (stream, connection) => {
+      const info = { peer: connection.remotePeer.toString(), relayed: isRelayed(connection), connection };
+      Promise.resolve().then(() => handler(stream, info)).catch((err) => { try { stream.abort(err); } catch {} });
+    }, { runOnLimitedConnection: allowRelay, maxInboundStreams });
+  }
+
+  async unhandleStream(protocol) {
+    if (this.node) await this.node.unhandle(protocol);
+  }
+
+  /**
+   * Open a stream to a named peer (peer id string, or a multiaddr ending in /p2p/<id>). Prefers a direct
+   * connection; when only a relayed one exists and `allowRelay` is true it uses the relay (dcutr upgrades
+   * relayed links to direct ones in the background, so a later stream may be direct). Returns
+   * `{ stream, relayed, peer }`.
+   */
+  async openStream(peer, protocol, { allowRelay = true, signal } = {}) {
+    if (!this.started) throw new Error('Node must be started before opening streams');
+    let target = peer;
+    if (typeof peer === 'string') target = peer.startsWith('/') ? multiaddr(peer) : peerIdFromString(peer);
+    const stream = await this.node.dialProtocol(target, protocol, { runOnLimitedConnection: allowRelay, signal });
+    const peerStr = typeof peer === 'string' && !peer.startsWith('/') ? peer : String(target.getPeerId?.() ?? target);
+    const conn = this.node.getConnections().find((c) => c.streams?.includes?.(stream))
+      ?? this.node.getConnections(peerIdFromString(peerStr))[0];
+    return { stream, relayed: isRelayed(conn), peer: peerStr };
+  }
+
+  /** Is our current link to `peer` direct (true), relayed only (false), or absent (null)? */
+  linkKind(peer) {
+    const conns = this.node ? this.node.getConnections(peerIdFromString(String(peer))) : [];
+    if (!conns.length) return null;
+    return conns.some((c) => !isRelayed(c)) ? 'direct' : 'relayed';
   }
 }
