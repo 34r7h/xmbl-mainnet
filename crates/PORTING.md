@@ -64,9 +64,12 @@ attestation decision until the chain check is ported.
   `invalid-eviction` drive `workflow.js` (SQLite mempool + the cubic-ledger `Ledger`); `gossip-batch` needs the
   gossip transport (`events` + network); `validation-worker` the worker's event loop over the workflow;
   `signer-keys` needs `@xmbl/identity` MAYO keys.
-- **state-machine** (9): the `verkle-*` suites construct `verkle-tree.js`, which persists through `level` (LevelDB);
-  `apply-path`, `rehydration`, `restart-append`, `state-diff-confinement`, `verkle-integration`, `applied-count`
-  drive the `StateMachine` over the cubic-ledger `Ledger`.
+- **state-machine** (9): `verkle-compression`, `verkle-independent-verify` and the in-memory half of
+  `verkle-clear-race` construct `VerkleStateTree()` with no db — `verkle-tree.js` (469 lines, sha256 only) is
+  portable in that mode and not yet ported; the other half of `verkle-clear-race` passes a `level` db.
+  `applied-count` runs `StateMachine` in memory (`dbPath: null`); `apply-path`, `rehydration`, `restart-append`,
+  `state-diff-confinement`, `verkle-integration` run it on LevelDB over the cubic-ledger `Ledger`. `StateMachine`
+  (590 lines + state-diff / sharding / assembly) is not ported.
 - **networking** (12): libp2p — `node.js` (join, relay election, random walk, mDNS, WAN discovery, streams, peer
   cache), `@libp2p/crypto` keys (`peer-identity`), `@multiformats/multiaddr` (`own-logic`, `join-warn-throttle`
   via `discovery.js`).
