@@ -1,3 +1,6 @@
+// BOOTSTRAPPING conformance, part 1: keys and the bootstrap itself. Gates are in fhew-gates.test.mjs,
+// circuits and depth in fhew-depth.test.mjs (split so the three run in parallel).
+//
 // BOOTSTRAPPING conformance — the step from leveled to FULLY homomorphic.
 //
 // bfv.js multiplies but spends noise budget doing it: after two or three multiplications a
@@ -56,43 +59,6 @@ ok('the gadget covers the modulus', p.gadgetBase ** p.gadgetDigits >= Q);
   const again = { a: cleaned.a, b: (cleaned.b + 200) % q };
   ok('after bootstrapping it tolerates that perturbation AGAIN (noise was reset)',
     decryptBit(sk, cleaned) === 1 && decryptBit(sk, again) === 1);
-}
-
-// NAND is functionally complete: this one gate plus bootstrapping is a universal evaluator
-{
-  let all = true;
-  for (const [x, y, want] of [[0, 0, 1], [0, 1, 1], [1, 0, 1], [1, 1, 0]]) {
-    if (decryptBit(sk, nand(encryptBit(sk, x), encryptBit(sk, y), bsk, ksk)) !== want) all = false;
-  }
-  ok('NAND truth table over ciphertext (4/4)', all);
-}
-
-// the other gates
-{
-  ok('NOT is free (no bootstrap) and correct', decryptBit(sk, not(encryptBit(sk, 1))) === 0 && decryptBit(sk, not(encryptBit(sk, 0))) === 1);
-  ok('AND(1,1)=1 and AND(1,0)=0', decryptBit(sk, and(encryptBit(sk, 1), encryptBit(sk, 1), bsk, ksk)) === 1
-    && decryptBit(sk, and(encryptBit(sk, 1), encryptBit(sk, 0), bsk, ksk)) === 0);
-  ok('OR(0,1)=1 and OR(0,0)=0', decryptBit(sk, or(encryptBit(sk, 0), encryptBit(sk, 1), bsk, ksk)) === 1
-    && decryptBit(sk, or(encryptBit(sk, 0), encryptBit(sk, 0), bsk, ksk)) === 0);
-  ok('OR(1,1)=1', decryptBit(sk, or(encryptBit(sk, 1), encryptBit(sk, 1), bsk, ksk)) === 1);
-  // XOR is built from three bootstrapped gates — a composite circuit, not a single lookup
-  ok('XOR(1,0)=1 (a three-gate circuit)', decryptBit(sk, xor(encryptBit(sk, 1), encryptBit(sk, 0), bsk, ksk)) === 1);
-}
-
-// UNBOUNDED DEPTH — the claim. A leveled scheme dies after 2-3 multiplications.
-{
-  const DEPTH = 10;
-  let acc = encryptBit(sk, 1), expect = 1;
-  const t2 = Date.now();
-  for (let i = 0; i < DEPTH; i++) {
-    const bit = i % 3 === 0 ? 0 : 1;
-    acc = nand(acc, encryptBit(sk, bit), bsk, ksk);
-    expect = 1 - (expect & bit);
-  }
-  const ms = Date.now() - t2;
-  ok(`${DEPTH} chained NAND gates still decrypt correctly (${ms} ms, ${(ms / DEPTH).toFixed(0)} ms/gate)`,
-    decryptBit(sk, acc) === expect);
-  ok('depth is limited by time, not by a noise budget', true);
 }
 
 // a different key does not open it. A fresh binary vector rather than a second keyGen — the

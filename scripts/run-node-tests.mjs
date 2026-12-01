@@ -8,9 +8,11 @@
 //
 // Finds every test file under each dir (skipping node_modules), runs each in its own
 // `node` process with a timeout, and exits 1 if ANY file fails or times out.
-import { readdirSync, statSync } from 'node:fs';
-import { join } from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { readdirSync, statSync, readFileSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { spawn } from 'node:child_process';
+import { availableParallelism } from 'node:os';
 
 // A GUARD AGAINST A HUNG SUITE, NOT A PERFORMANCE BUDGET. At 120s this was a coin flip: the FHEW
 // suite legitimately takes ~119s on this machine (90s CPU, 18 checks over a bootstrapped FHE key),
@@ -64,22 +66,67 @@ if (empty.length) {
   console.log('');
 }
 
-const files = dirs.flatMap(findTests).sort();
+let files = dirs.flatMap(findTests).sort();
+
+// SHARDING. XMBL_TEST_SHARD=i/n runs only shard i of n, so CI spreads the files over n runners. Files are
+// dealt longest-first to the least-loaded shard, weighted by scripts/test-timings.json (ms per file, measured);
+// a file missing from it weighs 2 s. Every file lands in exactly one shard, whatever the weights say.
+if (process.env.XMBL_TEST_SHARD) {
+  const [i, n] = process.env.XMBL_TEST_SHARD.split('/').map(Number);
+  if (!(n >= 1 && i >= 1 && i <= n)) { console.error(`bad XMBL_TEST_SHARD=${process.env.XMBL_TEST_SHARD} (want i/n)`); process.exit(2); }
+  let w = {};
+  try { w = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'test-timings.json'), 'utf8')); } catch {}
+  const bins = Array.from({ length: n }, () => ({ load: 0, files: [] }));
+  for (const f of [...files].sort((a, b) => (w[b] ?? 2000) - (w[a] ?? 2000) || (a < b ? -1 : 1))) {
+    const bin = bins.reduce((m, b) => (b.load < m.load ? b : m));
+    bin.files.push(f); bin.load += w[f] ?? 2000;
+  }
+  files = bins[i - 1].files.sort();
+  console.log(`shard ${i}/${n}: ${files.length} files, ~${(bins[i - 1].load / 1000).toFixed(0)}s of measured suite time`);
+}
 if (files.length === 0) {
   console.log('no test files found — nothing to run');
   process.exit(0);
 }
 
-let failed = 0;
-for (const f of files) {
-  const r = spawnSync(process.execPath, [f], { stdio: 'inherit', timeout: PER_FILE_TIMEOUT_MS });
-  const ok = r.status === 0 && !r.error;
-  if (!ok) {
-    failed++;
-    const why = r.error ? (r.error.code === 'ETIMEDOUT' ? 'TIMEOUT' : r.error.message) : `exit ${r.status}`;
-    console.error(`\n✗ ${f} — ${why}`);
-  }
+// Files run CONCURRENTLY, XMBL_TEST_JOBS at a time (default: one per CPU). Each file's output is buffered and
+// printed whole when it finishes, so logs stay readable. The slowest files are listed at the end: that list is
+// the performance budget, and a suite near the top of it is the one to make faster.
+const JOBS = Math.max(1, Number(process.env.XMBL_TEST_JOBS) || availableParallelism());
+
+function runFile(f) {
+  return new Promise((resolve) => {
+    const t0 = Date.now();
+    const child = spawn(process.execPath, [f], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const chunks = [];
+    child.stdout.on('data', (d) => chunks.push(d));
+    child.stderr.on('data', (d) => chunks.push(d));
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, PER_FILE_TIMEOUT_MS);
+    child.on('close', (code, signal) => {
+      clearTimeout(timer);
+      resolve({ f, code, signal, timedOut, ms: Date.now() - t0, out: Buffer.concat(chunks).toString() });
+    });
+  });
 }
 
-console.log(`\nprotocol suites: ${files.length - failed}/${files.length} passed`);
-process.exit(failed === 0 ? 0 : 1);
+const t0 = Date.now();
+const results = [];
+let next = 0;
+async function worker() {
+  while (next < files.length) {
+    const r = await runFile(files[next++]);
+    results.push(r);
+    process.stdout.write(r.out);
+    const ok = r.code === 0 && !r.timedOut;
+    console.log(`${ok ? '✓' : '✗'} ${r.f} (${(r.ms / 1000).toFixed(1)}s)${ok ? '' : ' — ' + (r.timedOut ? 'TIMEOUT' : r.signal ? 'signal ' + r.signal : 'exit ' + r.code)}`);
+  }
+}
+await Promise.all(Array.from({ length: Math.min(JOBS, files.length) }, worker));
+
+const failed = results.filter((r) => !(r.code === 0 && !r.timedOut));
+console.log(`\nslowest files:`);
+for (const r of [...results].sort((a, b) => b.ms - a.ms).slice(0, 10)) console.log(`  ${(r.ms / 1000).toFixed(1).padStart(6)}s  ${r.f}`);
+for (const r of failed) console.error(`\n✗ ${r.f} — ${r.timedOut ? 'TIMEOUT' : r.signal ? 'signal ' + r.signal : 'exit ' + r.code}`);
+console.log(`\nprotocol suites: ${files.length - failed.length}/${files.length} passed in ${((Date.now() - t0) / 1000).toFixed(1)}s (${JOBS} jobs)`);
+process.exit(failed.length === 0 ? 0 : 1);

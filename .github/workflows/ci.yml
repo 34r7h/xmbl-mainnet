@@ -10,9 +10,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  js:
-    name: JS packages (build + test)
+  # The JS gate is SHARDED: four runners each take a quarter of the protocol suites (balanced by
+  # scripts/test-timings.json) and run them in parallel, one per CPU. It was one runner running 127 files
+  # one at a time, then running the package suites a SECOND time — 18 minutes for a check people wait on.
+  js-shard:
+    name: JS protocol suites (shard ${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       # TAGS ARE PART OF THE CHECKOUT. scripts/version-guard.mjs counts the version in the tree
       # against the highest release TAG, and a default checkout is shallow with no tags at all — the
@@ -26,24 +34,25 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - run: npm ci
-      # THE VERSION CANNOT MOVE BY ACCIDENT. Run before anything else and on EVERY push and PR, so a
-      # bad bump is refused at the commit that writes it rather than at the tag that ships it: the
-      # next version is the next patch, or a minor/major that VERSION-BUMP names by version.
+      - run: npm ci --no-audit --no-fund
+      # THE VERSION CANNOT MOVE BY ACCIDENT. Run on EVERY push and PR, so a bad bump is refused at the
+      # commit that writes it rather than at the tag that ships it.
       - name: Version is the next one, or a flag says otherwise
+        if: matrix.shard == 1
         run: node scripts/version-guard.mjs
-      # HARD GATE. The eight protocol packages carry the consensus/crypto/isolation
-      # invariants; their suites must pass or the build fails. No continue-on-error.
+      # HARD GATE. No continue-on-error. This covers every package suite, cli and desktop-app jest included
+      # (their jest-suite.test.mjs wrappers), so there is no second `npm run test --workspaces` pass.
       - run: npm run test:protocol
-      # The 8 protocol packages are plain ESM (no build). Only the app packages build,
-      # and their framework toolchains (electron-builder, webpack, vite) are exercised in
-      # the packaging workflow, not gated here — advisory to keep the release path clear.
-      - run: npm run build --workspaces --if-present
-        continue-on-error: true
-      # App/tooling package suites (cli, desktop-app) are ported incrementally; advisory
-      # until each package's runner config lands, so releases aren't blocked on setup.
-      - run: npm run test --workspaces --if-present
-        continue-on-error: true
+        env:
+          XMBL_TEST_SHARD: ${{ matrix.shard }}/4
+
+  js:
+    name: JS packages (build + test)
+    needs: [js-shard]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.js-shard.result }}" = success
 
   rust:
     name: Rust crates (build + test)
