@@ -1,5 +1,13 @@
 # @xmbl/networking
 
+## 0.1.31
+
+### Patch Changes
+
+- 5015c82: `XMBL_MDNS=0` turns mDNS off for every node in the process that has no `mdns` option of its own. An explicit `mdns: true` or `mdns: false` still decides for that node. Any other value, or none, keeps mDNS on as before. The test runner (`scripts/run-node-tests.mjs`) sets `XMBL_MDNS=0`, so a node a suite starts on a machine that runs a live node does not find that node over LAN multicast and join its mesh. A node with mDNS off logs `[xn] mDNS off`. Checked by outcome: with `XMBL_MDNS=0` a started node holds no UDP 5353 socket and has 0 peers; lsof's view is first proved on a bare socket bound to 5353.
+- 28aae2a: Microbox storage. `@xmbl/storage-compute` serves `/xmbl/shard/1.0.0` (get, put, stat, has, probe) and adds `ReedSolomon(k, m)` over GF(256), a `PlacementService` that spreads shards over distinct peers and failure domains and repairs them after a timeout, and an `EncryptedChunkStore` (FastCDC chunks, AES-256-GCM, keys held by the client, MAYO-signed manifests). `@xmbl/networking` adds `handleStream`, `openStream` and `linkKind` over direct libp2p streams, with a relay fallback capped by `XMBL_RELAY_DATA_LIMIT`. `@xmbl/identity` adds `snpVerifier`, which fails closed against a pinned AMD ARK, and `releaseKeyToAttested`. `@xmbl/core` attaches its `StorageNode` to the network after `xn.start()`; before this, a storage node built before start never heard a request. Checked by outcome: reed-solomon 52/52, chunk-store 37/37, attestation 31/31, storage-net 13/13, placement 11/11, microbox-e2e 7/7, streams 6/6, storage-wiring 4/4.
+- 28aae2a: Module manager. `packages/core/modules.js` holds one manifest of base and optional modules, each switched on by a `roles.<flag>`. It enables, disables and checks modules, refuses a change that breaks a dependency, reads each module's status from its live object, and lazy-loads `@xmbl/contracts`. Reach it with `xmbl-node modules list|enable|disable|check|status` or the control-socket op `modules`. `roles.storage` turns on `acceptPeerPuts`, `roles.relay` forces the circuit-relay server, and `failure_domain` is a top-level config key. Checked by outcome: modules 27/27. The Rust crates add JS-vector parity ports for core, identity, cubic-ledger, storage-compute and consensus: `scripts/gen-rust-vectors.mjs` writes `crates/*/tests/vectors` from the JS, which ship inside each `.crate`, and `--check` exits 1 on drift. `cargo test --workspace` passes 34/34, and `crates/PORTING.md` records every suite as ported or not portable, with the reason.
+
 ## 0.1.30
 
 ## 0.1.29
