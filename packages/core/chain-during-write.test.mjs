@@ -64,7 +64,7 @@ const h0 = await rows();
 ok(`an idle reading is signed and its height is the block rows on disk (${s0?.height} = ${h0})`, !!s0 && s0.height === h0 && h0 > 0);
 
 // ---- the next tick: rebuild the grown set, and read `chain` at the two places a beacon lands inside it ----
-const midSeal = readInside(core.xclt, '_sealReadyFaces');               // rows wiped, the reseal under way
+const midSeal = readInside(core.xclt, '_sealReadyFacesNow');               // rows wiped, the reseal under way
 const midState = readInside(core.xvsm, 'rebuildFromCanonical');         // every block resealed, the tree not yet
 const r1 = await call({ op: 'rebuild_ledger', anchors: grown });
 const [a, b] = await Promise.all([midSeal, midState]);
@@ -94,7 +94,7 @@ const grown3 = [...grown2, ...Array.from({ length: 27 }, (_, i) => row(mk('task.
 const began2 = new Date().toISOString();
 const r2 = await call({ op: 'rebuild_ledger', anchors: grown2 });
 const h2 = await rows();                                                 // the rows on disk, not a `chain` read
-const midNext = readInside(core.xclt, '_sealReadyFaces');
+const midNext = readInside(core.xclt, '_sealReadyFacesNow');
 const r3 = await call({ op: 'rebuild_ledger', anchors: grown3 });
 const c = await midNext;
 const sc = await signed(c);

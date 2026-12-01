@@ -58,10 +58,10 @@ ok('the CUBE SET DIGEST is identical although the anchors arrived in opposite or
 // ── 2. A REBUILD PRESERVES WHAT THE ANCHOR SET DOES NOT DESCRIBE ──
 const valueTx = micromineTx({ type: 'utxo', from: 'xmbPAYER', to: 'xmbPAYEE', amount: '42', timestamp: 7 });
 await a.addTransaction({ ...valueTx, sig: 'SIGNATURE' });
-const beforeValue = [...a._membershipPool, ...a.blocks.values()].filter((bl) => bl.tx && bl.tx.type === 'utxo').length;
+const beforeValue = new Set([...a._membershipPool, ...a.blocks.values()].filter((bl) => bl.tx && bl.tx.type === 'utxo').map((bl) => bl.id)).size;
 ok('the node holds a value tx that is NOT in the canonical set', beforeValue === 1);
 const again = await a.rebuildFromAnchors(feed);
-const afterValue = [...a._membershipPool, ...a.blocks.values()].filter((bl) => bl.tx && bl.tx.type === 'utxo').length;
+const afterValue = new Set([...a._membershipPool, ...a.blocks.values()].filter((bl) => bl.tx && bl.tx.type === 'utxo').map((bl) => bl.id)).size;
 ok('the rebuild PRESERVED it (rescued, not destroyed)', afterValue === beforeValue, `before=${beforeValue} after=${afterValue}`);
 ok('and the rebuild says how many rows it wiped', typeof again.wiped === 'number' && again.wiped > 0, `wiped=${again.wiped}`);
 

@@ -123,7 +123,7 @@ ok('setup: evict ran', ev2.ok === true && ev2.evicted === 1);
 const real = await n.call({ op: 'rebuild_ledger', anchors: set });
 ok('after an evict the same set is rebuilt for real, not answered from memory', real.ok === true && real.unchanged !== true && real.anchors === N - 1);
 const s5 = await n.shape();
-ok(`OUTCOME: the chain reflects the evict (${fmt(s5)})`, s5.blocks === N - 1 && s5.rows === real.blocks - real.pooled && !n.core.xclt._anchorKeys.has(`${set[2].event}:${set[2].hash}`));
+ok(`OUTCOME: the chain reflects the evict (${fmt(s5)})`, s5.blocks === N - 1 && s5.rows === real.blocks && !n.core.xclt._anchorKeys.has(`${set[2].event}:${set[2].hash}`));
 
 for (const x of [ref, n]) { x.server.close(); await x.core.stop?.(); }
 for (const d of dirs) rmSync(d, { recursive: true, force: true });

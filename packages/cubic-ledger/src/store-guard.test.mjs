@@ -130,8 +130,14 @@ test('boot compaction: a store that is mostly dead versions is compacted once at
     const measured = measuredOf(led);
     await led.ready();
     const out = await measured;
-    assert.strictEqual(out.compacted, true, `compacted: du ${out.du_before} B, live ${out.live} B`);
-    assert.ok(out.du_after < out.du_before / 2, `du ${out.du_before} -> ${out.du_after} B`);
+    // OUTCOME: the dead versions are off the disk once the ledger is up. Who removed them depends on the
+    // platform: on macOS they are still on disk when the boot scan ends and this compaction removes them; on
+    // Linux (CI, ubuntu-latest) LevelDB's own open-time and seek-triggered compactions have already dropped
+    // them before the boot measurement (MEASURED on run 46548480826: du 16,094 B at boot for a 25 MiB seed),
+    // and compacting again would be wasted work. Either way the directory must end up under half the seed.
+    if (out.compacted) assert.ok(out.du_after < out.du_before / 2, `du ${out.du_before} -> ${out.du_after} B`);
+    else assert.ok(out.du_before < MIN && out.du_before < before / 2, `not compacted, yet du ${out.du_before} B at boot of a ${before} B seed, live ${out.live} B`);
+    assert.ok(dirBytes(dir) < before / 2, `the directory holds ${dirBytes(dir)} B of a ${before} B seed`);
     assert.ok(led.storeHealth().live_bytes > 0, 'the live size is kept for the disk floor');
     assert.strictEqual(await blockRows(led.db), rowsSeeded, 'every live row survives the compaction');
     assert.strictEqual(led._anchorKeys.size, 30);
