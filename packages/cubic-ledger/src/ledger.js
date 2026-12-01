@@ -14,6 +14,7 @@ let identityModule = null;
 const loadIdentity = () => (identityModule ||= import('@xmbl/identity'));
 import { Level } from 'level';
 import { anchorTimestampNanos, blockTimestampNanos } from './timestamps.js';
+import { isStoreFault, dirBytes, diskFreeBytes, diskLowError, fmtBytes, DISK_FLOOR_BYTES, DISK_CHECK_MS, BOOT_COMPACT_MIN_BYTES } from './store-guard.js';
 export { anchorTimestampNanos, blockTimestampNanos };
 export { consensusBody, contentKey } from './block.js';
 
@@ -24,6 +25,11 @@ export { consensusBody, contentKey } from './block.js';
 // summary line per rebuild stays on.
 export const ledgerDebug = () => process.env.XMBL_LEDGER_DEBUG === '1' || /^(debug|trace)$/i.test(process.env.LOG_LEVEL || '');
 const dlog = (...a) => { if (ledgerDebug()) console.log(...a); };
+// Rows per LevelDB batch for the pool keys and a rebuild's re-admitted rows: one write-ahead-log append per batch
+// instead of one awaited put per row, and a batch small enough that a crash loses at most this many.
+const POOL_BATCH = 1000;
+// The one row that holds the control socket's canonical cursor (readCanonCursor / writeCanonCursor).
+const CANON_CURSOR_KEY = 'canon:cursor';
 
 export class Ledger extends EventEmitter {
   constructor(options = {}) {
@@ -31,6 +37,16 @@ export class Ledger extends EventEmitter {
     const dbPath = options.dbPath || './data/ledger';
     this.db = new Level(dbPath);
     this._dbOpen = false;
+    // STORE LIMITS (store-guard.js). diskFreeBytes and bootCompactMinBytes are injectable for tests.
+    this._dbPath = dbPath;
+    this._diskFree = typeof options.diskFreeBytes === 'function' ? options.diskFreeBytes : () => diskFreeBytes(dbPath);
+    this._bootCompact = options.bootCompact !== false;
+    this._bootCompactMin = Number.isFinite(options.bootCompactMinBytes) ? options.bootCompactMinBytes : BOOT_COMPACT_MIN_BYTES;
+    this._liveBytes = null;        // live row bytes (key + value), counted by the boot scan of block rows
+    this._diskCheck = null;        // the last free-disk reading, reused for DISK_CHECK_MS
+    this._diskLowSaid = false;
+    this._storeFaulted = null;     // the first write fault, if any: the daemon exits on it
+    this._compaction = null;       // the boot measurement / compaction in flight
     this.cubes = new Map(); // cubeTimestamp (nanoseconds) -> Cube (keyed by timestamp for deterministic placement)
     this.blocks = new Map(); // blockId -> Block
     this.pendingFaces = new Map(); // faceTimestamp (nanoseconds) -> Face (keyed by timestamp, gossiped for deterministic placement)
@@ -43,6 +59,16 @@ export class Ledger extends EventEmitter {
     // addSealedBatch, NOT the legacy incremental addTransaction path). Blocks
     // accumulate here until sealReadyFaces() partitions them by global hash-sort.
     this._membershipPool = [];
+    // THE POOL IS PERSISTED ONE KEY PER MEMBER (`pool:m:<id>`, empty value), and only the CHANGE is written.
+    // _persistedPool is the set of member keys this process knows to be on disk; _persistMembershipPool writes the
+    // difference between it and the live pool in one batch. MEASURED 2026-11-13 on 0.1.30: the old whole-list
+    // `pool:membership` was rewritten on every pooled block — 160,253 ids, 3.04 MB per write, 207 versions in one
+    // boot, each its own level-0 table, 37.3 GB of compaction and ENOSPC in 5.5 min.
+    this._persistedPool = new Set();
+    this._legacyPoolKey = false;       // a `pool:membership` list is on disk: the next persist deletes it
+    this._rebuilding = false;          // a canonical rebuild is in flight: its own final persist is the only one
+    this._poolPersistTail = Promise.resolve();   // pool persists run one at a time (see _persistMembershipPool)
+    this._pendingFacesWritten = null;  // the last pool:pendingfaces value written, so an unchanged one is not re-put
     // 2b (ab5932a5) CONSENSUS-V2: when on, sealing is CROSS-NODE AGREED, not local-count. addSealedBatch stops
     // auto-sealing local-9; instead _membershipPool is the L1 candidate pool (getMembershipPool) that a
     // SealRoundManager agrees, then sealAgreedBlocks seals EXACTLY the agreed 9 into a face and queues it in
@@ -50,6 +76,19 @@ export class Ledger extends EventEmitter {
     // sealAgreedCube assembles a content-keyed cube. OFF (default) = the legacy local-seal path, byte-unchanged.
     this._consensusV2 = !!options.consensusV2;
     this._pendingCubeFaces = [];
+    // THE SEAL LOG (v0.1.31). Every block row a seal writes carries a stamp {s, k, c?}: s = the position of its face
+    // in the order this ledger sealed faces and cubes (one counter for both), k = 'r' for a face sealed by the local
+    // hash-sort (_sealReadyFaces: v1, canonical rebuild and append) or 'a' for an agreed face (sealAgreedBlocks), c =
+    // the counter value of the agreed cube the face went into. A boot replays the stamps in counter order through the
+    // same seal code and gets back the cubes, face slots and pending faces this process held, writing nothing.
+    // MEASURED before it, on 0.1.30 and 0.1.31 140ff53: a reopened ledger held 0 of its cubes and a zero state root,
+    // and the first canonical append after it diverged from a node that never restarted (restart-append.test.mjs).
+    // _sealSeq null = stamping off: the rows on disk are not a complete log (written by 0.1.30, or damaged), so a boot
+    // restores nothing and the next canonical rebuild starts the log again from 0.
+    this._sealSeq = null;
+    this._sealTail = Promise.resolve();   // seals, rebuilds, appends and adoptions run one at a time (_withSealLock)
+    this._replaying = false;              // a boot replay is running: no write, no gossip, no event
+    this._replay = null;                  // what the boot replay did: {ok, seals, cubes} or {ok:false, reason}
     // ⛔ ANCHOR DEDUP BY CONTENT KEY. An anchor asserts "event:hash existed"; that is its identity. But blocks
     // were deduped by block.id, which is derived from the SUBMISSION (from/validationTimestamp/sig), so the
     // SAME anchor re-submitted through the fan-out or a retry minted a NEW block every time — measured 86,056
@@ -119,6 +158,9 @@ export class Ledger extends EventEmitter {
   async close() {
     const db = this.db;
     this._dbOpen = false;
+    // A boot compaction in flight finishes first: closing LevelDB under a manual compaction is not a state the
+    // store is tested in, and the compaction is the reason the next boot is small.
+    if (this._compaction) { try { await this._compaction; } catch { /* reported where it ran */ } }
     if (!db || typeof db.close !== 'function') return;
     if (db.status === 'closed' || db.status === 'closing') return;
     await db.close();
@@ -142,17 +184,243 @@ export class Ledger extends EventEmitter {
       console.error(`[XCLT] ledger store did NOT open (${this._dbError?.code || this._dbError?.message || this.db.status}) — running WITHOUT persistence; nothing added now survives this process`);
       this.emit('store:unavailable', { error: this._dbError, status: this.db.status });
     }
+    if (this._dbOpen) this._guardStore();
     // ORPHAN FIX: _membershipPool and _pendingCubeFaces are in-memory. Before this, a restart dropped both and
     // the already-persisted blocks were NEVER re-pooled — so they could never join a face and were orphaned for
     // good (measured 2026-07-30 on prod: 2925 blocks persisted, 18 cubes = 486 accounted, 2439 orphaned = 83.4%).
     await this._rehydratePools();
+    if (this._dbOpen && this._bootCompact) {
+      // A store closed while the live rows are being counted (a shutdown, or a test closing db directly) stops the
+      // measurement; that is not a failure. classic-level's close() waits for an in-flight compactRange.
+      this._compaction = this._bootCompaction().catch((e) => {
+        if (this.db.status === 'closed' || this.db.status === 'closing' || e?.code === 'LEVEL_DATABASE_NOT_OPEN' || e?.code === 'LEVEL_ITERATOR_NOT_OPEN') return null;
+        console.warn(`[XCLT] boot compaction failed, store left as found: ${e?.message || e}`);
+        return null;
+      });
+    }
   }
 
-  // Persist the L1 candidate pool as an ID LIST (bodies already live at block:<id>). Cheap: the pool is tens of
-  // entries, and rewriting the list is atomic w.r.t. a crash — a partial list would resurrect a partial pool.
-  async _persistMembershipPool() {
+  // EVERY WRITE GOES THROUGH HERE. put / del / batch on this.db are wrapped once, at open, so the two rules hold for
+  // every call site, including the ones that catch a failure as "in-memory fallback":
+  //   - a write that would grow the store is refused (LEDGER_DISK_LOW) while free disk is under the floor;
+  //     a delete-only write frees space and is always let through;
+  //   - a write that fails with a store fault records it and emits `store:fault`, once.
+  _guardStore() {
+    const db = this.db;
+    for (const name of ['put', 'del', 'batch']) {
+      if (typeof db[name] !== 'function') continue;
+      const inner = db[name].bind(db);
+      db[name] = (...args) => {
+        if (name === 'batch' && args.length === 0) return inner();   // chained form: not used by the ledger
+        const grows = name === 'put' || (name === 'batch' && !(Array.isArray(args[0]) && args[0].every((op) => op && op.type === 'del')));
+        if (grows) { const d = this._diskRoom(); if (!d.ok) return Promise.reject(diskLowError(d)); }
+        let p;
+        try { p = inner(...args); } catch (e) { this._noteWriteError(e); throw e; }
+        return Promise.resolve(p).catch((e) => { this._noteWriteError(e); throw e; });
+      };
+    }
+  }
+
+  _noteWriteError(e) {
+    if (this._storeFaulted || !isStoreFault(e)) return;
+    this._storeFaulted = { at: new Date().toISOString(), code: e.code || (e.cause && e.cause.code) || null, message: String(e.message || e) };
+    console.error(`[XCLT] STORE FAULT (${this._storeFaulted.code || 'no code'}): ${this._storeFaulted.message} — the store refuses writes until it is reopened`);
+    this.emit('store:fault', { error: e, ...this._storeFaulted });
+  }
+
+  // Free disk against the floor max(1 GiB, 2 x live ledger bytes), read at most every DISK_CHECK_MS. An
+  // unreadable disk (statfs failed) is not a refusal: the write fault, if any, is the evidence.
+  _diskRoom() {
+    const now = Date.now();
+    if (this._diskCheck && now - this._diskCheck.at < DISK_CHECK_MS) return this._diskCheck;
+    let free = null;
+    try { free = this._diskFree(); } catch { free = null; }
+    const need = Math.max(DISK_FLOOR_BYTES, 2 * (this._liveBytes || 0));
+    const ok = free === null || !Number.isFinite(free) || free >= need;
+    this._diskCheck = { at: now, free, need, ok };
+    if (!ok && !this._diskLowSaid) {
+      this._diskLowSaid = true;
+      console.error(`[XCLT] DISK LOW: ${fmtBytes(free)} free, floor ${fmtBytes(need)} — ledger writes are refused until there is room`);
+      this.emit('store:disk-low', { free, need });
+    }
+    if (ok) this._diskLowSaid = false;
+    return this._diskCheck;
+  }
+
+  // The door check for every admission path: refuse BEFORE anything changes in memory, so a refused write never
+  // leaves a block the store does not have.
+  _assertDiskRoom() {
     if (!this._dbOpen) return;
-    try { await this.db.put('pool:membership', JSON.stringify(this._membershipPool.map(b => b.id))); } catch { /* in-memory fallback */ }
+    const d = this._diskRoom();
+    if (!d.ok) throw diskLowError(d);
+  }
+
+  /** The store's own health: the first write fault, the last disk reading, the measured live bytes. */
+  storeHealth() {
+    return { faulted: this._storeFaulted, disk: this._diskCheck ? { free: this._diskCheck.free, need: this._diskCheck.need, ok: this._diskCheck.ok } : null, live_bytes: this._liveBytes };
+  }
+
+  // BOOT COMPACTION, ONCE. Reads the directory size and the live block-row bytes the boot scan counted (no
+  // second pass over the store); when the directory is over bootCompactMinBytes and the live rows are under half
+  // of it, compacts the whole key range so the dead versions leave the disk. The live count is uncompressed and
+  // the directory is compressed, so the rule fires only on a store that is mostly dead versions. Runs after
+  // ready() resolves; close() waits for it.
+  async _bootCompaction() {
+    const t0 = Date.now();
+    const before = dirBytes(this._dbPath);
+    const live = this._liveBytes || 0;
+    this._diskCheck = null;   // the floor depends on the live size the boot scan counted
+    const out = { du_before: before, live, compacted: false, du_after: before, ms: 0 };
+    if (before >= this._bootCompactMin && live < before / 2) {
+      await this.db.compactRange(Buffer.alloc(1, 0), Buffer.alloc(32, 0xff), { keyEncoding: 'buffer' });
+      out.compacted = true;
+      out.du_after = dirBytes(this._dbPath);
+      out.ms = Date.now() - t0;
+      console.log(`[XCLT] boot compaction: ${fmtBytes(before)} -> ${fmtBytes(out.du_after)} on disk, ${fmtBytes(live)} of live rows, ${(out.ms / 1000).toFixed(1)} s`);
+    }
+    this.emit('store:measured', out);
+    return out;
+  }
+
+  // Persist the L1 candidate pool as ONE KEY PER MEMBER (bodies already live at block:<id>), writing only the
+  // members added and removed since the last persist, in batches of POOL_BATCH. A pool that did not change writes
+  // 0 bytes. The bytes written are O(change), not O(pool): the whole-list form this replaces cost 3.04 MB per
+  // pooled block at 160k members. A crash between batches leaves a pool that is a superset or subset of the live
+  // one by at most the rows of the unfinished batch; rehydration loads only members whose body is on disk, and the
+  // pool is a SET (sealBlocksIntoFaces hash-sorts it), so the restored order does not matter.
+  // During a canonical rebuild this is a no-op: the rebuild persists once, after it has sealed.
+  // ONE AT A TIME. Each call diffs the pool against _persistedPool and awaits its batches; two interleaved calls
+  // could each compute a delta from the same snapshot and land in the wrong order (a put of a member that came
+  // back, then a stale del of it). Chained, every call diffs against what the previous one actually wrote.
+  _persistMembershipPool(opts) {
+    const run = this._poolPersistTail.then(() => this._persistMembershipPoolNow(opts));
+    this._poolPersistTail = run.catch(() => {});
+    return run;
+  }
+
+  // ONE SEAL AT A TIME. The seal log is an order, so the code that hands out its numbers must not interleave: a v2
+  // seal round landing between a rebuild's wipe and its reseal would stamp a face into a log the rebuild then
+  // restarts, and an append racing a local seal could take the same pooled block twice. Sealing, rebuilding,
+  // appending and adopting run through this chain. A rebuild holds it for its whole run (about 60 s on the live
+  // 72k-anchor set), so a seal round that lands meanwhile waits for it rather than failing.
+  // THE CANONICAL CURSOR ROW (0.1.31). The control socket's cursor ({gen, seq, root}: where this ledger stands in
+  // the broker's journal) used to be process-local because a boot did not rebuild faces or cubes. With the seal
+  // log it does, so the cursor is kept in one row beside the chain it describes: written only after a full
+  // rebuild or an append has finished in BOTH stores, deleted before either store is written, and restored at
+  // boot only when the seal log replayed (core/control-socket.js restoreCanonCursor). A missing or unreadable
+  // row means no cursor, which is the 0.1.30 behaviour: the next set is a full rebuild.
+  async readCanonCursor() {
+    if (!this._dbOpen) return null;
+    let raw;
+    try { raw = await this.db.get(CANON_CURSOR_KEY); } catch { return null; }
+    if (raw === undefined || raw === null) return null;
+    try { return JSON.parse(raw); } catch { return null; }
+  }
+
+  async writeCanonCursor(c) {
+    if (!this._dbOpen) return false;
+    await this.db.put(CANON_CURSOR_KEY, JSON.stringify(c));
+    return true;
+  }
+
+  // Throws if the row cannot be removed: a caller about to change the chain must not go on with a cursor on disk
+  // that will no longer describe it.
+  async clearCanonCursor() {
+    if (!this._dbOpen) return;
+    await this.db.del(CANON_CURSOR_KEY);
+  }
+
+  _withSealLock(fn) {
+    const run = this._sealTail.then(fn);
+    this._sealTail = run.catch(() => {});
+    return run;
+  }
+
+  // Stamp the nine blocks of a face just sealed, or clear a stale stamp when the log is off (a stamp the log did not
+  // hand out would read as part of it on the next boot).
+  _stampFace(face, k) {
+    if (this._sealSeq === null) { for (const b of face.blocks.values()) delete b.seal; return null; }
+    const s = this._sealSeq++;
+    for (const b of face.blocks.values()) b.seal = { s, k };
+    return s;
+  }
+
+  // A seal row that did not reach the disk leaves a hole in the log; the log stops here and the next boot restores
+  // nothing rather than a chain with a face missing from the middle of it.
+  _sealLogBroken(why) {
+    if (this._sealSeq === null) return;
+    this._sealSeq = null;
+    console.warn(`[XCLT] seal log stopped (${why}); the next boot restores no cubes and the next canonical rebuild starts it again`);
+  }
+
+  // ADOPT A PEER'S VERIFIED CUBE (cube-sync), under the seal lock so it cannot land inside a rebuild or a seal.
+  // makePlan() runs inside the lock and returns cube-sync's planAdoption result. The cube row and the member rows
+  // are one batch; a member this ledger already sealed keeps its own (stamped) row, because overwriting it would
+  // cut a face out of the seal log. The written members join this.blocks and the anchor-dedup set as a boot scan
+  // would put them there, and members still pooled here leave the pool durably. Throws if the batch fails.
+  adoptCube(makePlan) {
+    return this._withSealLock(async () => {
+      const plan = await makePlan();
+      if (!plan || plan.skip) return null;
+      const poolIds = new Set(this._membershipPool.map(b => b.id));
+      const ops = [{ type: 'put', key: `cube:${plan.cubeRecord.id}`, value: JSON.stringify(plan.cubeRecord) }];
+      const written = [];
+      for (const b of plan.blocks) {
+        const id = b.hash.slice(0, 16);
+        if (this.blocks.has(id) && !poolIds.has(id)) continue;
+        const value = JSON.stringify({ id, hash: b.hash, tx: b.tx, location: b.location, level: 1, adopted: true });
+        ops.push({ type: 'put', key: `block:${id}`, value });
+        written.push(value);
+      }
+      if (this._dbOpen) await this.db.batch(ops);
+      for (const value of written) {
+        const blk = Block.deserialize(value);
+        this.blocks.set(blk.id, blk);
+        const tx = blk.tx;
+        if (tx && tx.type === 'anchor' && tx.event && tx.hash) this._anchorKeys.add(`${tx.event}:${tx.hash}`);
+      }
+      if (plan.evictFromPool.length) {
+        const drop = new Set(plan.evictFromPool);
+        this._membershipPool = this._membershipPool.filter(b => !drop.has(b?.hash));
+        await this._persistMembershipPool();
+      }
+      return { ...plan, rowsWritten: written.length };
+    });
+  }
+
+  // Write the rows of pooled blocks that have none, in POOL_BATCH chunks. Returns the rows written.
+  async _writePooledRows(blocks) {
+    if (!this._dbOpen || !blocks.length) return 0;
+    let n = 0;
+    for (let i = 0; i < blocks.length; i += POOL_BATCH) {
+      const chunk = blocks.slice(i, i + POOL_BATCH);
+      try { await this.db.batch(chunk.map(b => ({ type: 'put', key: `block:${b.id}`, value: b.serialize() }))); n += chunk.length; }
+      catch { /* in-memory fallback: the boot drops a member with no body, as before */ }
+    }
+    return n;
+  }
+
+  async _persistMembershipPoolNow({ force = false } = {}) {
+    if (!this._dbOpen) return { put: 0, del: 0 };
+    if (this._rebuilding && !force) return { put: 0, del: 0 };
+    const live = new Set();
+    for (const b of this._membershipPool) live.add(b.id);
+    const ops = [];
+    for (const id of live) if (!this._persistedPool.has(id)) ops.push({ type: 'put', key: `pool:m:${id}`, value: '' });
+    let put = ops.length;
+    for (const id of this._persistedPool) if (!live.has(id)) ops.push({ type: 'del', key: `pool:m:${id}` });
+    if (this._legacyPoolKey) ops.push({ type: 'del', key: 'pool:membership' });
+    if (!ops.length) return { put: 0, del: 0 };
+    for (let i = 0; i < ops.length; i += POOL_BATCH) {
+      const chunk = ops.slice(i, i + POOL_BATCH);
+      try { await this.db.batch(chunk); } catch { return { put: 0, del: 0, failed: true }; /* in-memory fallback; the set stays as last known */ }
+      for (const op of chunk) {
+        if (op.key === 'pool:membership') { this._legacyPoolKey = false; continue; }
+        const id = op.key.slice('pool:m:'.length);
+        if (op.type === 'put') this._persistedPool.add(id); else this._persistedPool.delete(id);
+      }
+    }
+    return { put, del: ops.length - put };
   }
 
   // Persist the L2 candidate pool as {root, ids[]} — getMerkleRoot() recomputes from the member blocks, so the
@@ -160,7 +428,9 @@ export class Ledger extends EventEmitter {
   async _persistPendingFaces() {
     if (!this._dbOpen) return;
     const rows = this._pendingCubeFaces.map(f => ({ root: f.getMerkleRoot(), ids: Array.from(f.blocks.values()).map(b => b.id) }));
-    try { await this.db.put('pool:pendingfaces', JSON.stringify(rows)); } catch { /* in-memory fallback */ }
+    const value = JSON.stringify(rows);
+    if (value === this._pendingFacesWritten) return;   // unchanged: no put
+    try { await this.db.put('pool:pendingfaces', value); this._pendingFacesWritten = value; } catch { /* in-memory fallback */ }
   }
 
   async _loadBlock(id) {
@@ -173,31 +443,75 @@ export class Ledger extends EventEmitter {
     } catch { return null; }
   }
 
-  // Restore both v2 pools. A member whose body is missing is SKIPPED, never faked — a partially-restored face is
-  // dropped entirely rather than sealed short, because sealBlocksIntoFaces needs exactly 9 and a short face would
-  // change the merkle root and fork.
+  // Restore both v2 pools, and replay the seal log. A member whose body is missing is SKIPPED, never faked — a
+  // partially-restored face is dropped entirely rather than sealed short, because sealBlocksIntoFaces needs exactly
+  // 9 and a short face would change the merkle root and fork.
   async _rehydratePools() {
     if (!this._dbOpen) return;
-    // 1. SCAN THE STORE FIRST. Seeds the anchor-dedup set from every block on disk (so a re-submission after a
+    // 0. THE PERSISTED POOL, read first: the scan below tells a pooled row from a sealed one by it. One
+    //    `pool:m:<id>` key per member, plus the legacy whole-list `pool:membership` a 0.1.30 store still holds.
+    //    Both are read; the next persist writes the members the legacy list named and deletes the list, and the
+    //    pool keyspace is compacted once so the dead versions leave the disk.
+    const savedIds = [];
+    try {
+      for await (const [key] of this.db.iterator({ gte: 'pool:m:', lt: 'pool:m;' })) {
+        const id = key.toString().slice('pool:m:'.length);
+        this._persistedPool.add(id);
+        savedIds.push(id);
+      }
+    } catch { /* no member keys yet */ }
+    try {
+      const raw = await this.db.get('pool:membership');
+      if (raw !== undefined && raw !== null) {
+        this._legacyPoolKey = true;
+        try { for (const id of JSON.parse(raw)) if (typeof id === 'string') savedIds.push(id); } catch { /* unreadable list: deleted, not trusted */ }
+      }
+    } catch { /* no legacy list */ }
+    const migrating = this._legacyPoolKey;
+    const pooledIds = new Set(savedIds);
+    // 1. SCAN THE STORE. Seeds the anchor-dedup set from every block on disk (so a re-submission after a
     //    restart is still a duplicate), notices rows keyed by something other than their content id (written
     //    before block ids addressed consensus content), and — EVERY TRANSACTION IS TYPED BY ITS XID (operator,
     //    2026-09-16) — DELETES every row whose tx carries no micromined xid. MEASURED before the rule: 16,313 of
     //    17,628 anchors on the audited node were untyped. They are counted (`untyped`) and removed, not evicted:
     //    the same anchor re-anchored WITH its identity is welcome. One O(blocks) pass; bodies are plain JSON.
-    let legacyKeyed = 0, untyped = 0;
+    //    The same pass counts the live bytes (key + value) for the store limits: a second full pass costs a
+    //    LevelDB seek-triggered compaction (MEASURED on a copy of this machine's ledger: +11 to +24 MB per boot).
+    //    It also collects the seal log: every row is stamped (sealed), pooled, or adopted from a peer. The first
+    //    row that is none of those (sealed by 0.1.30, or by this version with the log off) ends the collection,
+    //    and from there the scan costs what it cost before.
+    let legacyKeyed = 0, untyped = 0, live = 0, rows = 0;
     const doomed = [];
+    let stamped = [], adopted = [];
+    let replayErr = null;
     try {
       for await (const [key, value] of this.db.iterator({ gte: 'block:', lt: 'block;' })) {
-        let b; try { b = JSON.parse(value.toString()); } catch { continue; }
+        rows++;
+        live += key.length + value.length;
+        const text = value.toString();
+        let b; try { b = JSON.parse(text); } catch { replayErr = replayErr || 'an unreadable block row'; continue; }
         const tx = b && b.tx;
         const body = consensusBody(tx);
         if (body === null) { untyped++; doomed.push(key.toString()); continue; }
         if (tx && tx.type === 'anchor' && tx.event && tx.hash) this._anchorKeys.add(`${tx.event}:${tx.hash}`);
-        if (key.toString().slice('block:'.length) !== contentIdOf(body)) legacyKeyed++;
+        const id = key.toString().slice('block:'.length);
+        if (id !== contentIdOf(body)) legacyKeyed++;
+        if (replayErr) continue;
+        if (b.seal) {
+          if (pooledIds.has(id)) { replayErr = `row ${id} is both stamped and pooled`; continue; }
+          try { stamped.push(Block.deserialize(text)); } catch { replayErr = `stamped row ${id} does not deserialize`; }
+        } else if (b.adopted === true) {
+          try { adopted.push(Block.deserialize(text)); } catch { replayErr = `adopted row ${id} does not deserialize`; }
+        } else if (!pooledIds.has(id)) {
+          replayErr = `row ${id} is sealed with no stamp`;
+        }
       }
     } catch { /* no blocks yet */ }
     for (const key of doomed) { try { await this.db.del(key); } catch { /* gone */ } this.blocks.delete(key.slice('block:'.length)); }
+    this._liveBytes = live;
     if (untyped > 0) console.warn(`[XCLT] boot: deleted ${untyped} untyped block row(s) — every transaction carries its xmbl type as a micromined xid`);
+    if (!replayErr && untyped > 0) replayErr = `${untyped} untyped row(s) deleted`;
+    if (!replayErr && legacyKeyed > 0) replayErr = `${legacyKeyed} row(s) keyed by an envelope hash`;
     // 2. The eviction list. Cheap (one short keyspace) and it is what makes "never seen again" outlive this
     //    process rather than being a decision the node forgets the moment it restarts.
     try {
@@ -216,20 +530,57 @@ export class Ledger extends EventEmitter {
     //    partially-restored face is dropped entirely rather than sealed short, because sealBlocksIntoFaces needs
     //    exactly 9 and a short face would change the merkle root and fork.
     if (!rekey) {
+      const have = new Set(this._membershipPool.map(b => b.id));
+      for (const id of savedIds) {
+        if (have.has(id)) continue;
+        have.add(id);
+        const b = await this._loadBlock(id);
+        if (b) this._membershipPool.push(b);
+      }
+    }
+    // 5. REPLAY THE SEAL LOG, or say why not. Replayed in counter order through the code that sealed it, so the
+    //    cubes, face slots and pending faces come back as this process left them; nothing is written and no event
+    //    fires (the faces were proved, gossiped and applied when they were sealed).
+    const plan = replayErr ? null : this._planReplay(stamped);
+    if (plan && !plan.ok) replayErr = plan.reason;
+    if (!replayErr) {
       try {
-        const raw = await this.db.get('pool:membership');
-        const ids = JSON.parse(raw);
-        const have = new Set(this._membershipPool.map(b => b.id));
-        for (const id of ids) {
-          if (have.has(id)) continue;
-          const b = await this._loadBlock(id);
-          if (b) this._membershipPool.push(b);
-        }
-      } catch { /* no saved pool yet */ }
-      if (untyped > 0) await this._persistMembershipPool();   // the pool no longer names the deleted rows
+        for (const blk of adopted) this.blocks.set(blk.id, blk);
+        await this._replaySeals(plan);
+        this._sealSeq = plan.events.length;
+        this._replay = { ok: true, seals: plan.events.length, cubes: this.cubes.size, rows };
+      } catch (e) {
+        replayErr = `replay failed: ${e?.message || e}`;
+      }
+    }
+    if (replayErr) {
+      // As 0.1.30 booted: no cubes, the pools as persisted. Anything the failed replay built is dropped.
+      this.cubes = new Map();
+      this.cubesByFaceIndex = new Map();
+      this._slotFaces = [[], [], []];
+      this.superCubes = new Map();
+      this.completedCubesByLevel = new Map();
+      this.pendingFacesByLevel = new Map();
+      this._pendingCubeFaces = [];
+      const keep = new Set(this._membershipPool.map(b => b.id));
+      for (const id of [...this.blocks.keys()]) if (!keep.has(id)) this.blocks.delete(id);
+      this._sealSeq = null;
+      this._replay = { ok: false, reason: replayErr, rows };
+      if (rows > 0) console.warn(`[XCLT] boot: seal log not replayed (${replayErr}); no cubes restored, the next canonical rebuild restores them`);
+    }
+    stamped = adopted = null;
+    // Members whose body is gone (an untyped row deleted above, a rebuilt anchor that was pooled but never
+    // written) lose their key here, and a legacy list is converted and deleted. An unchanged pool writes nothing.
+    await this._persistMembershipPool();
+    if (migrating && typeof this.db.compactRange === 'function') {
+      try { await this.db.compactRange('pool:', 'pool;'); } catch { /* compaction is an optimisation */ }
     }
     try {
       const raw = await this.db.get('pool:pendingfaces');
+      if (raw === undefined || raw === null) throw new Error('none');
+      this._pendingFacesWritten = raw;
+      // A replayed log already holds the pending faces, from the stamps; the list is only the 0.1.30 record.
+      if (this._replay.ok) throw new Error('replayed');
       const rows = JSON.parse(raw);
       const haveRoots = new Set(this._pendingCubeFaces.map(f => f.getMerkleRoot()));
       for (const row of rows) {
@@ -240,8 +591,79 @@ export class Ledger extends EventEmitter {
         const face = faces[0];
         if (face && !haveRoots.has(face.getMerkleRoot())) this._pendingCubeFaces.push(face);
       }
-    } catch { /* no saved pending faces yet */ }
-    this.emit('pools:rehydrated', { pooled: this._membershipPool.length, pendingFaces: this._pendingCubeFaces.length, anchorKeys: this._anchorKeys.size, evicted: this._evicted.size, legacyKeyed, untyped, rekey });
+    } catch { /* no saved pending faces yet, or replayed */ }
+    this.emit('pools:rehydrated', { pooled: this._membershipPool.length, pendingFaces: this._pendingCubeFaces.length, anchorKeys: this._anchorKeys.size, evicted: this._evicted.size, legacyKeyed, untyped, rekey, replay: this._replay });
+  }
+
+  // CHECK THE SEAL LOG BEFORE REPLAYING ANY OF IT. The log is whole or it is not used: every face is 9 rows with one
+  // kind, an agreed face is in one cube or in none, a cube is 27 rows from 3 faces sealed before it, and the counter
+  // values are exactly 0..n-1, so a row deleted from the middle (an eviction, a damaged table) is a refusal, never a
+  // chain with a face missing.
+  _planReplay(stamped) {
+    const bad = (reason) => ({ ok: false, reason });
+    const faces = new Map();   // s -> blocks
+    const cubes = new Map();   // c -> blocks
+    for (const b of stamped) {
+      const st = b.seal;
+      if (!st || typeof st !== 'object' || !Number.isSafeInteger(st.s) || st.s < 0 || (st.k !== 'r' && st.k !== 'a')) return bad(`block ${b.id}: malformed stamp`);
+      if (st.c !== undefined && (st.k !== 'a' || !Number.isSafeInteger(st.c) || st.c < 0)) return bad(`block ${b.id}: malformed cube stamp`);
+      if (!faces.has(st.s)) faces.set(st.s, []);
+      faces.get(st.s).push(b);
+      if (st.c !== undefined) { if (!cubes.has(st.c)) cubes.set(st.c, []); cubes.get(st.c).push(b); }
+    }
+    for (const [s, g] of faces) {
+      if (g.length !== 9) return bad(`face ${s}: ${g.length} of 9 rows`);
+      const { k, c } = g[0].seal;
+      if (g.some(b => b.seal.k !== k || b.seal.c !== c)) return bad(`face ${s}: its rows disagree on kind or cube`);
+    }
+    const cubeFaces = new Map();
+    for (const [c, g] of cubes) {
+      if (faces.has(c)) return bad(`counter ${c} is both a face and a cube`);
+      if (g.length !== 27) return bad(`cube ${c}: ${g.length} of 27 rows`);
+      const ss = [...new Set(g.map(b => b.seal.s))].sort((x, y) => x - y);
+      if (ss.length !== 3) return bad(`cube ${c}: ${ss.length} faces`);
+      if (ss[2] >= c) return bad(`cube ${c} holds face ${ss[2]}, sealed after it`);
+      cubeFaces.set(c, ss);
+    }
+    const n = faces.size + cubes.size;
+    const events = [];
+    for (let i = 0; i < n; i++) {
+      if (faces.has(i)) events.push({ seq: i, kind: faces.get(i)[0].seal.k, blocks: faces.get(i) });
+      else if (cubeFaces.has(i)) events.push({ seq: i, kind: 'c', faces: cubeFaces.get(i) });
+      else return bad(`counter ${i} missing from 0..${n - 1}`);
+    }
+    return { ok: true, events };
+  }
+
+  async _replaySeals(plan) {
+    this._replaying = true;
+    const agreed = new Map();   // s -> its agreed Face, until the cube that takes it
+    try {
+      for (const ev of plan.events) {
+        if (ev.kind === 'c') {
+          const faces = ev.faces.map((s) => agreed.get(s));
+          if (faces.some((f) => !f)) throw new Error(`cube ${ev.seq}: a face is not an agreed face`);
+          const roots = new Set(faces.map((f) => f.getMerkleRoot()));
+          this._pendingCubeFaces = this._pendingCubeFaces.filter((f) => !roots.has(f.getMerkleRoot()));
+          for (const s of ev.faces) agreed.delete(s);
+          const cube = new Cube();
+          for (const f of faces) cube.addFace(f);
+          cube.index = this.cubes.size;
+          this.cubes.set(cube.id, cube);
+          await this._finalizeCube(cube, cube.id);
+          continue;
+        }
+        for (const b of ev.blocks) this.blocks.set(b.id, b);
+        const { faces } = sealBlocksIntoFaces(ev.blocks);
+        const face = faces[0];
+        this._assertPlacement(face, 'seal log replay');
+        for (const [position, block] of face.blocks.entries()) {
+          block.setLocation({ faceIndex: 0, position, cubeIndex: 0, cubeSequentialIndex: null, level: 1 });
+        }
+        if (ev.kind === 'r') await this._finalizeFace(face);
+        else { agreed.set(ev.seq, face); this._pendingCubeFaces.push(face); }
+      }
+    } finally { this._replaying = false; }
   }
 
   /**
@@ -265,6 +687,7 @@ export class Ledger extends EventEmitter {
   }
 
   async addTransaction(tx, opts = {}) {
+    this._assertDiskRoom();
     // Integration: Verify signature if xid available and tx has signature and from address
     if (this.xid && tx.sig && tx.from) {
       try {
@@ -352,6 +775,7 @@ export class Ledger extends EventEmitter {
     // stopped bypassing it.
     if (!this._membershipPool.some(b => b.id === block.id)) {
       this._membershipPool.push(block);
+      this.blocks.set(block.id, block);   // as addSealedBatch does: a pooled block is a block this ledger holds
       if (this._dbOpen) { try { await this.db.put(`block:${block.id}`, block.serialize()); } catch { /* in-memory fallback */ } }
       await this._persistMembershipPool();
     }
@@ -363,6 +787,7 @@ export class Ledger extends EventEmitter {
   }
 
   async addSealedBatch(txs, opts = {}) {
+    this._assertDiskRoom();
     if (!Array.isArray(txs)) {
       throw new Error('addSealedBatch: txs must be an array');
     }
@@ -463,7 +888,16 @@ export class Ledger extends EventEmitter {
   // the set, per sealBlocksIntoFaces / sortFacesByHash), and seals ALL complete faces immediately — the
   // canonical set IS the agreement the seal round used to negotiate. This is the same convergence primitive as
   // xvsm.rebuildFromCanonical, extended from the verkle STATE root to the CUBE LEDGER.
+  // The flag that holds intermediate pool persists off is cleared on every exit, a throw included: a rebuild that
+  // died half way must not leave pool persistence disabled for the rest of the process.
   async rebuildFromAnchors(anchors) {
+    this._assertDiskRoom();   // before the wipe: a rebuild that cannot write its rows must not delete them
+    return this._withSealLock(async () => {
+      try { return await this._rebuildFromAnchors(anchors); } finally { this._rebuilding = false; }
+    });
+  }
+
+  async _rebuildFromAnchors(anchors) {
     const list = Array.isArray(anchors) ? anchors : [];
 
     // ⛔ 0a. A REBUILD THAT WOULD EMPTY THE CHAIN IS REFUSED, AND NOTHING IS TOUCHED.
@@ -498,6 +932,10 @@ export class Ledger extends EventEmitter {
         return { refused: 'would-empty-the-chain', reason, requested: list.length, would_rebuild: 0, untyped: dryUntyped, rejected: dryRejected, evicted_skipped: dryEvicted, blocks_held: held, anchors: [], faces_sealed: 0, wiped: 0, cubes: this.cubes.size };
       }
     }
+
+    // The canonical cursor row describes the set this rebuild replaces. Drop it before any state, in memory or on
+    // disk, changes; a throw here leaves the ledger as it was.
+    await this.clearCanonCursor();
 
     // 0. RESCUE WHAT THE ANCHOR SET CANNOT RE-DERIVE, BEFORE THE WIPE.
     //
@@ -539,12 +977,18 @@ export class Ledger extends EventEmitter {
           // deterministic answer; a block that carries neither gets 0n rather than a borrowed clock.
           const own = blockTimestampNanos(raw);
           if (own !== null) b.timestamp = own;
+          delete b.seal;   // its stamp belongs to the log being wiped; the reseal below stamps it again
           preserved.push(b);
         }
       } catch { /* no blocks yet */ }
       preserved.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
     }
     // 1. WIPE — in-memory + persisted. Nothing of the old divergent chain survives.
+    // From here to the final persist the pool is in flight: a block admitted meanwhile (addSealedBatch,
+    // addTransaction) writes its own body but not the pool, which the rebuild persists ONCE when it has sealed.
+    // MEASURED 2026-11-13 on 0.1.30: every finalized tx during step 2b rewrote the whole in-flight pool (about
+    // 160k ids, 3.04 MB), 207 times in one boot.
+    this._rebuilding = true;
     this.blocks = new Map();
     this.cubes = new Map();
     if (this.cubesByFaceIndex instanceof Map) this.cubesByFaceIndex = new Map();
@@ -567,15 +1011,20 @@ export class Ledger extends EventEmitter {
     this.pendingFacesByLevel = new Map();
     this.nextCubeId = 0;
     if (this._dbOpen) {
-      // FACES ARE DERIVED STATE, NOT A KEYSPACE. No code path has ever written a `face:` row — blocks are
-      // persisted, cubes are persisted, and a face is re-sealed deterministically from its nine blocks on
-      // every boot and every rebuild (that determinism is the whole convergence argument). Clearing a
-      // keyspace nobody writes is a phantom: it read as durable face state that a rebuild had to discard,
-      // which is exactly backwards. The in-memory formation state above IS the reset.
+      // FACES HAVE NO KEYSPACE OF THEIR OWN. No code path writes a `face:` row. A face lives in its nine block
+      // rows: since 0.1.31 each sealed row carries its seal stamp {s, k, c?}, and a boot replays the stamps in
+      // counter order to rebuild the faces and cubes this ledger sealed, in that order (_planReplay,
+      // _replaySeals). Wiping `block:` here therefore wipes the seal log with it, and the counter restarts at 0
+      // below. The in-memory formation state above is reset alongside.
       for (const pfx of ['block:', 'cube:', 'pool:']) {
         try { await this.db.clear({ gte: pfx, lt: pfx.slice(0, -1) + ';' }); } catch { /* in-memory fallback */ }
       }
+      this._persistedPool = new Set();   // the pool keyspace is empty now, the legacy list with it
+      this._legacyPoolKey = false;
+      this._pendingFacesWritten = null;
     }
+    // The seal log starts again with the chain it describes: every face this rebuild seals is numbered from 0.
+    this._sealSeq = this._dbOpen ? 0 : null;
     // 2. Content-dedup (one anchor event:hash = one block) and DETERMINISTIC order (by hash then event), so
     //    admission order is identical on every node regardless of how the anchors were delivered.
     const seen = new Set();
@@ -595,6 +1044,7 @@ export class Ledger extends EventEmitter {
     }
     uniq.sort((x, y) => (x.hash < y.hash ? -1 : x.hash > y.hash ? 1 : (x.event < y.event ? -1 : x.event > y.event ? 1 : 0)));
     let untyped = 0, rejected = 0, rebuilt = 0;
+    const rebuiltIds = new Set();   // anchors this rebuild minted with no row yet
     for (const a of uniq) {
       // EVERY TRANSACTION IS TYPED BY ITS XID (operator, 2026-09-16). An anchor is a type-7 pointer datum whose
       // {xid, nonce, prior} the broker mined at submit time; the xid chains to the prior anchor, so it is NOT a
@@ -616,16 +1066,27 @@ export class Ledger extends EventEmitter {
       block.timestamp = anchorTimestampNanos(a.ts);
       this.blocks.set(block.id, block);
       this._membershipPool.push(block);
+      rebuiltIds.add(block.id);
     }
     // 2b. RE-ADMIT the rescued non-anchor blocks. They are appended AFTER the anchors and in id order, so the
     //     rebuilt chain stays a pure function of (canonical set, local non-anchor set) rather than of the
     //     order rows happened to come off disk.
+    let readmit = [];
+    const flushReadmit = async () => {
+      if (!readmit.length || !this._dbOpen) { readmit = []; return; }
+      const ops = readmit; readmit = [];
+      try { await this.db.batch(ops); } catch { /* in-memory fallback */ }
+    };
     for (const block of preserved) {
       if (this.blocks.has(block.id)) continue;
       this.blocks.set(block.id, block);
       this._membershipPool.push(block);
-      if (this._dbOpen) { try { await this.db.put(`block:${block.id}`, block.serialize()); } catch { /* in-memory fallback */ } }
+      if (this._dbOpen) {
+        readmit.push({ type: 'put', key: `block:${block.id}`, value: block.serialize() });
+        if (readmit.length >= POOL_BATCH) await flushReadmit();
+      }
     }
+    await flushReadmit();
     // 3. Seal every complete 9-block face deterministically. Loop because a future _sealReadyFaces may seal one
     //    face per call; today it drains the whole pool in one pass, so the second iteration returns 0 and stops.
     //    QUIETLY: the reseal emits no block:added. Its only listener that changes anything is the state machine,
@@ -640,11 +1101,16 @@ export class Ledger extends EventEmitter {
     this._quietSeal = true;
     try {
       for (;;) {
-        const r = await this._sealReadyFaces();
+        const r = await this._sealReadyFacesNow();
         faces += (r && r.sealedFaces) || 0;
         if (!r || r.sealedFaces === 0 || ++guard > 200000) break;
       }
     } finally { this._quietSeal = false; }
+    this._rebuilding = false;
+    // v0.1.31: the anchors left pooled (at most 8 after the seal) get their row, BEFORE their pool keys, so a boot
+    // finds every pooled member's body and a crash between the two leaves a row the boot refuses to replay rather
+    // than a pool key with nothing behind it. 0.1.30 wrote no row for them, and a restart dropped them from the pool.
+    await this._writePooledRows(this._membershipPool.filter(b => rebuiltIds.has(b.id)));
     await this._persistMembershipPool();
     // SAY WHAT WAS DESTROYED. A rebuild clears the whole block/cube/face/pool keyspace and nothing anywhere
     // wrote a line about it: SirKit watched this box lose 13,750 block rows and regain 10,500 over one day
@@ -708,6 +1174,22 @@ export class Ledger extends EventEmitter {
       fresh.push({ a, block });
     }
     fresh.sort((x, y) => (x.a.hash < y.a.hash ? -1 : x.a.hash > y.a.hash ? 1 : (x.a.event < y.a.event ? -1 : x.a.event > y.a.event ? 1 : 0)));
+    // ⛔ NOTHING FRESH AND NOTHING TO SEAL IS NOT A WRITE. The self-feed calls this every ~90 s, and on 0.1.30 a
+    // tick with 0 fresh anchors still read every pooled row's body and rewrote the whole pool list (3.04 MB at
+    // 160k members). With fewer than 9 pooled, _sealReadyFaces seals nothing, so the result is already known.
+    if (fresh.length === 0 && this._membershipPool.length < 9) {
+      return { appended: 0, held, untyped, rejected, evicted_skipped: evictedSkipped, blocks: this.blocks.size, faces_sealed: 0, cubes: this.cubes.size, cubes_new: 0, persisted_new: 0, pooled: this._membershipPool.length };
+    }
+    this._assertDiskRoom();
+    return this._withSealLock(() => this._appendFresh(fresh, { list, held, untyped, rejected, evictedSkipped }));
+  }
+
+  async _appendFresh(fresh, { list, held, untyped, rejected, evictedSkipped }) {
+    // Re-checked under the lock: a rebuild that ran while this append waited may already hold some of them.
+    fresh = fresh.filter(({ a, block }) => {
+      if (this._anchorKeys.has(`${a.event}:${a.hash}`) || this.blocks.has(block.id)) { held++; return false; }
+      return true;
+    });
     // Which of the rows ALREADY pooled are durable: a rescued block or a live submission was written when it was
     // pooled, a rebuilt anchor was not. Sealing writes every member, so only the not-yet-durable ones are new rows.
     const pooledBefore = this._membershipPool.slice();
@@ -727,14 +1209,20 @@ export class Ledger extends EventEmitter {
     this._quietSeal = true;
     try {
       for (;;) {
-        const r = await this._sealReadyFaces();
+        const r = await this._sealReadyFacesNow();
         faces += (r && r.sealedFaces) || 0;
         if (!r || r.sealedFaces === 0 || ++guard > 200000) break;
       }
     } finally { this._quietSeal = false; }
-    await this._persistMembershipPool();
     const left = new Set(this._membershipPool.map((b) => b.id));
-    let persistedNew = 0;
+    // The rows still pooled that have no body on disk (fresh anchors, and rebuilt ones a 0.1.30 rebuild left
+    // unwritten) are written before their pool keys, as the rebuild writes its leftover.
+    const freshIds = new Set(fresh.map(({ block }) => block.id));
+    const beforeIds = new Set(pooledBefore.map((b) => b.id));
+    const unwritten = this._membershipPool.filter((b) => freshIds.has(b.id) || (beforeIds.has(b.id) && !durable.has(b.id)));
+    const leftoverRows = await this._writePooledRows(unwritten);
+    await this._persistMembershipPool();
+    let persistedNew = leftoverRows;
     for (const b of pooledBefore) if (!left.has(b.id) && !durable.has(b.id)) persistedNew++;
     for (const { block } of fresh) if (!left.has(block.id)) persistedNew++;
     const out = {
@@ -805,17 +1293,20 @@ export class Ledger extends EventEmitter {
       catch { /* in-memory fallback */ }
     }
     this._anchorKeys.delete(key);
-    // Scan the keyspace, not this.blocks: addTransaction persists a block and pools it WITHOUT putting it in
-    // this.blocks (that map is populated by seal/rebuild paths), so an in-memory sweep alone deletes nothing.
+    // Scan the keyspace, not this.blocks: a 0.1.30 boot held only pooled blocks in memory, and a row can exist that
+    // this process never loaded, so an in-memory sweep alone can miss rows.
     let rows = 0;
+    let stampedGone = false;
     if (this._dbOpen) {
       const doomed = [];
       try {
         for await (const [k, v] of this.db.iterator({ gte: 'block:', lt: 'block;' })) {
           let raw; try { raw = JSON.parse(v.toString()); } catch { continue; }
-          if (contentKey(raw && raw.tx) === key) doomed.push(k.toString().slice('block:'.length));
+          if (contentKey(raw && raw.tx) === key) { doomed.push(k.toString().slice('block:'.length)); if (raw.seal) stampedGone = true; }
         }
       } catch { /* no blocks yet */ }
+      // A sealed row deleted leaves a hole in the seal log: the next boot restores no cubes (a rebuild restarts it).
+      if (stampedGone) this._sealLogBroken('a sealed row was evicted');
       for (const id of doomed) {
         try { await this.db.del(`block:${id}`); rows++; } catch { /* already gone */ }
         this.blocks.delete(id);
@@ -935,8 +1426,19 @@ export class Ledger extends EventEmitter {
     return r;
   }
 
-  async sealAgreedBlocks(agreedBlocks) {
-    const present = agreedBlocks.filter(b => this._membershipPool.some(p => p.id === b.id));
+  sealAgreedBlocks(agreedBlocks) {
+    return this._withSealLock(() => this._sealAgreedBlocksNow(agreedBlocks));
+  }
+
+  async _sealAgreedBlocksNow(agreedBlocks) {
+    // The pool's own objects, once each: the face is built from what this ledger holds, never from a caller's copy.
+    const byId = new Map(this._membershipPool.map(b => [b.id, b]));
+    const present = [];
+    const took = new Set();
+    for (const b of agreedBlocks || []) {
+      const own = b && byId.get(b.id);
+      if (own && !took.has(own.id)) { took.add(own.id); present.push(own); }
+    }
     const { faces } = sealBlocksIntoFaces(present);
     const face = faces[0];
     if (!face) return null;                              // < 9 present (already sealed / incomplete) → no-op
@@ -944,11 +1446,19 @@ export class Ledger extends EventEmitter {
     for (const [position, block] of face.blocks.entries()) {
       block.setLocation({ faceIndex: 0, position, cubeIndex: 0, cubeSequentialIndex: null, level: 1 });
     }
+    this._stampFace(face, 'a');
     if (this._dbOpen) {
+      // The nine rows and the members' pool keys in one batch, as _sealReadyFacesNow does.
+      const ops = [];
+      const unpooled = [];
       for (const block of face.blocks.values()) {
-        try { await this.db.put(`block:${block.id}`, block.serialize()); } catch { /* in-memory fallback */ }
+        ops.push({ type: 'put', key: `block:${block.id}`, value: block.serialize() });
+        if (this._persistedPool.has(block.id)) { ops.push({ type: 'del', key: `pool:m:${block.id}` }); unpooled.push(block.id); }
       }
+      try { await this.db.batch(ops); for (const id of unpooled) this._persistedPool.delete(id); }
+      catch { this._sealLogBroken('agreed face rows not written'); /* in-memory fallback */ }
     }
+    for (const block of face.blocks.values()) this.blocks.set(block.id, block);
     const sealedIds = new Set(Array.from(face.blocks.values()).map(b => b.id));
     this._membershipPool = this._membershipPool.filter(b => !sealedIds.has(b.id));
     this._pendingCubeFaces.push(face);                   // hand to L2 agreement (never a local cube pick)
@@ -996,10 +1506,32 @@ export class Ledger extends EventEmitter {
   // NOTE: cube.index / block cubeSequentialIndex are NODE-LOCAL coordinate metadata, consensus-IRRELEVANT — they
   // are NOT in the persisted cubeData (which is {id, merkleRoot, faces:[0,1,2] hash-sorted, validatorAvgTs, level})
   // and MUST NOT be folded into any consensus hash at a future level.
-  async sealAgreedCube(agreedFaces) {
-    const rootsInPool = new Set(this._pendingCubeFaces.map(f => f.getMerkleRoot()));
-    const present = agreedFaces.filter(f => rootsInPool.has(f.getMerkleRoot())).slice(0, 3);
+  sealAgreedCube(agreedFaces) {
+    return this._withSealLock(() => this._sealAgreedCubeNow(agreedFaces));
+  }
+
+  async _sealAgreedCubeNow(agreedFaces) {
+    // This ledger's own pending faces, once per root: their blocks carry the stamps the cube extends.
+    const byRoot = new Map(this._pendingCubeFaces.map(f => [f.getMerkleRoot(), f]));
+    const present = [];
+    for (const f of agreedFaces || []) {
+      const own = f && byRoot.get(f.getMerkleRoot());
+      if (own && !present.includes(own)) present.push(own);
+      if (present.length === 3) break;
+    }
     if (present.length < 3) return null;                 // incomplete / already sealed → no-op
+    // The cube's place in the seal log, on all 27 members. A member whose face is not an agreed face of this log
+    // (sealed with the log off, or by another path) means the log cannot describe this cube: it stops here.
+    if (this._sealSeq !== null) {
+      const members = present.flatMap(f => Array.from(f.blocks.values()));
+      if (members.every(b => b.seal && b.seal.k === 'a' && b.seal.c === undefined)) {
+        const c = this._sealSeq++;
+        for (const b of members) b.seal = { ...b.seal, c };
+      } else {
+        for (const b of members) delete b.seal;
+        this._sealLogBroken('a cube from faces outside the log');
+      }
+    }
     const cube = new Cube();                             // constructor hrtime ts is inert (faces provide avg ts; keyed by content id below)
     for (const face of present) cube.addFace(face);      // at the 3rd, cube.id = _calculateCubeId() (content)
     const sealedRoots = new Set(present.map(f => f.getMerkleRoot()));
@@ -1018,7 +1550,12 @@ export class Ledger extends EventEmitter {
    * @private
    * @returns {Promise<{sealedFaces: number, pooled: number}>}
    */
-  async _sealReadyFaces() {
+  _sealReadyFaces() {
+    return this._withSealLock(() => this._sealReadyFacesNow());
+  }
+
+  // The body, for callers that already hold the seal lock (a rebuild, an append).
+  async _sealReadyFacesNow() {
     const { faces, leftover } = sealBlocksIntoFaces(this._membershipPool);
     this._membershipPool = leftover;
 
@@ -1037,11 +1574,20 @@ export class Ledger extends EventEmitter {
           level: 1,
         });
       }
-      // Persist each sealed block (parity with the incremental path).
+      // Persist each sealed block (parity with the incremental path), the face's nine rows in one batch.
+      // Stamped first, so the nine rows carry their place in the seal log.
+      this._stampFace(face, 'r');
       if (this._dbOpen) {
+        // A member whose pool key is on disk loses it in the SAME batch, so no crash can leave a sealed block
+        // listed as pooled (the next boot would pool it again and seal it into a second face).
+        const ops = [];
+        const unpooled = [];
         for (const block of face.blocks.values()) {
-          try { await this.db.put(`block:${block.id}`, block.serialize()); } catch { /* in-memory fallback */ }
+          ops.push({ type: 'put', key: `block:${block.id}`, value: block.serialize() });
+          if (this._persistedPool.has(block.id)) { ops.push({ type: 'del', key: `pool:m:${block.id}` }); unpooled.push(block.id); }
         }
+        try { await this.db.batch(ops); for (const id of unpooled) this._persistedPool.delete(id); }
+        catch { this._sealLogBroken('face rows not written'); /* in-memory fallback */ }
       }
       // Feed the sealed face into the existing cube-formation pipeline. Merkle
       // roots are pure functions of block membership + hash-sort, so the cube
@@ -1153,7 +1699,7 @@ export class Ledger extends EventEmitter {
       targetCube = new Cube(BigInt(k));
       targetCube.index = k;                      // sequential index = ordinal, identical on every node
       this.cubes.set(cubeTimestampKey, targetCube);
-      await this._gossipCube(targetCube);
+      if (!this._replaying) await this._gossipCube(targetCube);   // a replayed cube was announced when it was sealed
     }
     face.index = slot;                            // faceIndex IS the slot
 
@@ -1178,8 +1724,9 @@ export class Ledger extends EventEmitter {
     // Clean up pending face (use timestamp key)
     this.pendingFaces.delete(faceTimestampKey);
     
-    // Emit face complete event (faceIndex will be set when cube is finalized)
-    this.emit('face:complete', { 
+    // Emit face complete event (faceIndex will be set when cube is finalized). Not on a boot replay: the face was
+    // proved when it was sealed.
+    if (!this._replaying) this.emit('face:complete', { 
       face, 
       faceIndex: face.index, 
       validatorAverageTimestamp: faceAvgTimestamp,
@@ -1235,13 +1782,6 @@ export class Ledger extends EventEmitter {
       level: 1 // Level 1 atomic cubes
     };
 
-    if (this._dbOpen) {
-      try {
-        await this.db.put(`cube:${cube.id}`, JSON.stringify(cubeData));
-      } catch (error) {
-        console.warn('Database not available for cube storage:', error?.message || error);
-      }
-    }
 
     // RE-PERSIST THE MEMBER BLOCKS. The loop above mutates block.location.{faceIndex,position,cubeIndex,
     // cubeSequentialIndex} + updateCoordinates() IN MEMORY ONLY — every block was already db.put at :241/:350/:410
@@ -1256,13 +1796,25 @@ export class Ledger extends EventEmitter {
     // Nodes holding different cube SETS assign different sequential indices to the same cube, so a cross-node
     // digest taken over block records WILL diverge on nodes that agree perfectly — the same trap set_digest set.
     // Join membership on location.cubeIndex (the content cube id under consensus-v2); never on the seq index.
+    // v0.1.31: the cube row and its 27 member rows are ONE batch, so no crash leaves a cube on disk whose members
+    // still name their pre-cube location, or the reverse. A boot replay writes nothing: the rows are the source.
+    if (this._replaying) {
+      await this._checkRecursiveCubeFormation(cube);
+      return;
+    }
     if (this._dbOpen) {
+      const ops = [{ type: 'put', key: `cube:${cube.id}`, value: JSON.stringify(cubeData) }];
       for (const face of cube.faces.values()) {
         for (const block of face.blocks.values()) {
           // Higher-level faces hold Cubes, not Blocks (_checkRecursiveCubeFormation) — those have no serialize().
           if (typeof block?.serialize !== 'function') continue;
-          try { await this.db.put(`block:${block.id}`, block.serialize()); } catch { /* in-memory fallback */ }
+          ops.push({ type: 'put', key: `block:${block.id}`, value: block.serialize() });
         }
+      }
+      try { await this.db.batch(ops); }
+      catch (error) {
+        console.warn('Database not available for cube storage:', error?.message || error);
+        this._sealLogBroken('cube rows not written');
       }
     }
 
@@ -1481,8 +2033,8 @@ export class Ledger extends EventEmitter {
     
     dlog(`✓ Level ${level} cube complete with 3 faces (hash-sorted)`);
     
-    // Emit event for cube completion
-    this.emit('supercube:complete', { 
+    // Emit event for cube completion (not on a boot replay)
+    if (!this._replaying) this.emit('supercube:complete', { 
       level: level, 
       cube: cube
     });

@@ -65,10 +65,32 @@ export class StateMachine extends EventEmitter {
       // rows still need to be replayed, or an unfinished load reads as an empty tree.
       await this.stateTree.ready();
       await this._loadDiffs();
+      await this._loadCanonKeys();
       await this._loadTransactionLog();
     } catch (error) {
       this._dbOpen = false;
     }
+  }
+
+  // THE CANONICAL KEY SET OUTLIVES THE PROCESS (v0.1.31). appendCanonical extends the set the tree was last rebuilt
+  // to, and that set lived only in memory, so every restart refused the first append and the node paid a full
+  // rebuild (about 60 s and every block row rewritten on the live set) to get back to where it already was. The set
+  // is written as one `canon:k:<key>` row per key plus a count, `canon:n`, written last by a rebuild and in the same
+  // batch as the keys by an append. It is restored only when the rows found match the count: a set that is not
+  // whole is not used, and the next tick rebuilds as before.
+  async _loadCanonKeys() {
+    let n = null;
+    try {
+      const raw = await this.db.get('canon:n');
+      if (raw !== undefined && raw !== null) n = Number(raw.toString());
+    } catch { /* never written */ }
+    if (!Number.isSafeInteger(n) || n < 0) return;
+    const keys = new Set();
+    try {
+      for await (const [k] of this.db.iterator({ gte: 'canon:k:', lt: 'canon:k;' })) keys.add(k.toString().slice('canon:k:'.length));
+    } catch { return; }
+    if (keys.size === n) this._canonKeys = keys;
+    else console.warn(`[XVSM] canonical key set not restored: ${keys.size} row(s), count says ${n}; the next tick rebuilds`);
   }
   
   async _loadDiffs() {
@@ -322,6 +344,13 @@ export class StateMachine extends EventEmitter {
   async rebuildFromCanonical(anchors) {
     const list = Array.isArray(anchors) ? anchors : [];
     const out = { requested: list.length, applied: 0, skipped: 0, state_root: null, started: true };
+    // The persisted key set goes first, its count before its rows, so a rebuild that dies part way leaves no set a
+    // boot would restore.
+    this._canonKeys = null;
+    if (this._dbOpen) {
+      try { await this.db.del('canon:n'); } catch { /* none */ }
+      try { await this.db.clear({ gte: 'canon:k:', lt: 'canon:k;' }); } catch { /* none */ }
+    }
     await this.stateTree.clear();
     this.diffs = [];
     this._diffIndex.clear();
@@ -357,6 +386,18 @@ export class StateMachine extends EventEmitter {
     }
     // The key set this tree was rebuilt to, kept for appendCanonical: an append extends exactly this set and
     // removes anything else, so the tree stays the same function of the canonical set a rebuild makes it.
+    // Persisted in batches, the count last.
+    if (this._dbOpen) {
+      try {
+        let ops = [];
+        for (const key of keys) {
+          ops.push({ type: 'put', key: `canon:k:${key}`, value: '' });
+          if (ops.length >= 1000) { await this.db.batch(ops); ops = []; }
+        }
+        ops.push({ type: 'put', key: 'canon:n', value: String(keys.size) });
+        await this.db.batch(ops);
+      } catch { /* not persisted: the next boot holds no set and rebuilds, as before */ }
+    }
     this._canonKeys = keys;
     out.state_root = this.stateTree.getRoot();
     return out;
@@ -407,9 +448,21 @@ export class StateMachine extends EventEmitter {
         this.diffs.forEach((d, i) => this._diffIndex.set(d.identity(), i));
       }
     }
+    const added = [];
     for (const a of list) {
       if (!a || !a.event || !a.hash) { out.skipped++; continue; }
-      try { this._canonKeys.add(await this._insertCanonical(a)); out.applied++; } catch { out.skipped++; }
+      try {
+        const key = await this._insertCanonical(a);
+        if (!this._canonKeys.has(key)) { this._canonKeys.add(key); added.push(key); }
+        out.applied++;
+      } catch { out.skipped++; }
+    }
+    // The new keys and the new count in one batch; an append that adds no key writes nothing here.
+    if (added.length && this._dbOpen) {
+      const ops = added.map((key) => ({ type: 'put', key: `canon:k:${key}`, value: '' }));
+      ops.push({ type: 'put', key: 'canon:n', value: String(this._canonKeys.size) });
+      try { await this.db.batch(ops); }
+      catch { try { await this.db.del('canon:n'); } catch { /* the boot finds a count that does not match */ } }
     }
     out.state_root = this.stateTree.getRoot();
     return out;

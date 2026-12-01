@@ -15,6 +15,19 @@
 //! This crate is the Rust port target of `packages/cubic-ledger` (JS/WASM). The geometry
 //! constants and `digital_root` below are the real, verified primitives; ledger/cube/face
 //! assembly is ported from the JS reference module by module.
+//!
+//! PORTED against JS-emitted vectors (`tests/vectors/`): [`placement_root`] (the 1-9 root),
+//! [`micromine`] (oid / nonce / xid content addressing) and [`deterministic_placement`] (blocks → faces →
+//! cubes → higher levels). NOT ported: the SQLite store, anchoring pipeline, cube sync and eviction.
+
+pub mod deterministic_placement;
+pub mod micromine;
+pub mod placement_root;
+
+pub(crate) fn sha256_hex(b: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect()
+}
 
 /// A face is sealed from exactly this many blocks.
 pub const FACE_SIZE: usize = 9;
@@ -42,7 +55,8 @@ pub fn sealed_faces(blocks: usize) -> usize {
     blocks / FACE_SIZE
 }
 
-/// How many full cubes a set of `faces` sealed faces yields.
+/// UPPER BOUND on the cubes `faces` sealed faces can yield. Cubes are slotted (face root mod 3), so the real
+/// count is set by the emptiest slot and is usually lower: use [`deterministic_placement::place`] for it.
 pub fn sealed_cubes(faces: usize) -> usize {
     faces / CUBE_FACES
 }

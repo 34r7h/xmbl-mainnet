@@ -8,6 +8,13 @@
 //! (`CurveSource`) derives parameter material from the cube-of-cubes ledger geometry;
 //! it is specified but not yet the production signer — see `packages/identity`.
 //! Rust port target of `packages/identity` (JS/WASM MAYO artifact in `mayo-cube/`).
+//!
+//! PORTED against JS-emitted vectors (`tests/vectors/snp.json`): the SEV-SNP report parser and report
+//! checks plus the VM side of attested key release — [`snp`]. ⛔ [`snp`] does NOT verify the AMD
+//! certificate chain; it is not an attestation verifier on its own (see its module docs). NOT ported: MAYO
+//! signing, delegation chains, the keystore.
+
+pub mod snp;
 
 /// Signature schemes an identity's keypair may belong to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

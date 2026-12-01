@@ -8,6 +8,15 @@
 //! validator cartel. Transactions advance through a five-stage mempool. A transaction
 //! whose user cannot be resolved can never advance.
 //! Rust port target of `packages/consensus`.
+//!
+//! PORTED against JS-emitted vectors (`tests/js_parity.rs`): [`seal_agreement`] (candidate prefix, set hash,
+//! quorum decision), [`seal_round`] (the stateful round orchestrator, driven over a scripted bus) and
+//! [`leader_election`] (explicit clock). NOT ported: the transaction workflow (SQLite), gossip (libp2p), the
+//! validation worker, and signer keys (MAYO) — see `crates/PORTING.md`.
+
+pub mod leader_election;
+pub mod seal_agreement;
+pub mod seal_round;
 
 /// The five mempool stages a transaction advances through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

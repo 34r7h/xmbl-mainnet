@@ -20,6 +20,8 @@ import { ConnectionManager } from './connection.js';
 import { isPublicMultiaddr } from './addr.js';
 import { PeerCache } from './peer-cache.js';
 import { plugRandomWalkLeak } from './random-walk-leak.js';
+import { peerIdFromString } from '@libp2p/peer-id';
+import { isRelayed } from './streams.js';
 
 // The mesh's OWN Kademlia namespace — see the dht service in start(). Exported so a test can hold it.
 export const XMBL_KAD_PROTOCOL = '/xmbl/kad/1.0.0';
@@ -46,6 +48,16 @@ function wssHttpPathWebSockets(init) {
 
 export { isPublicMultiaddr } from './addr.js';
 
+// mDNS ON OR OFF. mDNS is LAN multicast, and every node on the segment answers it, so a node a test starts on a
+// machine that also runs a live node finds that live node and joins its mesh: the test's peers, gossip and seals
+// reach the live chain. `mdns: false` (or true) in the options decides for one node. With no option,
+// XMBL_MDNS=0 turns it off for every node in the process; scripts/run-node-tests.mjs sets it for every suite.
+// Any other value, or none, keeps it on, as before.
+export function mdnsEnabled(options = {}, env = process.env) {
+  if (options.mdns !== undefined) return options.mdns !== false;
+  return env.XMBL_MDNS !== '0';
+}
+
 export class XNNode extends EventEmitter {
   constructor(options = {}) {
     super();
@@ -56,6 +68,7 @@ export class XNNode extends EventEmitter {
     };
     this.node = null;
     this.started = false;
+    this.relayServer = false;
     this.discovery = null;
     this.pubsub = null;
     this.connectionManager = new ConnectionManager(options.connectionManager || {});
@@ -129,14 +142,23 @@ export class XNNode extends EventEmitter {
     // SELF-ELECTING RELAY SERVER (see isPublicMultiaddr in addr.js). '1' forces on, '0' forces off, and a box
     // that can already be dialed elects itself — so the mesh has a relay the moment one public node exists,
     // instead of the moment somebody remembers to touch a marker file.
-    const relayServer = process.env.XMBL_RELAY_SERVER === '1'
+    // `relayServer: true` (the node config's roles.relay, via the module manager) forces it on like '1'.
+    const forced = process.env.XMBL_RELAY_SERVER === '1' || (process.env.XMBL_RELAY_SERVER !== '0' && this.options.relayServer === true);
+    const relayServer = forced
       || (process.env.XMBL_RELAY_SERVER !== '0' && publicAddrs.length > 0);
+    this.relayServer = relayServer;   // read by core/modules.js moduleStatus: what ran, not what was asked
     if (relayServer) {
       // The public, dialable box hops traffic for the NAT'd ones. Generous reservation limits — this is a
       // trusted first-party mesh, not an open relay, and starving reservations is what leaves a node undialable.
-      services.relay = circuitRelayServer({ reservations: { maxReservations: Infinity, defaultDurationLimit: 10 * 60 * 1000 } });
-      console.log(`[xn] circuit-relay SERVER enabled (${process.env.XMBL_RELAY_SERVER === '1' ? 'forced by XMBL_RELAY_SERVER=1' : `self-elected: public address ${publicAddrs[0]}`})`);
+      // RELAYED BULK DATA. circuit-relay-v2 caps every relayed connection at 128 KiB unless the server says
+      // otherwise, which makes a relayed direct stream useless for replication. XMBL_RELAY_DATA_LIMIT (bytes)
+      // raises it on a relay that chooses to carry bulk; unset keeps the library default.
+      const relayDataLimit = /^\d+$/.test(process.env.XMBL_RELAY_DATA_LIMIT || '') ? BigInt(process.env.XMBL_RELAY_DATA_LIMIT) : undefined;
+      services.relay = circuitRelayServer({ reservations: { maxReservations: Infinity, defaultDurationLimit: 10 * 60 * 1000, ...(relayDataLimit ? { defaultDataLimit: relayDataLimit } : {}) } });
+      console.log(`[xn] circuit-relay SERVER enabled (${process.env.XMBL_RELAY_SERVER === '1' ? 'forced by XMBL_RELAY_SERVER=1' : forced ? 'roles.relay' : `self-elected: public address ${publicAddrs[0]}`})`);
     }
+    this.mdns = mdnsEnabled(this.options);
+    if (!this.mdns) console.log(`[xn] mDNS off (${this.options.mdns === false ? 'mdns: false' : 'XMBL_MDNS=0'}): no LAN discovery`);
     const libp2pOptions = {
       addresses: {
         listen,
@@ -154,8 +176,9 @@ export class XNNode extends EventEmitter {
       streamMuxers: [yamux()],
       // mdns() stays: LAN discovery is not the bug, being LAN-ONLY was. The WAN half is services.dht,
       // which libp2p registers as a discovery source through the peer-discovery symbol it exposes.
-      // `mdns: false` exists for tests that must prove a peer was reached over the WAN paths and not the LAN.
-      peerDiscovery: this.options.mdns === false ? [] : [mdns()],
+      // `mdns: false` exists for tests that must prove a peer was reached over the WAN paths and not the LAN, and
+      // XMBL_MDNS=0 for every node a test suite starts (mdnsEnabled above).
+      peerDiscovery: this.mdns ? [mdns()] : [],
       services,
     };
     // A5f: use the persisted node key when provided so peer_id is STABLE across
@@ -309,5 +332,46 @@ export class XNNode extends EventEmitter {
 
   isSubscribed(topic) {
     return this.pubsub ? this.pubsub.isSubscribed(topic) : false;
+  }
+
+  // ── DIRECT STREAMS (see src/streams.js) ──────────────────────────────────────────────────────────────
+  /**
+   * Serve `protocol` (e.g. '/microbox/replicate/1.0.0'). `handler(stream, { peer, relayed, connection })` is
+   * called for every inbound stream. `allowRelay` (default true) admits streams over a relayed link.
+   */
+  async handleStream(protocol, handler, { allowRelay = true, maxInboundStreams = 64 } = {}) {
+    if (!this.started) throw new Error('Node must be started before handling streams');
+    await this.node.handle(protocol, (stream, connection) => {
+      const info = { peer: connection.remotePeer.toString(), relayed: isRelayed(connection), connection };
+      Promise.resolve().then(() => handler(stream, info)).catch((err) => { try { stream.abort(err); } catch {} });
+    }, { runOnLimitedConnection: allowRelay, maxInboundStreams });
+  }
+
+  async unhandleStream(protocol) {
+    if (this.node) await this.node.unhandle(protocol);
+  }
+
+  /**
+   * Open a stream to a named peer (peer id string, or a multiaddr ending in /p2p/<id>). Prefers a direct
+   * connection; when only a relayed one exists and `allowRelay` is true it uses the relay (dcutr upgrades
+   * relayed links to direct ones in the background, so a later stream may be direct). Returns
+   * `{ stream, relayed, peer }`.
+   */
+  async openStream(peer, protocol, { allowRelay = true, signal } = {}) {
+    if (!this.started) throw new Error('Node must be started before opening streams');
+    let target = peer;
+    if (typeof peer === 'string') target = peer.startsWith('/') ? multiaddr(peer) : peerIdFromString(peer);
+    const stream = await this.node.dialProtocol(target, protocol, { runOnLimitedConnection: allowRelay, signal });
+    const peerStr = typeof peer === 'string' && !peer.startsWith('/') ? peer : String(target.getPeerId?.() ?? target);
+    const conn = this.node.getConnections().find((c) => c.streams?.includes?.(stream))
+      ?? this.node.getConnections(peerIdFromString(peerStr))[0];
+    return { stream, relayed: isRelayed(conn), peer: peerStr };
+  }
+
+  /** Is our current link to `peer` direct (true), relayed only (false), or absent (null)? */
+  linkKind(peer) {
+    const conns = this.node ? this.node.getConnections(peerIdFromString(String(peer))) : [];
+    if (!conns.length) return null;
+    return conns.some((c) => !isRelayed(c)) ? 'direct' : 'relayed';
   }
 }

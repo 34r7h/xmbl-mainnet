@@ -1,4 +1,7 @@
-import { createHash } from 'crypto';
+import { createHash, randomBytes } from 'crypto';
+import { writeFrame, writeJSON, frameReader } from './stream-frames.js';
+
+export const SHARD_PROTOCOL = '/xmbl/shard/1.0.0';
 import { Level } from 'level';
 
 /**
@@ -47,24 +50,144 @@ export class StorageNode {
     // Integration: xclt for payment recording
     this.xclt = options.xclt || null;
     
-    // Subscribe to topics if network available and started
-    if (this.xn && this.xn.started) {
-      this.xn.subscribe(this.requestTopic).catch(() => {});
-      this.xn.subscribe(this.responseTopic).catch(() => {});
-      
-      this.xn.on(`message:${this.requestTopic}`, (data) => {
-        this._handleShardRequest(data);
-      });
-      
-      this.xn.on(`message:${this.responseTopic}`, (data) => {
-        this._handleShardResponse(data);
-      });
+    // Peer writes (another node pushing a shard here over a direct stream) are OFF unless asked for: a node
+    // that accepts bytes from any peer is a free disk for the mesh, so the operator opts in.
+    this.acceptPeerPuts = options.acceptPeerPuts === true;
+    // Where this node can fail together with others (a rack, a host, a region). Placement spreads an object's
+    // shards across distinct domains. Defaults to unique-per-node, which is only true if each node is its own box.
+    this.failureDomain = options.failureDomain || null;
+    this.shardProtocol = options.shardProtocol || SHARD_PROTOCOL;
+    this._pending = new Map(); // shardId -> [{ resolve, timer }] for requestShard over pubsub
+    this._attached = false;
 
-      this.xn.subscribe(this.probeRequestTopic).catch(() => {});
-      this.xn.on(`message:${this.probeRequestTopic}`, (data) => {
-        this._handleProbeRequest(data);
-      });
+    // ⛔ A StorageNode built BEFORE xn.start() used to stay off the network for life: the subscribe block
+    // below ran only `if (xn.started)`, and core constructs StorageNode in its constructor, before
+    // `await xn.start()`. So every real node stored shards it could never serve. attachNetwork() is the
+    // subscribe step on its own; core calls it right after the network starts, and calling it here too
+    // keeps the old behaviour for a caller that hands in an already-started node.
+    if (this.xn && this.xn.started) this.attachNetwork().catch(() => {});
+  }
+
+  /**
+   * Put this node on the network: subscribe to the shard and probe topics and serve the direct-stream shard
+   * protocol. Idempotent. Call after `xn.start()`.
+   */
+  async attachNetwork() {
+    if (this._attached || !this.xn || !this.xn.started) return this._attached;
+    this._attached = true;
+    const sub = (topic, fn) => {
+      this.xn.subscribe(topic).catch(() => {});
+      this.xn.on(`message:${topic}`, fn);
+    };
+    sub(this.requestTopic, (data) => this._handleShardRequest(data));
+    sub(this.responseTopic, (data) => this._handleShardResponse(data));
+    sub(this.probeRequestTopic, (data) => this._handleProbeRequest(data));
+    if (typeof this.xn.handleStream === 'function') {
+      await this.xn.handleStream(this.shardProtocol, (stream, info) => this._serveShardStream(stream, info));
     }
+    return true;
+  }
+
+  // ── DIRECT-STREAM SHARD PROTOCOL ─────────────────────────────────────────────────────────────────────
+  // One request per stream. Request: a JSON frame {op:'get'|'has'|'put'|'probe', ...}; for 'put' a second
+  // frame carries the bytes. Response: a JSON frame {ok, ...}; for 'get' a second frame carries the bytes.
+  async _serveShardStream(stream, info) {
+    const r = frameReader(stream);
+    let reply;
+    let bytes = null;
+    try {
+      const req = await r.json();
+      if (req.op === 'get') {
+        const shard = await this.getShard(req.shardId);
+        reply = { ok: true, shardId: shard.shardId, index: shard.index, size: shard.data.length };
+        bytes = shard.data;
+      } else if (req.op === 'stat') {
+        reply = { ok: true, capacity: this.capacity, used: this.used, free: this.capacity - this.used,
+          failureDomain: this.failureDomain, acceptPeerPuts: this.acceptPeerPuts, durable: this.durable === true };
+      } else if (req.op === 'has') {
+        reply = { ok: true, has: this.shards.has(req.shardId) };
+      } else if (req.op === 'probe') {
+        reply = { ok: true, ...(await this.respondToProbe(req)) };
+      } else if (req.op === 'put') {
+        if (!this.acceptPeerPuts) throw new Error('this node does not accept shards from peers (acceptPeerPuts is off)');
+        const data = Buffer.from(await r.next());
+        const meta = req.meta && typeof req.meta === 'object' ? req.meta : {};
+        const shardId = await this.storeShard({ ...meta, index: req.index, data });
+        reply = { ok: true, shardId, from: info?.peer };
+      } else {
+        throw new Error(`unknown op ${req.op}`);
+      }
+    } catch (err) {
+      reply = { ok: false, error: err?.message || String(err) };
+    }
+    await writeJSON(stream, reply);
+    if (bytes) await writeFrame(stream, bytes);
+    await stream.close();
+  }
+
+  async _shardCall(peer, req, payload = null, { allowRelay = true, signal } = {}) {
+    if (!this.xn || typeof this.xn.openStream !== 'function') throw new Error('no network attached');
+    const { stream, relayed } = await this.xn.openStream(peer, this.shardProtocol, { allowRelay, signal });
+    await writeJSON(stream, req);
+    if (payload) await writeFrame(stream, payload);
+    await stream.close();
+    const r = frameReader(stream);
+    const reply = await r.json();
+    if (!reply.ok) throw new Error(`peer ${peer}: ${reply.error}`);
+    const data = req.op === 'get' ? Buffer.from(await r.next()) : null;
+    return { reply, data, relayed };
+  }
+
+  /** Fetch a shard's bytes from a named peer over a direct stream. Verifies the bytes hash to `shardId`. */
+  async fetchShard(peer, shardId, opts) {
+    const { reply, data, relayed } = await this._shardCall(peer, { op: 'get', shardId }, null, opts);
+    if (this._hashShard({ index: reply.index, data }) !== shardId) throw new Error(`integrity: shard ${shardId} from ${peer} does not hash to its id`);
+    return { shardId, index: reply.index, data, relayed };
+  }
+
+  /** Store a shard on a named peer (it must run with acceptPeerPuts). Returns the shardId the peer computed. */
+  async pushShard(peer, shard, opts) {
+    const { data, index, ...meta } = shard;
+    const expect = this._hashShard({ index, data });
+    const { reply, relayed } = await this._shardCall(peer, { op: 'put', index, meta }, data, opts);
+    if (reply.shardId !== expect) throw new Error(`integrity: peer ${peer} stored ${reply.shardId}, expected ${expect}`);
+    return { shardId: reply.shardId, relayed };
+  }
+
+  /** A named peer's storage stats: { capacity, used, free, failureDomain, acceptPeerPuts, durable }. */
+  async peerStat(peer, opts) {
+    return (await this._shardCall(peer, { op: 'stat' }, null, opts)).reply;
+  }
+
+  /** Does a named peer hold this shard? */
+  async peerHasShard(peer, shardId, opts) {
+    return (await this._shardCall(peer, { op: 'has', shardId }, null, opts)).reply.has === true;
+  }
+
+  /** Probe a named peer for possession with a fresh nonce; true only if its proof matches `expectedData`. */
+  async probePeer(peer, shardId, expectedData, opts) {
+    const nonce = randomBytes(16).toString('hex');
+    const { reply } = await this._shardCall(peer, { op: 'probe', shardId, nonce }, null, opts);
+    return reply.held === true && reply.proof === computeProbeProof(nonce, expectedData);
+  }
+
+  /**
+   * Ask the whole mesh for a shard over pubsub (no peer named). Resolves with the first response whose bytes
+   * hash to `shardId`; rejects after `timeoutMs`. Bulk transfers should use fetchShard on a named peer.
+   */
+  requestShard(shardId, { timeoutMs = 10000 } = {}) {
+    if (!this.xn || !this.xn.started) return Promise.reject(new Error('no network attached'));
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const list = (this._pending.get(shardId) || []).filter((w) => w.timer !== timer);
+        if (list.length) this._pending.set(shardId, list); else this._pending.delete(shardId);
+        reject(new Error(`shard ${shardId} not received within ${timeoutMs} ms`));
+      }, timeoutMs);
+      const list = this._pending.get(shardId) || [];
+      list.push({ resolve, timer });
+      this._pending.set(shardId, list);
+      this.xn.publish(this.requestTopic, { shardId }).catch((err) => { clearTimeout(timer); reject(err); });
+    });
   }
 
   async _handleProbeRequest(data) {
@@ -120,9 +243,13 @@ export class StorageNode {
     }
   }
   
-  _handleShardResponse(data) {
-    // Handle incoming shard response
-    // Can be used for shard retrieval
+  _handleShardResponse(msg) {
+    const waiters = msg && this._pending.get(msg.shardId);
+    if (!waiters || !msg.shard) return;
+    const data = Buffer.from(msg.shard.data, 'base64');
+    if (this._hashShard({ index: msg.shard.index, data }) !== msg.shardId) return; // a forged or corrupt answer is ignored, not delivered
+    this._pending.delete(msg.shardId);
+    for (const w of waiters) { clearTimeout(w.timer); w.resolve({ shardId: msg.shardId, index: msg.shard.index, data }); }
   }
 
   // ⛔ A FAILED OPEN USED TO BE SILENT, AND THAT SILENCE WAS A DATA-LOSS TRAP.

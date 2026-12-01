@@ -13,6 +13,7 @@ import { VERSION as CORE_VERSION } from './index.js';
 import { codeDigest } from './release.js';   // the VERSION PROOF: a digest of the @xmbl code this process loaded
 import { feedState, noteCanonicalApplied } from './canonical-feed.js';   // which set this node holds, and who handed it over
 import { CANON_D0, verifyCanonRun } from './canon-digest.js';   // the broker's journal hash chain, recomputed here
+import { moduleStatus } from './modules.js';   // which xmbl modules are live (the `modules` op)
 
 // THE VERSIONS THIS PROCESS IS RUNNING. Each package reads its own manifest at import time (see the VERSION
 // export in every @xmbl/* root), so this names the code in memory — an install that lands on disk after boot
@@ -221,9 +222,18 @@ function dropEvicted(core, anchors) {
 
 // THE CANONICAL CURSOR — where in the broker's journal this node's ledger stands, as {gen, seq, root}.
 //
-// PROCESS-LOCAL ON PURPOSE. The ledger rehydrates its anchor keys and pools on boot but not its blocks, cubes or
-// face accumulators, so an append after a restart would extend state this process never built. A restart
-// therefore forgets the cursor, and the first set after it is a full rebuild — exactly today's path.
+// KEPT ACROSS A RESTART SINCE 0.1.31, AND ONLY WHEN BOTH STORES COME BACK AS THEY WERE. Up to 0.1.30 the cursor
+// was process-local: a boot rehydrated anchor keys and pools but not blocks, cubes or face accumulators, so an
+// append after a restart would have extended state the process never built. 0.1.31 replays the ledger's seal
+// log at boot and persists the state machine's canonical key set, so the cursor is kept in one ledger row
+// (`canon:cursor`, {gen, seq, root, at, canon_n}):
+//   - deleted before any op that writes either store (apply_canonical, rebuild_ledger, append_canonical);
+//   - written after rebuild_ledger or append_canonical has finished in both stores;
+//   - restored at boot (restoreCanonCursor) only if the ledger's seal log replayed and the state machine
+//     loaded a canonical key set of exactly canon_n keys. Any other boot deletes the row and holds no cursor,
+//     and the first set after it is a full rebuild, as in 0.1.30.
+// The row may be missing while this process holds a cursor (its write failed); it is never present when the
+// stores no longer hold the set it names.
 //
 // It is SET only by a full rebuild_ledger that names the numbering (`gen`) and hands rows numbered 1..n whose
 // chain this node recomputes to the root the caller named; anything less leaves the node with no cursor, so a
@@ -239,11 +249,56 @@ export function cursorFromRebuild(req) {
 }
 const cursorView = (c) => (c ? { gen: c.gen, seq: c.seq, root: c.root, at: c.at } : null);
 
+const canonKeyCount = (core) => (core.xvsm && core.xvsm._canonKeys instanceof Set ? core.xvsm._canonKeys.size : null);
+
+// Delete the stored cursor before a write to either store. Throws if the row cannot be deleted, so the write
+// does not start with a cursor on disk that it is about to invalidate.
+async function clearStoredCursor(core) {
+  if (core.xclt && typeof core.xclt.clearCanonCursor === 'function') await core.xclt.clearCanonCursor();
+}
+
+// Store the cursor this process now holds, after the op that set it has finished in both stores. A failed write
+// leaves the row missing: the cursor is lost at the next restart, not wrong.
+async function storeCursor(core) {
+  const c = core.canonCursor;
+  if (!c || !core.xclt || typeof core.xclt.writeCanonCursor !== 'function') return false;
+  const canon_n = canonKeyCount(core);
+  if (canon_n === null) return false;   // no key set to check it against at boot
+  try { return await core.xclt.writeCanonCursor({ gen: c.gen, seq: c.seq, root: c.root, at: c.at, canon_n }); }
+  catch (e) { console.warn(`[XCL] canonical cursor not stored: ${e?.message || e}`); return false; }
+}
+
+// Boot: take the stored cursor back if both stores are the ones it was written over. Returns
+// {restored, reason, cursor}. A row that fails any check is deleted.
+export async function restoreCanonCursor(core) {
+  const x = core && core.xclt;
+  if (!x || typeof x.readCanonCursor !== 'function') return { restored: false, reason: 'ledger has no cursor row' };
+  try { if (typeof x.ready === 'function') await x.ready(); } catch { /* checked below */ }
+  try { if (core.xvsm && typeof core.xvsm.ready === 'function') await core.xvsm.ready(); } catch { /* checked below */ }
+  const row = await x.readCanonCursor();
+  if (!row) return { restored: false, reason: 'no cursor stored' };
+  const refuse = async (reason) => {
+    try { await x.clearCanonCursor(); } catch (e) { reason += `; the row could not be deleted (${e?.message || e})`; }
+    return { restored: false, reason };
+  };
+  if (typeof row.gen !== 'string' || !row.gen || !Number.isSafeInteger(row.seq) || row.seq < 0
+    || typeof row.root !== 'string' || !/^[0-9a-f]{64}$/.test(row.root) || !Number.isSafeInteger(row.canon_n) || row.canon_n < 0) {
+    return refuse('the stored cursor is malformed');
+  }
+  if (!(x._replay && x._replay.ok === true)) return refuse(`the ledger did not replay its seal log (${(x._replay && x._replay.reason) || 'no replay'})`);
+  const n = canonKeyCount(core);
+  if (n === null) return refuse('the state machine holds no canonical key set');
+  if (n !== row.canon_n) return refuse(`the state machine holds ${n} canonical key(s), the cursor was written over ${row.canon_n}`);
+  core.canonCursor = { gen: row.gen, seq: row.seq, root: row.root, at: typeof row.at === 'string' ? row.at : new Date().toISOString() };
+  return { restored: true, reason: 'seal log replayed and canonical key set matches', cursor: cursorView(core.canonCursor) };
+}
+
+// The limit's timer is cleared the moment the call settles. Left pending it held a closure over the call for the
+// whole limit after every answered op, and kept a process that had nothing else to do alive until it fired.
 function withTimeout(promise, ms, label) {
-  return Promise.race([
-    promise,
-    new Promise((_, reject) => setTimeout(() => reject(new Error(`${label} timed out`)), ms)),
-  ]);
+  let timer = null;
+  const limit = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${label} timed out`)), ms); });
+  return Promise.race([promise, limit]).finally(() => clearTimeout(timer));
 }
 
 /**
@@ -296,6 +351,15 @@ export async function createControlServer({ core, config, sockPath, statusSnapsh
       + `, ${replayed.keys_restored} state key(s) re-registered from ${replayed.receipts} receipt(s)${replayed.failed ? `, ${replayed.failed} unreadable` : ''}`);
   }
 
+  // The canonical cursor, back from disk if the stores it describes came back too (see THE CANONICAL CURSOR).
+  if (core && core.xclt) {
+    try {
+      const rc = await restoreCanonCursor(core);
+      if (rc.restored) console.log(`[XCL] canonical cursor restored: gen ${rc.cursor.gen} seq ${rc.cursor.seq} root ${rc.cursor.root.slice(0, 16)}…`);
+      else if (rc.reason !== 'no cursor stored' && rc.reason !== 'ledger has no cursor row') console.warn(`[XCL] canonical cursor not restored: ${rc.reason}`);
+    } catch (e) { console.warn(`[XCL] canonical cursor not restored: ${e?.message || e}`); }
+  }
+
   async function handleOp(req) {
     switch (req.op) {
       case 'status':
@@ -315,6 +379,10 @@ export async function createControlServer({ core, config, sockPath, statusSnapsh
           : { ok: false, error: 'identity not initialized' };
       case 'roles':
         return { ok: true, roles: config.roles };
+      case 'modules':
+        // Which xmbl modules are LIVE in this process, read from each module's runtime object (core/modules.js),
+        // next to what the config asked for — a flag that did not take shows ok:false.
+        return { ok: true, modules: moduleStatus(core) };
       case 'detach': {
         // Cancel the `--ppid` self-shutdown watch so this node SURVIVES its launching coordinator being
         // restarted (auto-update). Without it a coordinator reload takes its own node down, and this node
@@ -426,6 +494,7 @@ export async function createControlServer({ core, config, sockPath, statusSnapsh
         // An evicted anchor is not adopted just because the broker's set still names it — and THIS is the op
         // a node that cannot survive a wipe is driven by, so it is the one that most needs the filter.
         const { kept, dropped } = dropEvicted(core, anchors);
+        await clearStoredCursor(core);
         const r = await core.xvsm.rebuildFromCanonical(kept);
         core.canonCursor = null;   // the tree moved and the ledger did not: there is no single set both hold
         return { ok: r.started !== false, state_root_before: before, evicted_skipped: dropped, ...r };
@@ -443,6 +512,7 @@ export async function createControlServer({ core, config, sockPath, statusSnapsh
         const anchors = Array.isArray(req.anchors) ? req.anchors : [];
         if (!anchors.length) return { ok: false, error: 'rebuild_ledger requires anchors[]' };
         core.canonCursor = null;   // whatever happens below, the old position no longer describes this ledger
+        await clearStoredCursor(core);
         const ledger = await core.xclt.rebuildFromAnchors(anchors);
         // A REFUSED REBUILD IS NOT A SUCCESSFUL ONE. The ledger refuses a set that would empty the chain and
         // touches nothing; say so with ok:false and the counts, so a coordinator driving the wrong feed fixes
@@ -463,7 +533,8 @@ export async function createControlServer({ core, config, sockPath, statusSnapsh
         core._chainCounts = null;   // force `chain` to re-scan the freshly-sealed ledger
         // A cursor only over a tree that was actually rebuilt from this set — an append extends both stores.
         core.canonCursor = state_root ? cursorFromRebuild(req) : null;
-        return { ok: true, ...ledger, state_root, canon_cursor: cursorView(core.canonCursor) };
+        const canon_cursor_stored = await storeCursor(core);
+        return { ok: true, ...ledger, state_root, canon_cursor: cursorView(core.canonCursor), canon_cursor_stored };
       }
       case 'append_canonical': {
         // APPEND A JOURNAL DELTA — the incremental convergence step (0.1.30). The caller fetched
@@ -494,16 +565,18 @@ export async function createControlServer({ core, config, sockPath, statusSnapsh
         if (!v.ok) return reset(v.reason);
         if (toRoot && toRoot !== v.root) return reset(`the delta's rows chain to ${v.root.slice(0, 16)}…, not to_root ${toRoot.slice(0, 16)}…`);
         if (req.to_seq != null && Number(req.to_seq) !== v.to_seq) return reset(`to_seq ${req.to_seq} does not match the ${anchors.length} row(s) sent`);
+        await clearStoredCursor(core);   // the in-memory cursor stays at cur until both stores have taken the delta
         const ledger = await core.xclt.appendFromAnchors(anchors);
         const { kept } = dropEvicted(core, anchors);
         const st = await core.xvsm.appendCanonical(kept);
         if (!st || st.started === false) { core.canonCursor = null; return reset((st && st.error) || 'the state tree could not be extended'); }
         core.canonCursor = { gen: cur.gen, seq: v.to_seq, root: v.root, at: new Date().toISOString() };
+        const canon_cursor_stored = await storeCursor(core);
         try { core.leadBatchesSealed = (typeof core.leadBatchesSealed === 'number' ? core.leadBatchesSealed : 0) + (ledger.faces_sealed | 0); } catch { /* advisory */ }
         // The block count moves by the rows this append made durable (the faces it sealed emit no block:added);
         // cubes still count themselves through cube:complete.
         if (core._chainCounts) core._chainCounts.blocks += ledger.persisted_new | 0;
-        return { ok: true, ...ledger, state_root: st.state_root, forgot: st.forgot, canon_cursor: cursorView(core.canonCursor) };
+        return { ok: true, ...ledger, state_root: st.state_root, forgot: st.forgot, canon_cursor: cursorView(core.canonCursor), canon_cursor_stored };
       }
       case 'evict': {
         // REMOVE NAMED ANCHORS AND NOTHING ELSE. `rebuild_ledger` is the only other way to drop an anchor a
@@ -1319,8 +1392,16 @@ export async function createControlServer({ core, config, sockPath, statusSnapsh
       // first call did not, and a coordinator waiting on a cursor must not pull the full set forever).
       if (req.op === 'rebuild_ledger') {
         const c = cursorFromRebuild(req);
-        if (c) core.canonCursor = c;
-        return { ...lastApplied.result, unchanged: true, canon_cursor: cursorView(core.canonCursor) };
+        if (!c) return { ...lastApplied.result, unchanged: true, canon_cursor: cursorView(core.canonCursor) };
+        core.canonCursor = c;
+        // The row write holds the write slot like any other ledger write, so a write that starts next cannot have
+        // its clear overtaken by this put.
+        const result = { ...lastApplied.result, unchanged: true, canon_cursor: cursorView(c) };
+        const promise = storeCursor(core).then((canon_cursor_stored) => ({ ...result, canon_cursor_stored }));
+        writing = { key, op: req.op, since: Date.now(), promise };
+        const release = () => { if (writing && writing.promise === promise) writing = null; };
+        promise.then(release, release);
+        return promise;
       }
       return { ...lastApplied.result, unchanged: true };
     }

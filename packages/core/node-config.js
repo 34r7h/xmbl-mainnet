@@ -45,6 +45,11 @@ export const NODE_CONFIG_SCHEMA = {
   // addresses no peer can dial. Set this to the address the operator knows is reachable.
   announce_addrs: { type: 'string[]', default: [] },
 
+  // This node's failure domain for shard placement (zone / rack / host — any string). PlacementService puts at
+  // most one shard of an object per domain before doubling up, so two nodes that fail together should share one.
+  // Empty (the default) = the node is its own domain. Read only by the storage module (roles.storage).
+  failure_domain: { type: 'string', default: '' },
+
   // Which roles this node performs. ALL default false — a node opts in explicitly.
   roles: {
     type: 'object',

@@ -1,6 +1,6 @@
 {
   "name": "@xmbl/desktop-app",
-  "version": "0.1.30",
+  "version": "0.1.31",
   "main": "main/main.js",
   "description": "XMBL Desktop Application",
   "scripts": {
@@ -11,12 +11,12 @@
   },
   "dependencies": {
     "vue": "^3.4.0",
-    "@xmbl/identity": "^0.1.30",
-    "@xmbl/networking": "^0.1.30",
-    "@xmbl/cubic-ledger": "^0.1.30",
-    "@xmbl/state-machine": "^0.1.30",
-    "@xmbl/consensus": "^0.1.30",
-    "@xmbl/storage-compute": "^0.1.30",
+    "@xmbl/identity": "^0.1.31",
+    "@xmbl/networking": "^0.1.31",
+    "@xmbl/cubic-ledger": "^0.1.31",
+    "@xmbl/state-machine": "^0.1.31",
+    "@xmbl/consensus": "^0.1.31",
+    "@xmbl/storage-compute": "^0.1.31",
     "level": "^8.0.0"
   },
   "devDependencies": {

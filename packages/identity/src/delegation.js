@@ -218,7 +218,7 @@ export async function verifyChain(pres, policy) {
 
   // Tier 1 — TEE attestation of the coordinator (genuine: NO_ATTESTATION asserts nothing)
   const av = policy.attestationVerifier || NO_ATTESTATION;
-  const att = await av.verify(grant.tee);
+  const att = await av.verify(grant.tee, { grant });
   if (policy.requireAttestation && !att.attested) return fail('tee-unattested', 1);
 
   // Tier 3 — the agent's action signature under the token's subject key, bound to a single-use nonce

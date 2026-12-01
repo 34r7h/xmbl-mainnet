@@ -141,7 +141,10 @@ export class Block {
       location: this.location,
       coordinates: this.coordinates,
       vector: this.vector,
-      fractalAddress: this.fractalAddress
+      fractalAddress: this.fractalAddress,
+      // v0.1.31: the seal stamp ({s, k, c?}) that lets a boot replay the face and cube this block was sealed
+      // into, in the order it was sealed. Written only on a stamped row, so an unstamped row stays byte-identical.
+      ...(this.seal ? { seal: this.seal } : {})
     }, (key, value) => (typeof value === 'bigint' ? { __bigint__: value.toString() } : value));
   }
 
@@ -155,6 +158,9 @@ export class Block {
     if (obj.coordinates) block.coordinates = obj.coordinates;
     if (obj.vector) block.vector = obj.vector;
     if (obj.fractalAddress) block.fractalAddress = obj.fractalAddress;
+    if (obj.seal) block.seal = obj.seal;
+    // The constructor turns a falsy timestamp (0n included) into Date.now(); the stored value is the block's.
+    if (obj.timestamp !== undefined && obj.timestamp !== null) block.timestamp = obj.timestamp;
     return block;
   }
 

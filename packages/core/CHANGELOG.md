@@ -1,5 +1,48 @@
 # @xmbl/core
 
+## 0.1.31
+
+### Patch Changes
+
+- 9823bb2: The control socket clears an op's time limit when the op settles. Up to 0.1.30 every answered `submit_tx`,
+  `submit_batch`, `evict`, `contract_call`, `connect`, `publish`, `store_shard`, `identity_status`, `compute_job` and
+  signed `chain` left its limit timer pending for the full limit (5 s, 30 s for `contract_call`), holding the call's
+  closure until it fired. Measured: 200 settled calls left 200 pending timers before, 0 after; a call that does not
+  settle still fails with `<label> timed out`.
+- 24dfdc6: **No downgrade past 0.1.31.** The first boot on 0.1.31 moves the membership pool from the one `pool:membership` key to one `pool:m:<id>` key per member and deletes the old key. 0.1.30 reads only `pool:membership`, so a 0.1.30 binary on a 0.1.31 store boots with an empty pool.
+
+  The ledger writes O(change) bytes, and nothing on an idle tick. The pool is one key per member; a persist writes only adds and removes, in batches of 1000. `appendFromAnchors` with no fresh anchors and nothing to seal writes nothing. A rebuild persists the pool once, after its seal loop. Measured on 0.1.30: an 11 GB ledger directory for ~230 MB of live rows, 3.04 MB per pool write at 160k members. On 0.1.31: 20 idle ticks 0 ops; 23.0 pool bytes per pooled block; a rebuild with 30 concurrent admissions 69 pool bytes in 3 ops.
+
+  Store limits: a write fault (LEVEL_IO_ERROR, LEVEL_CORRUPTION, ENOSPC, EIO) makes `xmbl-node` exit 74 so its supervisor reopens the store; every admission is refused (LEDGER_DISK_LOW) while free disk is under max(1 GiB, 2 x live ledger bytes); at boot a directory over 64 MiB with live rows under half of it is compacted once in the background. The boot scan counts live bytes in the existing block-row pass (a second full pass set off seek compactions, +11 to +24 MB per boot on a copy of a live ledger).
+
+- 28aae2a: Microbox storage. `@xmbl/storage-compute` serves `/xmbl/shard/1.0.0` (get, put, stat, has, probe) and adds `ReedSolomon(k, m)` over GF(256), a `PlacementService` that spreads shards over distinct peers and failure domains and repairs them after a timeout, and an `EncryptedChunkStore` (FastCDC chunks, AES-256-GCM, keys held by the client, MAYO-signed manifests). `@xmbl/networking` adds `handleStream`, `openStream` and `linkKind` over direct libp2p streams, with a relay fallback capped by `XMBL_RELAY_DATA_LIMIT`. `@xmbl/identity` adds `snpVerifier`, which fails closed against a pinned AMD ARK, and `releaseKeyToAttested`. `@xmbl/core` attaches its `StorageNode` to the network after `xn.start()`; before this, a storage node built before start never heard a request. Checked by outcome: reed-solomon 52/52, chunk-store 37/37, attestation 31/31, storage-net 13/13, placement 11/11, microbox-e2e 7/7, streams 6/6, storage-wiring 4/4.
+- 28aae2a: Module manager. `packages/core/modules.js` holds one manifest of base and optional modules, each switched on by a `roles.<flag>`. It enables, disables and checks modules, refuses a change that breaks a dependency, reads each module's status from its live object, and lazy-loads `@xmbl/contracts`. Reach it with `xmbl-node modules list|enable|disable|check|status` or the control-socket op `modules`. `roles.storage` turns on `acceptPeerPuts`, `roles.relay` forces the circuit-relay server, and `failure_domain` is a top-level config key. Checked by outcome: modules 27/27. The Rust crates add JS-vector parity ports for core, identity, cubic-ledger, storage-compute and consensus: `scripts/gen-rust-vectors.mjs` writes `crates/*/tests/vectors` from the JS, which ship inside each `.crate`, and `--check` exits 1 on drift. `cargo test --workspace` passes 34/34, and `crates/PORTING.md` records every suite as ported or not portable, with the reason.
+- 331d762: **A restart no longer costs a full rebuild.** Up to 0.1.30 a boot restored anchor keys and pools but not faces or cubes, and the canonical cursor was process-local, so the first set after every restart was a full `rebuild_ledger`: every block row rewritten (on a live ledger 458,463 write ops, 406 MB, 19,861 faces, 6,675 cubes).
+
+  - Each sealed block row carries a seal stamp `{s, k, c?}`. A boot replays the stamps in counter order through the sealing code (no writes, gossip or events) and restores the same faces, cubes, face slots and pending cube faces as before the restart. Any unstamped sealed row, hole in the counter, malformed stamp, untyped row or envelope-keyed row fails the replay closed: the boot runs the 0.1.30 path.
+  - The state machine persists its canonical key set (`canon:k:<key>`, `canon:n`).
+  - The control socket keeps the canonical cursor in one ledger row (`canon:cursor`). It is deleted before any op writes either store, written after `rebuild_ledger` or `append_canonical` finishes in both, and restored at boot only when the seal log replayed and the key set has the size it was written over; otherwise the row is deleted.
+  - Gate (restart-append.test.mjs): restart-then-append equals never-restarted on xclt root, cubes, face slots, anchor keys, pool, pending faces, blocks, xvsm root, canon keys and the `block:`, `cube:`, `pool:` rows byte for byte, consensus v1 and v2; a reopen writes nothing. 5/5 here; 0/5 on 0.1.30 and on the write-bounds commit.
+  - Measured on a copy of a live ledger (178,753 block rows): three boots of a stamped store 6.0-7.1 s, 0 writes, RSS ~726 MB (the running 0.1.30 node holding the same ledger: 680 MB), same root and 6,675 cubes each time.
+
+  Stores written before 0.1.31 have no seal stamps, so the first boot on 0.1.31 holds no cursor and does one full rebuild. Measured on the same copy before that rebuild: three boots ~1 s, RSS ~190 MB, 0 writes after the first (9 ops, 199 B: the pool-key migration).
+
+  A sealed row removed by `evict` stops the seal log until the next full rebuild, so a boot in between fails the replay closed.
+
+- Updated dependencies [24dfdc6]
+- Updated dependencies [5015c82]
+- Updated dependencies [28aae2a]
+- Updated dependencies [28aae2a]
+- Updated dependencies [331d762]
+  - @xmbl/cubic-ledger@0.1.31
+  - @xmbl/networking@0.1.31
+  - @xmbl/storage-compute@0.1.31
+  - @xmbl/identity@0.1.31
+  - @xmbl/state-machine@0.1.31
+  - @xmbl/consensus@0.1.31
+  - @xmbl/contracts@0.1.31
+  - @xmbl/zero-knowledge@0.1.31
+
 ## 0.1.30
 
 ### Patch Changes

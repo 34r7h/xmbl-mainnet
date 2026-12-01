@@ -30,6 +30,9 @@ export {
 } from './src/delegation.js';
 export { DurableNonceRegistry } from './src/durable-nonce-registry.js';
 export { sealSecret, openSecret, sealKeyPair } from './src/seal.js';
+// REMOTE ATTESTATION (P6): AMD SEV-SNP report verifier for verifyChain's attestationVerifier seam, and key release
+// only to the X25519 key a verified report binds. Fails closed; TDX answers tdx-unsupported. ⛔ AUDIT gate.
+export { snpVerifier, snpReportData, parseSnpReport, attestedKeyPair, keyReleaseBinding, releaseKeyToAttested, openAttestedKey } from './src/attestation.js';
 // CHAIN-AGNOSTIC SETTLEMENT (operator, 2026-09-24): value stays under the control of KEYS and XMBL
 // enforces who the key releases to, so one mechanism settles on Solana, EVM, Sui and Bitcoin with no
 // per-chain consensus code and nothing for the settling chain to verify about XMBL.
