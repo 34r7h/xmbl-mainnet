@@ -45,6 +45,7 @@ not the test.
 | cubic-ledger `micromine-memo.test` (answers) | `micromine` (no memo: every call searches) | the memo's contract is "same answer as an unmemoised search"; Rust IS the unmemoised search and matches the JS answers |
 | cubic-ledger `deterministic-placement.test` | `xmbl_cubic_ledger::deterministic_placement` | faces, cubes, placements, pending, unplaceable for 0-500 blocks; reversed input identical; level-2 from 109 cubes; timestamp / slot / merkle / face / cube primitives |
 | identity `attestation.test` (SEV-SNP) | `xmbl_identity::snp` | REPORT_DATA binding, parser, every non-chain verdict reason-for-reason, policy edges, opening a JS-sealed key |
+| identity MAYO-1 (`signer.js` over `mayo-cube/mayo.wasm`), `Identity.deriveAddress`, `agent-keystore` (reading) | `xmbl_identity::{mayo, derive_address, keystore}` | built from a byte-identical copy of the same MAYO-C with the same sources and defines (`tests/mayo_vendor.rs` compares every file); `tests/js_mayo.rs` against the JS code itself: JS keys sign in Rust and verify in JS, Rust keys sign in JS and verify in Rust, for empty, ASCII, UTF-8 and 100 KB messages, flipped signature, key and message bits refused on both sides; a JS-sealed secret opens in Rust only under its master key and agent id; a record `ensureIdentityAtPath` wrote opens and signs. `xmbl-core/tests/daemon.rs`: the daemon signs as that record, reads the master key where the JS node does, never creates one, and reports a mismatched keypair |
 | consensus `seal-agreement` (pure policy; `byzantine-matrix` imports it) | `xmbl_consensus::seal_agreement` | candidate prefix for 66 size/chunk cases incl. `maxChunks` 0 and equal keys, order-free set hash, 400 `decideRound` cases (seal/adopt/stall all >50) |
 | consensus `seal-round` (orchestrator under `byzantine-matrix`) | `xmbl_consensus::seal_round` | 5 scripted bus scenarios replayed step by step: every tick result, every broadcast in order, final sealed sets, vouching window capped at 12; idle/seal/adopt/stall-adopt/stall all hit. The `byzantine-matrix` suite's own matrix is not replayed |
 | consensus `gossip.js` wire format (`_handleMessage`, `broadcastPresence`, `everyLivePeerHas`) | `xmbl_consensus::gossip` | unit tests for every message type, batch expansion with signer keys, nested batches and unknown types dropped, presence version filter; and `xmbl-core/tests/daemon.rs` against the real JS `ConsensusGossip` over libp2p: each side's registry holds the other's address, key, roles and caps, and the JS node still batches |
@@ -74,13 +75,15 @@ attestation decision until the chain check is ported.
   `ledger-write-bounds`, `membership-backfill`, `rebuild-*`, `store-*`, `xid-poisoning`) construct the SQLite
   `Ledger` or the cube-sync manager. `micromine-memo`'s memo bounds and poisoning checks are about the JS cache,
   which Rust does not have. `verifyPlacement` (consensus stage 3) has no suite of its own and is not ported yet.
-- **identity**: `agent-keystore`, `bfv`, `cubic-crypto`, `delegation`, `durable-nonce-registry`, `fhew`,
-  `mayo-cache`, `seal`, `settlement`, `signing-status`, `signtx-invariant` — MAYO, FHE and keystore code with no
-  Rust implementation yet.
+- **identity**: `bfv`, `cubic-crypto`, `delegation`, `durable-nonce-registry`, `fhew`, `mayo-cache`, `seal`,
+  `settlement`, `signtx-invariant` — FHE, delegation and settlement code with no Rust implementation yet; keystore
+  creation (Rust only reads a record, and never mints a master key); `signingMessage`, the transaction bytes a
+  signature covers, which must match `JSON.stringify` byte for byte (key order, number form, escapes) and comes with
+  the ledger port.
 - **consensus** (8 left, plus `byzantine-matrix`'s own matrix): `recovery-sweep`, `validation-tasks`, `processing-tier`, `ingress-guard`,
   `invalid-eviction` drive `workflow.js` (SQLite mempool + the cubic-ledger `Ledger`); `gossip-batch`'s outbox
   (the batching sender) is not ported — the Rust node reads batches but sends only presence, which is never batched; `validation-worker` the worker's event loop over the workflow;
-  `signer-keys` needs `@xmbl/identity` MAYO keys.
+  `signer-keys` needs the transaction signing message.
 - **state-machine** (9): `verkle-compression`, `verkle-independent-verify` and the in-memory half of
   `verkle-clear-race` construct `VerkleStateTree()` with no db — `verkle-tree.js` (469 lines, sha256 only) is
   portable in that mode and not yet ported; the other half of `verkle-clear-race` passes a `level` db.
@@ -121,7 +124,7 @@ Default features build on the workspace MSRV, Rust 1.75 (resolve the lockfile wi
 `CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback`). Feature `net` (`xmbl-networking`, `xmbl-storage-compute`,
 `xmbl-core` and the `xmbl-node` binary) needs Rust 1.88 or newer: rust-libp2p's `multiaddr` → `multibase` →
 `base45` 3.2 uses `slice_as_chunks`. Checked with `cargo +1.88 check --features …/net --tests` on a fresh
-lockfile.
+lockfile. Feature `mayo` of `xmbl-identity` (which `net` turns on) needs a C compiler: it builds MAYO-C with `cc`.
 
 ## The Rust node
 

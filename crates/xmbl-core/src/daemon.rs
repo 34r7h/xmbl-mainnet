@@ -18,13 +18,19 @@
 //! socket some live process answers on is never unlinked.
 //!
 //! It speaks consensus gossip on `consensus:raw_tx` (floodsub-compatible, see xmbl-networking): it announces its
-//! presence every 4 s and on each new connection — the `address` and `public_key` of the keystore record at
-//! `identity_path`, its `roles`, and `caps: ["batch"]` — and keeps the registry of every peer's presence. Its presence
+//! presence every 4 s and on each new connection — the address its `public_key` derives (as the JS `Identity` derives
+//! it, whatever `address` the record stores) and the `public_key` of the keystore record at `identity_path`, its `roles`, and `caps: ["batch"]` — and keeps the registry of every peer's presence. Its presence
 //! carries no `version` (a JS node hands a newer version it hears to its OTA loop, and this is not a JS release); it
 //! names itself in `implementation` and `implementation_version` instead. Without a keystore record it listens but
 //! does not announce. It listens through one presence round before its first announce, and does not announce while
 //! another node announces its address (two nodes on one keystore would flip that address's roles for every peer). Roles this daemon does not run (`validate`, `lead`, `contracts`) make it refuse to start rather than
 //! run without them.
+//!
+//! At boot it opens the record's sealed secret with the machine master key (`HANDOFF_XMBL_MASTER_KEY`, else
+//! `~/.handoff/keys/xmbl-master.key`, else `~/.handoff/xmbl-master.key`, where the JS node looks; it never creates one) and signs and verifies
+//! `xmbl-signing-self-test:<address>` with MAYO-1, as the JS `Identity.verifySigning` does. `status` and the `signing`
+//! op report the verdict: `can_sign`, `keypair_consistent`, `address_consistent`, `reason`. A node that cannot sign
+//! still serves storage and compute.
 use crate::node_config::{normalize_config, validate_config};
 use serde_json::{json, Map, Value};
 use std::io::{BufRead, BufReader, Write};
@@ -36,6 +42,8 @@ use xmbl_consensus::gossip::{
     decode, encode_presence, Gossip, PeerRegistry, Presence, CAPS, PRESENCE_INTERVAL_MS,
     PRESENCE_TTL_MS, TOPIC,
 };
+use xmbl_identity::keystore::{load_master_key, Record};
+use xmbl_identity::mayo;
 use xmbl_networking::net::{load_or_create_peer_key, Multiaddr, NetNode, NodeOptions, Protocol};
 use xmbl_storage_compute::compute_slots::{ComputeSlots, SlotConfig};
 use xmbl_storage_compute::host_memory::LiveHost;
@@ -184,22 +192,74 @@ pub struct Daemon {
     /// When another node last announced this node's own address, and its peer id: while that is inside the
     /// presence TTL this node does not announce (two nodes on one keystore would flip each other's roles).
     pub address_conflict: Arc<Mutex<Option<(u64, String)>>>,
+    /// The signing self-test's verdict (see the module docs).
+    pub signing: Value,
+    /// The base64 MAYO secret key, when the self-test passed.
+    secret_key: Option<String>,
     started_at: String,
 }
 
-/// The public half of the keystore record at `identity_path` (`<dir>/<agent_id>/xmbl.json`): its `address` and
-/// `public_key`. The secret is never read.
+/// The public half of the keystore record at `identity_path` (`<dir>/<agent_id>/xmbl.json`): the address its
+/// `public_key` derives, and the `public_key`. The secret is not opened.
 pub fn read_public_record(identity_path: &Path) -> Result<(String, String), String> {
-    let raw = std::fs::read_to_string(identity_path)
-        .map_err(|e| format!("{}: {e}", identity_path.display()))?;
-    let rec: Value = serde_json::from_str(&raw)
-        .map_err(|e| format!("{}: not JSON: {e}", identity_path.display()))?;
-    match (rec["address"].as_str(), rec["public_key"].as_str()) {
-        (Some(a), Some(k)) if !a.is_empty() && !k.is_empty() => Ok((a.into(), k.into())),
-        _ => Err(format!(
-            "{}: no address and public_key",
-            identity_path.display()
-        )),
+    let rec = Record::read(identity_path)?;
+    Ok((rec.address()?, rec.public_key))
+}
+
+/// Can this node sign as the record at `identity_path`? Opens the sealed secret with the master key and signs and
+/// verifies `xmbl-signing-self-test:<address>`, the JS `Identity.verifySigning` probe. Returns the verdict and, when
+/// it passed, the secret key.
+pub fn signing_check(
+    identity_path: &Path,
+    master_key_path: Option<&Path>,
+) -> (Value, Option<String>) {
+    let no = |reason: String, consistent: Value, extra: Map<String, Value>| {
+        let mut m = Map::new();
+        m.insert("can_sign".into(), json!(false));
+        m.insert("keypair_consistent".into(), consistent);
+        m.insert("reason".into(), json!(reason));
+        m.extend(extra);
+        (Value::Object(m), None)
+    };
+    let rec = match Record::read(identity_path) {
+        Ok(r) => r,
+        Err(e) => return no(format!("cannot sign: {e}"), Value::Null, Map::new()),
+    };
+    let address = match rec.address() {
+        Ok(a) => a,
+        Err(e) => return no(format!("cannot sign: {e}"), Value::Null, Map::new()),
+    };
+    let mut base = Map::new();
+    base.insert("address".into(), json!(address));
+    base.insert("address_consistent".into(), json!(rec.address_consistent()));
+    if !rec.address_consistent() {
+        base.insert("stored_address".into(), json!(rec.stored_address));
+    }
+    if rec.secret_key_encrypted.is_none() {
+        return no(
+            "cannot sign: missing secret_key_encrypted".into(),
+            Value::Null,
+            base,
+        );
+    }
+    let sk = match load_master_key(master_key_path).and_then(|m| rec.secret_key(&m)) {
+        Ok(sk) => sk,
+        Err(e) => return no(format!("cannot sign: {e}"), Value::Null, base),
+    };
+    let probe = format!("xmbl-signing-self-test:{address}");
+    match mayo::sign_b64(probe.as_bytes(), &sk) {
+        Err(e) => no(format!("signing self-test threw: {e}"), json!(false), base),
+        Ok(sig) if !mayo::verify_b64(probe.as_bytes(), &sig, &rec.public_key) => no(
+            "publicKey and privateKey are not from the same keypair — signatures will be refused as bad_signature while the address still resolves".into(),
+            json!(false),
+            base,
+        ),
+        Ok(_) => {
+            base.insert("can_sign".into(), json!(true));
+            base.insert("keypair_consistent".into(), json!(true));
+            base.insert("reason".into(), Value::Null);
+            (Value::Object(base), Some(sk))
+        }
     }
 }
 
@@ -344,6 +404,22 @@ impl Daemon {
                 None
             }
         };
+        let (signing, secret_key) = signing_check(&identity, None);
+        if signing["address_consistent"] == json!(false) {
+            eprintln!(
+                "xmbl-node: {} stores address {} but its public_key derives {}; this node is {}",
+                identity.display(),
+                signing["stored_address"].as_str().unwrap_or(""),
+                signing["address"].as_str().unwrap_or(""),
+                signing["address"].as_str().unwrap_or("")
+            );
+        }
+        if signing["can_sign"] != json!(true) {
+            eprintln!(
+                "xmbl-node: this node cannot sign ({})",
+                signing["reason"].as_str().unwrap_or("")
+            );
+        }
         let registry = Arc::new(Mutex::new(PeerRegistry::new(
             presence.as_ref().map(|p| p.address.clone()),
         )));
@@ -357,6 +433,8 @@ impl Daemon {
             registry,
             presence,
             address_conflict: Arc::new(Mutex::new(None)),
+            signing,
+            secret_key,
             started_at: iso_now(),
         };
         d.gossip()?;
@@ -501,6 +579,7 @@ impl Daemon {
             json!(self.presence.as_ref().map(|p| p.address.clone())),
         );
         m.insert("roles".into(), self.cfg["roles"].clone());
+        m.insert("signing".into(), self.signing.clone());
         m.insert("listen_addrs".into(), self.cfg["listen_addrs"].clone());
         m.insert("metrics_url".into(), Value::Null);
         m.insert("started_at".into(), json!(self.started_at));
@@ -541,6 +620,12 @@ impl Daemon {
                 json!({ "ok": true, "versions": { "xmbl-core": VERSION }, "implementation": "rust" })
             }
             "roles" => json!({ "ok": true, "roles": self.cfg["roles"] }),
+            "signing" => {
+                let mut m = self.signing.as_object().cloned().unwrap_or_default();
+                m.insert("scheme".into(), json!("mayo"));
+                m.insert("holds_secret".into(), json!(self.secret_key.is_some()));
+                ok(m)
+            }
             "presence" => {
                 let now = now_ms();
                 let reg = self.registry.lock().unwrap_or_else(|p| p.into_inner());

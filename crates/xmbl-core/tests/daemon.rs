@@ -4,6 +4,7 @@
 
 use futures::executor::block_on;
 use serde_json::{json, Map, Value};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -76,7 +77,11 @@ impl Drop for Running {
 
 /// Start the daemon and wait for its control socket to answer.
 fn start(cfg: &Path, lock: &Path, sock: &Path) -> Running {
-    let mut child: Child = node_cmd(cfg, lock, "start")
+    start_cmd(node_cmd(cfg, lock, "start"), sock)
+}
+
+fn start_cmd(mut cmd: Command, sock: &Path) -> Running {
+    let mut child: Child = cmd
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
         .spawn()
@@ -629,5 +634,199 @@ fn daemon_and_a_js_node_hear_each_others_presence() {
     js.call(json!({ "cmd": "quit" }));
     assert_eq!(run(&cfg_path, &lock, "stop").status.code(), Some(0));
     assert_eq!(node.exit_code(Duration::from_secs(2)), Some(0));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// tests/js_mayo.mjs of xmbl-identity: the JS keystore and signer.
+fn js_identity() -> Option<JsIdentity> {
+    let script =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../xmbl-identity/tests/js_mayo.mjs");
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let ok = root.join("packages/identity/mayo-cube/mayo.wasm").exists()
+        && Command::new("node")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+    if !ok {
+        if std::env::var("XMBL_INTEROP_REQUIRED").as_deref() == Ok("1") {
+            panic!("XMBL_INTEROP_REQUIRED=1 but node or the monorepo packages are missing");
+        }
+        eprintln!("skipping: node or the monorepo packages are missing");
+        return None;
+    }
+    let mut child = Command::new("node")
+        .arg(script)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let stdin = child.stdin.take().unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    loop {
+        let mut line = String::new();
+        assert!(
+            out.read_line(&mut line).unwrap() > 0,
+            "js exited before ready"
+        );
+        if serde_json::from_str::<Value>(&line).is_ok_and(|v| v["ready"] == json!(true)) {
+            break;
+        }
+    }
+    Some(JsIdentity {
+        child,
+        stdin,
+        out,
+        seq: 0,
+    })
+}
+
+struct JsIdentity {
+    child: Child,
+    stdin: std::process::ChildStdin,
+    out: BufReader<std::process::ChildStdout>,
+    seq: u64,
+}
+
+impl JsIdentity {
+    fn call(&mut self, mut req: Value) -> Value {
+        self.seq += 1;
+        req["id"] = json!(self.seq);
+        writeln!(self.stdin, "{req}").unwrap();
+        loop {
+            let mut line = String::new();
+            assert!(self.out.read_line(&mut line).unwrap() > 0, "js exited");
+            if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                if v["id"] == json!(self.seq) {
+                    assert_eq!(v["ok"], json!(true), "js {req}: {v}");
+                    return v;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for JsIdentity {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn daemon_signs_as_the_identity_the_js_keystore_made() {
+    let Some(mut js) = js_identity() else { return };
+    let root = scratch("sig");
+    let master = "5a".repeat(32);
+    let roles = json!({ "storage": true, "compute": false, "validate": false, "lead": false, "contracts": false });
+    // A node: its record, made by the JS keystore under `master`, and a config naming it.
+    let mut node = |name: &str, extra: Value| -> (PathBuf, PathBuf, PathBuf, Value) {
+        let id = root.join(format!("keys/{name}/xmbl.json"));
+        let made = js.call(json!({ "op": "ensure_at_path", "path": id, "master": master }));
+        let mut cfg: Value = serde_json::from_str(
+            &std::fs::read_to_string(write_config(&root, name, roles.clone())).unwrap(),
+        )
+        .unwrap();
+        cfg["identity_path"] = json!(id.display().to_string());
+        for (k, v) in extra.as_object().unwrap() {
+            cfg[k] = v.clone();
+        }
+        let p = root.join(format!("{name}.json"));
+        std::fs::write(&p, cfg.to_string()).unwrap();
+        (p, id, root.join(format!("{name}/node.sock")), made)
+    };
+    // The daemon never sees this machine's real master key: HOME is the scratch dir.
+    let cmd = |cfg: &Path, lock: &str, key: Option<&str>| {
+        let mut c = node_cmd(cfg, &root.join(lock), "start");
+        c.env("HOME", &root).env_remove("HANDOFF_XMBL_MASTER_KEY");
+        if let Some(k) = key {
+            c.env("HANDOFF_XMBL_MASTER_KEY", k);
+        }
+        c
+    };
+
+    // Under the right master key it signs as the JS identity.
+    let (cfg, _, sock, made) = node("agent-s", json!({}));
+    let run = start_cmd(cmd(&cfg, "s.lock", Some(&master)), &sock);
+    let s = ok(&sock, json!({ "op": "signing" }));
+    assert_eq!(
+        (
+            s["can_sign"].clone(),
+            s["keypair_consistent"].clone(),
+            s["address_consistent"].clone(),
+            s["holds_secret"].clone()
+        ),
+        (json!(true), json!(true), json!(true), json!(true)),
+        "{s}"
+    );
+    assert_eq!(s["address"], made["address"]);
+    let st = ok(&sock, json!({ "op": "status" }));
+    assert_eq!(st["address"], made["address"]);
+    assert_eq!(st["signing"]["can_sign"], json!(true));
+    drop(run);
+
+    // From the master key file under HOME, with no env (where the JS keystore keeps it).
+    let kf = root.join(".handoff/keys/xmbl-master.key");
+    std::fs::create_dir_all(kf.parent().unwrap()).unwrap();
+    std::fs::write(&kf, format!("{master}\n")).unwrap();
+    let (cfg, _, sock, _) = node("agent-p", json!({}));
+    let run = start_cmd(cmd(&cfg, "p.lock", None), &sock);
+    assert_eq!(
+        ok(&sock, json!({ "op": "signing" }))["can_sign"],
+        json!(true)
+    );
+    drop(run);
+    std::fs::remove_file(&kf).unwrap();
+
+    // Under another master key it cannot open the secret, and says so; it still serves.
+    let (cfg, _, sock, _) = node("agent-w", json!({}));
+    let run = start_cmd(cmd(&cfg, "w.lock", Some(&"11".repeat(32))), &sock);
+    let s = ok(&sock, json!({ "op": "signing" }));
+    assert_eq!(
+        (s["can_sign"].clone(), s["holds_secret"].clone()),
+        (json!(false), json!(false))
+    );
+    assert!(
+        s["reason"].as_str().unwrap().contains("does not open"),
+        "{s}"
+    );
+    drop(run);
+
+    // With no master key anywhere it does not make one.
+    let (cfg, _, sock, _) = node("agent-n", json!({}));
+    let run = start_cmd(cmd(&cfg, "n.lock", None), &sock);
+    let s = ok(&sock, json!({ "op": "signing" }));
+    assert_eq!(s["can_sign"], json!(false));
+    assert!(
+        s["reason"].as_str().unwrap().contains("no master key"),
+        "{s}"
+    );
+    assert!(!root.join(".handoff/xmbl-master.key").exists());
+    assert!(!root.join(".handoff/keys/xmbl-master.key").exists());
+    drop(run);
+
+    // A record whose public_key is another keypair's: the secret opens, the probe does not verify.
+    let (cfg, id, sock, _) = node("agent-m", json!({}));
+    let other = js.call(json!({ "op": "keygen" }));
+    let mut rec: Value = serde_json::from_str(&std::fs::read_to_string(&id).unwrap()).unwrap();
+    rec["public_key"] = other["publicKey"].clone();
+    std::fs::write(&id, rec.to_string()).unwrap();
+    let run = start_cmd(cmd(&cfg, "m.lock", Some(&master)), &sock);
+    let s = ok(&sock, json!({ "op": "signing" }));
+    assert_eq!(
+        (
+            s["can_sign"].clone(),
+            s["keypair_consistent"].clone(),
+            s["address_consistent"].clone()
+        ),
+        (json!(false), json!(false), json!(false)),
+        "{s}"
+    );
+    assert_eq!(s["address"], other["address"]);
+    assert_eq!(
+        ok(&sock, json!({ "op": "status" }))["address"],
+        other["address"]
+    );
+    drop(run);
     let _ = std::fs::remove_dir_all(&root);
 }
