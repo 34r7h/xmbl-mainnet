@@ -15,13 +15,17 @@
 //!
 //! PORTED against the JS node itself (`tests/js_mayo.rs`): MAYO-1 keygen, signing and verification over bytes
 //! ([`mayo`], feature `mayo`, built from the same C as the JS WASM artifact), the address ([`derive_address`]), and
-//! reading the keystore record with its sealed secret ([`keystore`]). NOT ported: the canonical transaction message
-//! (`signingMessage`, byte-exact `JSON.stringify`), delegation chains, keystore creation.
+//! reading the keystore record with its sealed secret ([`keystore`]), and the transaction signing message with
+//! `signTransaction` / `verifyTransaction` ([`tx`] over [`jsjson`], byte-exact `JSON.stringify`; checked against
+//! JS-emitted vectors in `tests/vectors/signing_message.json` and the JS signer in `tests/js_mayo.rs`). NOT ported:
+//! delegation chains, keystore creation.
 
+pub mod jsjson;
 pub mod keystore;
 #[cfg(feature = "mayo")]
 pub mod mayo;
 pub mod snp;
+pub mod tx;
 
 /// Signature schemes an identity's keypair may belong to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

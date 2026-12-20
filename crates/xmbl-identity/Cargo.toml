@@ -24,7 +24,9 @@ cc = { version = "1", optional = true }
 [dependencies]
 sha2.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+# preserve_order: a signed transaction's bytes depend on key order (`jsjson`); float_roundtrip: numbers read
+# exactly as JS reads them. Both are set here, not inherited, so this crate is right when built on its own.
+serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
 hex = "0.4"
 base64 = "0.22"
 hkdf = "0.12"

@@ -17,7 +17,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ReedSolomon } from '../packages/storage-compute/src/reed-solomon.js';
 import { chunkCDC, chunkCDCStream, GEAR, canonicalJSON, EncryptedChunkStore } from '../packages/storage-compute/src/chunk-store.js';
-import { Identity } from '../packages/identity/src/identity.js';
+import { Identity, signingMessage } from '../packages/identity/src/identity.js';
 import { PlacementService } from '../packages/storage-compute/src/placement.js';
 import { snpReportData, parseSnpReport, snpVerifier, SNP_REPORT_SIZE, keyReleaseBinding, releaseKeyToAttested } from '../packages/identity/src/attestation.js';
 import { validateConfig, normalizeConfig, defaultConfig } from '../packages/core/node-config.js';
@@ -727,6 +727,40 @@ const put = (crate, name, obj) => {
       const t = at(dt); ops.push({ t, op: 'next', out: e.getTimeUntilNextElection(), leaders: e.getCurrentLeaders() }); ops.push({ t, op: 'elect', count: 3, out: e.electLeaders(3) }); }
     put('xmbl-consensus', 'leader_election', { start, ops });
   } finally { Date.now = realNow; }
+}
+
+// ── identity: signingMessage (the bytes a tx signature covers) over wire text, so key order and number form
+//    are exactly what a node receives ──
+{
+  const texts = [
+    '{}',
+    '{"type":"anchor","to":"xmb0000000000000000000000000000000000000000","amount":1,"ts":7}',
+    '{"sig":"AAAA","type":1,"publicKey":"BBBB","to":"xmbabc","amount":5}',
+    '{"type":1,"sig":"AAAA","to":"xmbabc","publicKey":"BBBB"}',
+    '{"type":1,"to":"xmbabc","publicKey":"BBBB","sig":"AAAA"}',
+    '{"type":1,"meta":{"sig":"nested","publicKey":"nested"},"list":[{"sig":1}]}',
+    '{"b":1,"a":2,"1":3,"0":4,"10":5,"2":6}',
+    '{"01":1,"-1":2,"1.5":3,"4294967295":4,"4294967294":5,"00":6,"0":7," 1":8}',
+    '{"a":1,"b":2,"a":3}',
+    '{"__proto__":{"x":1},"constructor":2,"toString":3}',
+    '{"n":[0,-0,1.0,1e0,1E2,-2.5,0.1,0.30000000000000004,1e21,1e20,123e18,1e-6,1e-7,1.5e-7,5e-324,1.7976931348623157e308]}',
+    '{"big":9007199254740993,"bigger":12345678901234567890,"neg":-9007199254740993,"huge":123456789012345678901234567890}',
+    '{"f":[2.2250738585072014e-308,4.9406564584124654e-324,0.1e1,100e-2,3.14159265358979323846264338327950288]}',
+    '{"s":"quote\\" back\\\\ slash/ \\b\\f\\n\\r\\t \\u0000\\u0001\\u001f \\u007f \\u2028\\u2029 \\u00e9 é ✓ 😀 \\ud83d\\ude00"}',
+    '{"e":"","t":true,"f":false,"z":null,"arr":[],"obj":{}}',
+    '{ "spaced" : [ 1 , 2 ] ,\n\t"x" : { "y" : null } }',
+    '{"o":{"z":1,"9":2,"y":{"3":0,"b":0,"1":0}}}',
+  ];
+  for (const d of [
+    type6TxBody({ chain: 'xmbl', from: ['alice'], to: ['bob'], asset: 'USDC', amount: '1.50', seq: 0, prev: '', unspent: '1.50' }),
+    type7PointerBody({ from: ['06aa'], to: ['06bb'], how: 'spend' }),
+  ]) texts.push(JSON.stringify(d));
+  for (let t = 0; t <= 9; t++) texts.push(JSON.stringify({ type: t, from: 'xmb' + hex(stream(`from|${t}`, 20)), to: 'xmb' + hex(stream(`to|${t}`, 20)), amount: t * 1.25, fee: '0.001', nonce: t, timestamp: 1765000000000 + t, data: { k: hex(stream(`d|${t}`, 1 + t)) } }));
+  // Text JS reads and serde_json does not: a Rust node refuses these (the test asserts the refusal, so the gap is
+  // tested, not hidden).
+  const refused = ['{"s":"\\ud800"}', '{"s":"\\udc00x"}', '{"n":1e400}', '{"n":-1e400}'];
+  const msg = (input) => ({ input, message: signingMessage(JSON.parse(input)) });
+  put('xmbl-identity', 'signing_message', { cases: texts.map(msg), refused: refused.map(msg) });
 }
 
 // ── identity: SEV-SNP (openssl-minted chain; regenerated only when absent or --snp) ──

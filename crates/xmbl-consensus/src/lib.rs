@@ -18,6 +18,7 @@ pub mod gossip;
 pub mod leader_election;
 pub mod seal_agreement;
 pub mod seal_round;
+pub mod signer_keys;
 
 /// The five mempool stages a transaction advances through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -238,3 +238,28 @@ fn base64_pub(sk: &[u8; 32]) -> String {
     base64::engine::general_purpose::STANDARD
         .encode(x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(*sk)).as_bytes())
 }
+
+/// `signingMessage(JSON.parse(text))` from the JS, for wire text with every key-order, number and string trap.
+#[test]
+fn signing_message_is_byte_identical_to_js() {
+    let v: Value =
+        serde_json::from_str(include_str!("vectors/signing_message.json")).expect("vector json");
+    let cases = v["cases"].as_array().unwrap();
+    assert!(cases.len() >= 29);
+    for c in cases {
+        let input = c["input"].as_str().unwrap();
+        let tx = xmbl_identity::jsjson::parse(input).unwrap_or_else(|e| panic!("{input}: {e}"));
+        let got = xmbl_identity::tx::signing_message(&tx).unwrap();
+        assert_eq!(got, c["message"].as_str().unwrap(), "{input}");
+    }
+    // JS reads these and Rust refuses them: the gap is asserted, so closing it means changing this test.
+    let refused = v["refused"].as_array().unwrap();
+    assert_eq!(refused.len(), 4);
+    for c in refused {
+        let input = c["input"].as_str().unwrap();
+        assert!(
+            xmbl_identity::jsjson::parse(input).is_err(),
+            "{input} now parses: port its message too"
+        );
+    }
+}
