@@ -1,5 +1,12 @@
 # @xmbl/consensus
 
+## 0.1.34
+
+### Patch Changes
+
+- @xmbl/cubic-ledger@0.1.34
+- @xmbl/identity@0.1.34
+
 ## 0.1.33
 
 ### Patch Changes
