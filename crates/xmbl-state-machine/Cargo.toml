@@ -20,4 +20,4 @@ hex = "0.4"
 # a node's children and the key -> value map keep arrival order (shift_remove, never swap_remove)
 indexmap = "2"
 # jsjson: JS JSON.stringify / JSON.parse semantics for value hashes
-xmbl-identity = { version = "0.1.38", path = "../xmbl-identity" }
+xmbl-identity = { version = "0.1.39", path = "../xmbl-identity" }
