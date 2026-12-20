@@ -1,5 +1,12 @@
 # @xmbl/cubic-ledger
 
+## 0.1.41
+
+### Patch Changes
+
+- bde9538: Rust: `xmbl_cubic_ledger::cube_geometry` ports the ledger's geometry, Face, Cube, face sealing and cube extraction, checked against JS vectors.
+  - @xmbl/identity@0.1.41
+
 ## 0.1.40
 
 ### Patch Changes
