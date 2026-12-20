@@ -21,3 +21,5 @@ hex = "0.4"
 indexmap = "2"
 # jsjson: JS JSON.stringify / JSON.parse semantics for value hashes
 xmbl-identity = { version = "0.1.39", path = "../xmbl-identity" }
+# state_diff_writes (what a state_diff may write) and js_string (template-literal coercion of block fields)
+xmbl-cubic-ledger = { version = "0.1.39", path = "../xmbl-cubic-ledger" }

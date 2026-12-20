@@ -126,7 +126,14 @@ const hub = holders[6];
 const placement = new PlacementService({ storage: C.st, k: 4, m: 2, prefer: [hub.id], statCacheMs: 60000 });
 const owner = await Identity.create();
 const store = new EncryptedChunkStore({ backend: placement.asBackend(), signer: identitySigner(owner), concurrency: 6 });
-const img = randomBytes(6 * 1024 * 1024);
+// Seeded, not random: a 4 KiB edit leaves 1 new FastCDC chunk on most inputs but up to 4 on about 1 in 200 (a cut
+// inside the edit shifts the next ones until they resync), so random bytes made the bound below fail at random.
+const seeded = (tag, n) => {
+  const out = Buffer.alloc(n);
+  for (let i = 0, off = 0; off < n; i++, off += 32) createHash('sha256').update(`${tag}|${i}`).digest().copy(out, off);
+  return out;
+};
+const img = seeded('storage-upgrades-img', 6 * 1024 * 1024);
 const statsBefore = holders.reduce((a, h) => a + (h.st.opsServed.stat || 0), 0);
 const g1 = await store.putObject(img, { ref: 'box-1' });
 const statCalls = holders.reduce((a, h) => a + (h.st.opsServed.stat || 0), 0) - statsBefore;
@@ -134,7 +141,7 @@ ok(`stat cache: ${g1.stats.uploaded} chunk placements asked ${statCalls} stats (
 const recs = Object.values(g1.placements);
 ok(`prefer: the hub holds a shard of all ${recs.length} chunks`, recs.length === g1.stats.uploaded && recs.every((r) => r.shards.some((s) => s.peer === hub.id)));
 const img2 = Buffer.from(img);
-randomBytes(4096).copy(img2, 3 * 1024 * 1024);
+seeded('storage-upgrades-edit', 4096).copy(img2, 3 * 1024 * 1024);
 const g2 = await store.putObject(img2, { base: g1, ref: 'box-1' });
 ok(`incremental: ${g2.stats.uploaded} of ${g2.stats.chunks} chunks uploaded, ${g2.stats.reused} reused`, g2.stats.uploaded <= 3 && g2.stats.reused >= g2.stats.chunks - 3 && g2.stats.uploaded + g2.stats.reused === g2.stats.unique);
 ok('incremental: the new generation reads back byte-identical', sha(await store.getObject(g2)) === sha(img2));
