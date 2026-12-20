@@ -24,6 +24,8 @@ import { validateConfig, normalizeConfig, defaultConfig } from '../packages/core
 import { toCoreConfig } from '../packages/core/core-config.js';
 import { calculateDigitalRoot, calculateDigitalRootFromHash } from '../packages/cubic-ledger/src/digital-root.js';
 import { micromine, verifyMicromine, oidOf, type6TxBody, type7PointerBody } from '../packages/cubic-ledger/src/micromine.js';
+import { validateShape, validateXid, validateTransaction, micromineBody, micromineTx, stateDiffWrites, datumWrite, typeCodeOf, authorityOf,
+  contentAddressedTypes, typeOfXid, appTypeOf, APP_LEXICON, getTransactionType } from '../packages/cubic-ledger/src/transaction-validator.js';
 import { place, placeLevel, normalizeTimestamp, slotOf, merkleRoot, faceRootOf, cubeIdOf, cubeRootOf, memberKey } from '../packages/cubic-ledger/src/deterministic-placement.js';
 import { listModules, enableModule, disableModule, checkModules, XMBL_MODULES } from '../packages/core/modules.js';
 import { candidatePrefix, setHash, decideRound } from '../packages/consensus/src/seal-agreement.js';
@@ -553,6 +555,156 @@ const put = (crate, name, obj) => {
                [m.nonce, m.xid, (type + 1) % 10, verifyMicromine(data, m.nonce, m.xid, (type + 1) % 10)]] });
   });
   put('xmbl-cubic-ledger', 'micromine', { cases });
+}
+
+// ── cubic-ledger: transaction validator (shape, xid, state_diff writes) ──
+// Every case is wire text: JS reads it with JSON.parse, Rust with xmbl_identity::jsjson::parse, and both must give
+// the same verdict, the same message and the same code at every stage.
+{
+  // A message cut mid-pair by .slice() holds a lone surrogate: it is written as U+FFFD, as Rust writes it.
+  const run = (f) => { try { return { ok: true, value: f() }; } catch (e) { return { error: e.message.toWellFormed(), code: e.code ?? null }; } };
+  const verdict = (f) => { const r = run(f); return r.ok ? { ok: true } : r; };
+  const asText = (f) => { const r = run(f); return r.ok ? { ok: JSON.stringify(r.value) } : r; };
+  const DIG = (s) => createHash('sha256').update(s).digest('hex');
+  const cases = [];
+  const raw = (name, text) => {
+    const tx = JSON.parse(text);
+    const w = stateDiffWrites(tx);
+    cases.push({ name, text, shape: verdict(() => validateShape(tx)), xid: verdict(() => validateXid(tx)),
+      transaction: verdict(() => validateTransaction(tx)), body: asText(() => micromineBody(tx)),
+      mined: asText(() => micromineTx(tx)), writes: w.ok ? { ok: JSON.stringify(w.changes) } : { error: w.reason.toWellFormed() } });
+  };
+  const add = (name, v) => raw(name, JSON.stringify(v));
+  const omit = (o, k) => { const c = { ...o }; delete c[k]; return c; };
+
+  const w7 = datumWrite({ from: ['07aa'], to: ['06bb'], how: 'link' }, 7);
+  const w0 = datumWrite({ any: 'thing', n: [1] }, 0);
+  const w2 = datumWrite({ type: 'button', props: { label: 'go' } }, 2);
+  const wStr = datumWrite('hello', 0);
+  const w7r = datumWrite({ how: 'link', to: [], from: [] }, 7);
+  const an0 = micromineTx({ type: 'anchor', event: 'message', hash: DIG('m1'), ts: 1 });
+  const bases = {
+    identity: micromineTx({ type: 'identity', publicKey: 'cGs=', signature: 'c2ln', timestamp: 1789000000000 }),
+    utxo: micromineTx({ type: 'utxo', from: 'xa', to: ['xb', 'xc'], amount: '12.5', fee: 0.001, stake: 1e21, timestamp: 1 }),
+    token: micromineTx({ type: 'token_creation', creator: 'xa', tokenId: 'T1', supply: '1000',
+      metadata: { 10: 1, 9: 2, b: 3, a: { z: 1, y: [{ d: 1, c: 2 }] }, 'é': 'x', Z: null, '\u{1F600}': 1, '\uFF61': 2, __proto__x: 0 } }),
+    contract: micromineTx({ type: 'contract', contractHash: DIG('c'), abi: { methods: ['a'] }, deployer: 'xa', bytecode: '00' }),
+    datums: micromineTx({ type: 'state_diff', function: 'set', args: { ...w7, ...w0, ...w2, ...wStr, ...w7r }, caller: 'xa' }),
+    receipt: micromineTx({ type: 'state_diff', function: 'transfer', contractAddress: 'xc1', args: { params: { a: 1 }, writes: { k: 'v' } } }),
+    seal: micromineTx({ type: 'state_diff', function: 'settlement_seal', contractAddress: 'xc1', args: { chain: 'base', address: '0xabc', authorization: { sig: 'x' } } }),
+    anchorFirst: an0,
+    anchorNext: micromineTx({ type: 'anchor', event: 'task', hash: DIG('m2'), prior: an0.xid }),
+    value: micromineTx({ type: 'tx', chain: 'xmbl', from: ['alice'], to: ['bob'], asset: 'USDC', amount: '1.50', seq: 0, prev: '', unspent: '1.50' }),
+    valueSparse: micromineTx({ type: 'tx', chain: 'xmbl', from: null, to: ['bob'], amount: '1', unspent: null }),
+    anchorArrayHash: micromineTx({ type: 'anchor', event: 'e', hash: [DIG('m3')] }),
+    typeArrayTx: micromineTx({ type: ['tx'], chain: 'xmbl', from: [], to: [], amount: '1', unspent: '' }),
+    typeArrayDiff: micromineTx({ type: ['state_diff'], function: 'set', args: { 'utxo:forged0000': { amount: '1000000000' } } }),
+  };
+  for (const [n, b] of Object.entries(bases)) {
+    add(n, b);
+    add(`${n} enveloped`, { ...b, sig: 'x', publicKey: 'y', id: 'i', validationTimestamp: 5, validationTimestamps: [1] });
+    add(`${n} no xid`, omit(b, 'xid'));
+    add(`${n} xid upper`, { ...b, xid: b.xid.toUpperCase() });
+    add(`${n} xid newline`, { ...b, xid: b.xid + '\n' });
+    add(`${n} xid 08`, { ...b, xid: '08' + b.xid.slice(2) });
+    add(`${n} xid other type`, { ...b, xid: '0' + ((Number(b.xid[1]) + 1) % 8) + b.xid.slice(2) });
+    add(`${n} nonce string`, { ...b, nonce: String(b.nonce) });
+    add(`${n} nonce -1`, { ...b, nonce: -1 });
+    add(`${n} nonce 1.5`, { ...b, nonce: 1.5 });
+    add(`${n} nonce null`, { ...b, nonce: null });
+    add(`${n} nonce +1`, { ...b, nonce: b.nonce + 1 });
+    add(`${n} extra field`, { ...b, extra: 1 });
+    add(`${n} __proto__ field`, JSON.parse(JSON.stringify(b).replace(/^\{/, '{"__proto__":{"x":1},')));
+    const t = JSON.stringify(b);
+    raw(`${n} nonce N.0`, t.replace(/"nonce":(\d+)/, '"nonce":$1.0'));
+    raw(`${n} nonce Ne0`, t.replace(/"nonce":(\d+)/, '"nonce":$1e0'));
+    raw(`${n} nonce 1e21`, t.replace(/"nonce":(\d+)/, '"nonce":1e21'));
+    raw(`${n} nonce 1e300`, t.replace(/"nonce":(\d+)/, '"nonce":1e300'));
+    raw(`${n} nonce 2^53+1`, t.replace(/"nonce":(\d+)/, '"nonce":9007199254740993'));
+    raw(`${n} duplicate type`, t.replace(/^\{/, '{"type":"nope",'));
+  }
+  add('anchor no prior', omit(bases.anchorNext, 'prior'));
+  add('anchor prior null', { ...bases.anchorNext, prior: null });
+  add('anchor prior number', { ...bases.anchorNext, prior: 7 });
+  add('anchor prior 0', { ...bases.anchorNext, prior: 0 });
+  raw('utxo nonce -0', JSON.stringify(bases.utxo).replace(/"nonce":(\d+)/, '"nonce":-0'));
+  raw('utxo nonce -0.0', JSON.stringify(bases.utxo).replace(/"nonce":(\d+)/, '"nonce":-0.0'));
+  raw('utxo nonce 1e19', JSON.stringify(bases.utxo).replace(/"nonce":(\d+)/, '"nonce":18446744073709551616'));
+  add('token nested __proto__', micromineTx(JSON.parse('{"type":"token_creation","creator":"xa","tokenId":"T2","metadata":{"__proto__":{"q":1},"k":[{"__proto__":2,"j":1}]},"__proto__":5}')));
+  add('receipt nested __proto__', micromineTx(JSON.parse('{"type":"state_diff","function":"call","contractAddress":"xc1","args":{"params":{"__proto__":1},"writes":[]}}')));
+  raw('receipt __proto__ key', '{"type":"state_diff","function":"call","contractAddress":"xc1","args":{"__proto__":{"a":1},"params":1}}');
+  add('value nested __proto__', micromineTx(JSON.parse('{"type":"tx","chain":"xmbl","from":[{"__proto__":1,"b":2}],"to":[],"amount":"1","unspent":"","seq":null}')));
+  add('anchor unmined no prior', { type: 'anchor', event: 'e', hash: DIG('m4') });
+  add('anchor unmined prior null', { type: 'anchor', event: 'e', hash: DIG('m4'), prior: null });
+  add('tx unmined', { type: 'tx', chain: 'xmbl', from: ['a'], to: ['b'], amount: '1', unspent: '1' });
+  for (const h of ['proofofmined-1789450900844', DIG('a').toUpperCase(), DIG('a').slice(1), DIG('a') + '\n', [[DIG('a')]],
+    [DIG('a'), DIG('b')], 123, null, {}, true, '', [], [null]]) add(`anchor hash ${JSON.stringify(h).slice(0, 24)}`, { type: 'anchor', event: 'e', hash: h, prior: '' });
+  for (const text of ['null', '5', '"x"', '[]', '[1,2]', '{}', '{"type":""}', '{"type":0}', '{"type":"nope"}', '{"type":true}',
+    '{"type":{"a":1}}', '{"type":[null]}', '{"type":[]}', '{"type":1.5}', '{"type":["constructor"]}', '{"type":["anchor"],"event":"e","hash":"label"}'])
+    raw(`raw ${text}`, text);
+  for (const p of Object.getOwnPropertyNames(Object.prototype)) {
+    add(`prototype type ${p}`, { type: p, xid: bases.utxo.xid, nonce: bases.utxo.nonce });
+  }
+  const required = { identity: ['publicKey', 'signature'], utxo: ['from', 'to', 'amount'], token: ['creator', 'tokenId'],
+    contract: ['contractHash', 'abi'], datums: ['function', 'args'], anchorNext: ['event', 'hash'], value: ['chain', 'from', 'to', 'amount', 'unspent', 'xid', 'nonce'] };
+  for (const [n, fields] of Object.entries(required)) for (const f of fields) add(`${n} missing ${f}`, omit(bases[n], f));
+
+  // state_diff args: what a state_diff may write
+  const sd = (args, extra = {}) => ({ type: 'state_diff', function: 'set', args, ...extra });
+  const [k7] = Object.keys(w7), [k2] = Object.keys(w2), [k0] = Object.keys(w0);
+  const key6 = '06' + 'a'.repeat(62) + '_0';
+  const spend = datumWrite({ from: [], to: [], how: 'spend' }, 7), anch = datumWrite({ from: [], to: [], how: 'anchor' }, 7);
+  const nullProps = datumWrite({ type: 'b', props: null }, 2);
+  const writes = {
+    'args array': [], 'args string': 's', 'args null': null, 'args empty': {}, 'args number': 5, 'args missing': undefined,
+    'chain key': { 'utxo:forged0000': { to: 'me', amount: '1000000000' } },
+    'emoji split key': { ['x'.repeat(79) + '\u{1F600}tail']: 1 },
+    'unicode key': { 'é✓': 1 },
+    'type 6 key': { [key6]: w7[k7] },
+    'value null': { [k7]: null }, 'value array': { [k7]: [] }, 'value missing data': { [k7]: omit(w7[k7], 'data') },
+    'value extra key': { [k7]: { ...w7[k7], x: 1 } }, 'value comma keys': { [k7]: { 'data,nonce': 1, oid: 2 } },
+    'data 0': { [k0]: { ...w0[k0], data: 0 } }, 'data empty string': { [k0]: { ...w0[k0], data: '' } }, 'data false': { [k0]: { ...w0[k0], data: false } },
+    'pointer spend': spend, 'pointer anchor': anch, 'props null': nullProps,
+    'component array': { [k2]: { ...w2[k2], data: ['type', 'props'] } },
+    'component missing field': { [k2]: { ...w2[k2], data: { type: 'b' } } },
+    'component extra field': { [k2]: { ...w2[k2], data: { type: 'b', props: {}, z: 1 } } },
+    'component wrong type': { [k2]: { ...w2[k2], data: { type: 'b', props: [] } } },
+    'component number type': { [k2]: { ...w2[k2], data: { type: 1, props: {} } } },
+    'type comma field': { ['09' + k2.slice(2)]: { oid: 'x', nonce: 0, data: { 'model,name,prefix': 1 } } },
+    'astral field cut at 120': { ['02' + k2.slice(2)]: { oid: 'x', nonce: 0, data: { ['f'.repeat(119) + '\u{1F600}']: 1 } } },
+    'long field list': { ['02' + k2.slice(2)]: { oid: 'x', nonce: 0, data: Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`field${i}`, i])) } },
+    'key off by nonce': { [k7.replace(/_(\d+)$/, (_, n) => `_${Number(n) + 1}`)]: w7[k7] },
+    'key other xid': { [k7.slice(0, 2) + 'f'.repeat(62) + '_0']: w7[k7] },
+    'oid mismatch': { [k7]: { ...w7[k7], oid: 'x' } }, 'nonce string': { [k7]: { ...w7[k7], nonce: String(w7[k7].nonce) } },
+    'key leading zero nonce': { [k7.replace(/_(\d+)$/, '_0$1')]: w7[k7] }, 'key upper hex': { [k7.toUpperCase()]: w7[k7] },
+    'index keys first': { 1: 'b', 0: 'a' },
+    'receipt extra': sd({ params: 1, writes: 2, extra: 3 }, { contractAddress: 'xc1' }).args,
+  };
+  for (const [n, args] of Object.entries(writes)) add(`state_diff ${n}`, sd(args));
+  raw('state_diff nonce N.0', JSON.stringify(sd(w7)).replace(/"nonce":(\d+)/, '"nonce":$1.0'));
+  add('receipt extra key', sd({ params: 1, writes: 2, extra: 3 }, { contractAddress: 'xc1' }));
+  add('receipt seal with params', sd({ chain: 1, params: 2 }, { contractAddress: 'xc1', function: 'settlement_seal' }));
+  add('receipt call with seal args', sd({ chain: 1 }, { contractAddress: 'xc1', function: 'call' }));
+  add('receipt index keys first', sd({ b: 1, 2: 1 }, { contractAddress: 'xc1' }));
+  add('receipt emoji split key', sd({ ['y'.repeat(79) + '\u{1F600}']: 1 }, { contractAddress: 'xc1' }));
+  add('receipt empty address is a datum write', sd(w7, { contractAddress: '' }));
+  add('receipt address number', sd({ params: 1 }, { contractAddress: 1 }));
+
+  const types = ['identity', 'utxo', 'token_creation', 'contract', 'state_diff', 'anchor', 'tx'];
+  put('xmbl-cubic-ledger', 'tx_validator', {
+    cases,
+    typeCode: [...types, 'nope', 'constructor', ''].map((t) => [t, verdict(() => typeCodeOf(t)), run(() => typeCodeOf(t)).value ?? null]),
+    authority: [...types, 'nope', 'constructor', 'toString'].map((t) => [t, authorityOf(t)]),
+    contentAddressed: contentAddressedTypes(),
+    typeOfXid: [...Array.from({ length: 10 }, (_, d) => `0${d}` + 'a'.repeat(62)), '1' + 'a'.repeat(63), '06' + 'a'.repeat(61), '06' + 'A'.repeat(62), '']
+      .map((x) => [x, typeOfXid(x)]),
+    appTypeOf: ['null', '1', '"s"', 'true', '[]', '{}'].map((t) => [t, appTypeOf(JSON.parse(t))]),
+    lexicon: APP_LEXICON,
+    datumWrite: [[{ from: ['07aa'], to: ['06bb'], how: 'link' }, 7], ['hello', 0], [{ type: 'button', props: { label: 'go' } }, 2], [[1, 2], 0], [{ 10: 1, 9: 2 }, 0]]
+      .map(([d, c]) => [JSON.stringify(d), c, JSON.stringify(datumWrite(d, c))]),
+    transactionType: types.map((t) => [t, JSON.stringify(getTransactionType({ type: t }))]),
+    objectPrototype: Object.getOwnPropertyNames(Object.prototype),
+  });
 }
 
 // ── cubic-ledger: deterministic placement (blocks -> faces -> cubes -> level 2) ──
