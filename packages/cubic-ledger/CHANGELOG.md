@@ -1,5 +1,12 @@
 # @xmbl/cubic-ledger
 
+## 0.1.36
+
+### Patch Changes
+
+- Updated dependencies [7ade2c5]
+  - @xmbl/identity@0.1.36
+
 ## 0.1.35
 
 ### Patch Changes
