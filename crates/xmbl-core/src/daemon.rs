@@ -14,8 +14,15 @@
 //! It keeps `node.pid` and `node.status.json` in `data_dir`, takes the same one-node-per-machine lock as the JS
 //! daemon, and answers newline-delimited JSON on `<data_dir>/node.sock`: `status`, `release`, `roles`, `peers`,
 //! `addrs`, `connect`, `compute_capacity` (the slots and live leases, for the host software that runs leased
-//! workloads), `xsc` and `store_shard`, with the JS replies. A socket some live process answers on is never
-//! unlinked. Roles this daemon does not run (`validate`, `lead`, `contracts`) make it refuse to start rather than
+//! workloads), `xsc`, `store_shard` and `presence` (the peer registry presence gossip filled), with the JS replies. A
+//! socket some live process answers on is never unlinked.
+//!
+//! It speaks consensus gossip on `consensus:raw_tx` (floodsub-compatible, see xmbl-networking): it announces its
+//! presence every 4 s and on each new connection — the `address` and `public_key` of the keystore record at
+//! `identity_path`, its `roles`, and `caps: ["batch"]` — and keeps the registry of every peer's presence. Its presence
+//! carries no `version` (a JS node hands a newer version it hears to its OTA loop, and this is not a JS release); it
+//! names itself in `implementation` and `implementation_version` instead. Without a keystore record it listens but
+//! does not announce. Roles this daemon does not run (`validate`, `lead`, `contracts`) make it refuse to start rather than
 //! run without them.
 use crate::node_config::{normalize_config, validate_config};
 use serde_json::{json, Map, Value};
@@ -24,6 +31,10 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use xmbl_consensus::gossip::{
+    decode, encode_presence, Gossip, PeerRegistry, Presence, CAPS, PRESENCE_INTERVAL_MS,
+    PRESENCE_TTL_MS, TOPIC,
+};
 use xmbl_networking::net::{load_or_create_peer_key, Multiaddr, NetNode, NodeOptions, Protocol};
 use xmbl_storage_compute::compute_slots::{ComputeSlots, SlotConfig};
 use xmbl_storage_compute::host_memory::LiveHost;
@@ -165,7 +176,27 @@ pub struct Daemon {
     pub store: Arc<Mutex<ShardStore>>,
     pub slots: Option<Arc<Mutex<ComputeSlots<LiveHost>>>>,
     pub shards: ShardClient,
+    /// Every peer's presence, by xmbl address.
+    pub registry: Arc<Mutex<PeerRegistry>>,
+    /// This node's presence, from the keystore record at `identity_path`; `None` when there is none to read.
+    pub presence: Option<Presence>,
     started_at: String,
+}
+
+/// The public half of the keystore record at `identity_path` (`<dir>/<agent_id>/xmbl.json`): its `address` and
+/// `public_key`. The secret is never read.
+pub fn read_public_record(identity_path: &Path) -> Result<(String, String), String> {
+    let raw = std::fs::read_to_string(identity_path)
+        .map_err(|e| format!("{}: {e}", identity_path.display()))?;
+    let rec: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("{}: not JSON: {e}", identity_path.display()))?;
+    match (rec["address"].as_str(), rec["public_key"].as_str()) {
+        (Some(a), Some(k)) if !a.is_empty() && !k.is_empty() => Ok((a.into(), k.into())),
+        _ => Err(format!(
+            "{}: no address and public_key",
+            identity_path.display()
+        )),
+    }
 }
 
 fn strs(v: &Value) -> Option<Vec<String>> {
@@ -295,6 +326,23 @@ impl Daemon {
             None
         };
 
+        let presence = match read_public_record(&identity) {
+            Ok((address, public_key)) => Some(Presence {
+                address,
+                public_key: Some(public_key),
+                roles: cfg["roles"].as_object().cloned().unwrap_or_default(),
+                caps: CAPS.iter().map(|c| c.to_string()).collect(),
+                version: None,
+                seen: None,
+            }),
+            Err(e) => {
+                eprintln!("xmbl-node: no presence announced ({e}); listening to gossip only");
+                None
+            }
+        };
+        let registry = Arc::new(Mutex::new(PeerRegistry::new(
+            presence.as_ref().map(|p| p.address.clone()),
+        )));
         let d = Daemon {
             shards: ShardClient::new(node.clone()),
             cfg,
@@ -302,10 +350,72 @@ impl Daemon {
             node,
             store,
             slots,
+            registry,
+            presence,
             started_at: iso_now(),
         };
+        d.gossip()?;
         d.bootstrap();
         Ok(d)
+    }
+
+    /// Subscribe to consensus gossip, record every presence heard, and announce this node's own.
+    fn gossip(&self) -> Result<(), String> {
+        let mut rx = self.node.messages();
+        futures::executor::block_on(self.node.subscribe(TOPIC))?;
+        let reg = self.registry.clone();
+        std::thread::Builder::new()
+            .name("xmbl-gossip-in".into())
+            .spawn(move || loop {
+                use tokio::sync::broadcast::error::RecvError;
+                match futures::executor::block_on(rx.recv()) {
+                    Ok(m) if m.topic == TOPIC => {
+                        for g in decode(&m.data) {
+                            if let Gossip::Presence(p) = g {
+                                reg.lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .observe(&p, now_ms());
+                            }
+                        }
+                    }
+                    Ok(_) | Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => break,
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        let Some(me) = self.presence.clone() else {
+            return Ok(());
+        };
+        let node = self.node.clone();
+        let mut extra = Map::new();
+        extra.insert("implementation".into(), json!("rust"));
+        extra.insert("implementation_version".into(), json!(VERSION));
+        std::thread::Builder::new()
+            .name("xmbl-gossip-out".into())
+            .spawn(move || {
+                let (mut known, mut last) = (Vec::new(), 0u64);
+                loop {
+                    let peers: Vec<String> = futures::executor::block_on(node.peers())
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|p| p.to_string())
+                        .collect();
+                    let greeted = peers.iter().any(|p| !known.contains(p));
+                    known = peers;
+                    let now = now_ms();
+                    if greeted || now.saturating_sub(last) >= PRESENCE_INTERVAL_MS {
+                        // No subscribed peer yet (a new link whose subscriptions have not arrived) is not worth a
+                        // line: try again next tick rather than in 4 s.
+                        let sent = futures::executor::block_on(
+                            node.publish(TOPIC, encode_presence(&me, now, Some(&extra))),
+                        );
+                        last = if sent.is_ok() { now } else { 0 };
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     /// Dial every bootstrap peer now and again every 30 s while it is not connected.
@@ -349,7 +459,10 @@ impl Daemon {
         let mut m = Map::new();
         m.insert("pid".into(), json!(std::process::id()));
         m.insert("peer_id".into(), json!(self.node.peer_id().to_string()));
-        m.insert("address".into(), Value::Null);
+        m.insert(
+            "address".into(),
+            json!(self.presence.as_ref().map(|p| p.address.clone())),
+        );
         m.insert("roles".into(), self.cfg["roles"].clone());
         m.insert("listen_addrs".into(), self.cfg["listen_addrs"].clone());
         m.insert("metrics_url".into(), Value::Null);
@@ -391,6 +504,15 @@ impl Daemon {
                 json!({ "ok": true, "versions": { "xmbl-core": VERSION }, "implementation": "rust" })
             }
             "roles" => json!({ "ok": true, "roles": self.cfg["roles"] }),
+            "presence" => {
+                let now = now_ms();
+                let reg = self.registry.lock().unwrap_or_else(|p| p.into_inner());
+                json!({ "ok": true, "address": self.presence.as_ref().map(|p| p.address.clone()),
+                    "announcing": self.presence.is_some(), "ttl_ms": PRESENCE_TTL_MS,
+                    "live": reg.live(PRESENCE_TTL_MS, now).count(),
+                    "batch_ok": reg.every_live_peer_has("batch", PRESENCE_TTL_MS, now),
+                    "peers": reg.to_json(PRESENCE_TTL_MS, now) })
+            }
             "peers" => {
                 let peers: Vec<String> = futures::executor::block_on(self.node.peers())
                     .unwrap_or_default()

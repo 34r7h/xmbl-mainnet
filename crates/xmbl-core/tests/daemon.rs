@@ -414,3 +414,191 @@ fn daemon_dials_bootstrap_peers_and_connect() {
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// The JS gossip peer (tests/js_gossip.mjs), or `None` when node or the monorepo packages are missing — a failure
+/// under XMBL_INTEROP_REQUIRED=1.
+fn js_gossip_peer() -> Option<PathBuf> {
+    let here = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = here.join("../..");
+    let ok = root.join("packages/consensus/src/gossip.js").exists()
+        && root.join("node_modules/libp2p").exists()
+        && Command::new("node")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+    if ok {
+        return Some(here.join("tests/js_gossip.mjs"));
+    }
+    if std::env::var("XMBL_INTEROP_REQUIRED").as_deref() == Ok("1") {
+        panic!("XMBL_INTEROP_REQUIRED=1 but node or the monorepo packages are missing");
+    }
+    eprintln!("skipping: node or the monorepo packages are missing");
+    None
+}
+
+struct JsGossip {
+    child: Child,
+    stdin: std::process::ChildStdin,
+    lines: std::io::Lines<std::io::BufReader<std::process::ChildStdout>>,
+    ready: Value,
+    seq: u64,
+}
+
+impl JsGossip {
+    fn spawn(script: &Path, address: &str) -> JsGossip {
+        use std::io::BufRead;
+        let mut child = Command::new("node")
+            .arg(script)
+            .env("JS_ADDRESS", address)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        let ready = loop {
+            let l = lines.next().expect("js peer exited").unwrap();
+            if let Ok(v) = serde_json::from_str::<Value>(&l) {
+                if v["ready"] == json!(true) {
+                    break v;
+                }
+            }
+        };
+        JsGossip {
+            child,
+            stdin,
+            lines,
+            ready,
+            seq: 0,
+        }
+    }
+
+    fn call(&mut self, mut req: Value) -> Value {
+        use std::io::Write;
+        self.seq += 1;
+        req["seq"] = json!(self.seq);
+        writeln!(self.stdin, "{req}").unwrap();
+        loop {
+            let l = self.lines.next().expect("js peer exited").unwrap();
+            if let Ok(v) = serde_json::from_str::<Value>(&l) {
+                if v["seq"] == json!(self.seq) {
+                    assert_eq!(v["ok"], json!(true), "{req} -> {v}");
+                    return v["result"].clone();
+                }
+            }
+        }
+    }
+}
+
+impl Drop for JsGossip {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn js_address(public_key_bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let h = Sha256::digest(public_key_bytes);
+    let hex: String = h.iter().map(|b| format!("{b:02x}")).collect();
+    format!("xmb{}", &hex[..40])
+}
+
+#[test]
+fn daemon_and_a_js_node_hear_each_others_presence() {
+    let Some(script) = js_gossip_peer() else {
+        return;
+    };
+    let root = scratch("gsp");
+    let lock = root.join("a.lock");
+    // The keystore record the JS node reads at identity_path; only its public half is read here.
+    let rust_addr = js_address(b"RUST-PK");
+    let id = root.join("keys/agent-r/xmbl.json");
+    std::fs::create_dir_all(id.parent().unwrap()).unwrap();
+    std::fs::write(
+        &id,
+        json!({ "address": rust_addr, "public_key": "UlVTVC1QSw==", "secret_key_encrypted": "not read" })
+            .to_string(),
+    )
+    .unwrap();
+    let roles = json!({ "storage": true, "compute": true, "validate": false, "lead": false, "contracts": false });
+    let mut cfg: Value =
+        serde_json::from_str(&std::fs::read_to_string(write_config(&root, "a", roles)).unwrap())
+            .unwrap();
+    cfg["identity_path"] = json!(id.display().to_string());
+    let cfg_path = root.join("a.json");
+    std::fs::write(&cfg_path, cfg.to_string()).unwrap();
+    let sock = root.join("a/node.sock");
+    let node = start(&cfg_path, &lock, &sock);
+    assert_eq!(
+        ok(&sock, json!({ "op": "status" }))["address"],
+        json!(rust_addr)
+    );
+    let addr = ok(&sock, json!({ "op": "addrs" }))["addrs"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let p = ok(&sock, json!({ "op": "presence" }));
+    assert_eq!(
+        (p["announcing"].clone(), p["live"].clone()),
+        (json!(true), json!(0))
+    );
+
+    let js_addr = js_address(b"JS-PK");
+    let mut js = JsGossip::spawn(&script, &js_addr);
+    assert_eq!(js.ready["address"], json!(js_addr));
+    js.call(json!({ "cmd": "connect", "addr": addr }));
+
+    // Rust hears JS: its address, roles and caps, and the version it states.
+    let until = Instant::now() + Duration::from_secs(20);
+    let mut p = json!({});
+    while Instant::now() < until {
+        p = ok(&sock, json!({ "op": "presence" }));
+        if p["peers"][&js_addr].is_object() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let e = &p["peers"][&js_addr];
+    assert_eq!(e["roles"]["validate"], json!(true), "{p}");
+    assert_eq!(e["roles"]["lead"], json!(true));
+    assert_eq!(e["caps"], json!(["batch"]));
+    assert_eq!(e["version"], json!("0.1.31"));
+    assert_eq!(e["publicKey"], json!("SlMtUEs="));
+    assert_eq!(
+        (p["live"].clone(), p["batch_ok"].clone()),
+        (json!(1), json!(true))
+    );
+
+    // JS hears Rust, through the real ConsensusGossip: the Rust node's roles, its key, caps ["batch"] (so JS peers
+    // keep batching), and no version (a JS node would take a newer one for an @xmbl/core release to fetch).
+    let until = Instant::now() + Duration::from_secs(20);
+    let mut reg = json!({});
+    while Instant::now() < until {
+        reg = js.call(json!({ "cmd": "registry" }));
+        if reg[&rust_addr].is_object() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let r = &reg[&rust_addr];
+    assert_eq!(r["roles"]["storage"], json!(true), "{reg}");
+    assert_eq!(r["roles"]["compute"], json!(true));
+    assert_eq!(r["roles"]["validate"], json!(false));
+    assert_eq!(r["roles"]["lead"], json!(false));
+    assert_eq!(r["publicKey"], json!("UlVTVC1QSw=="));
+    assert_eq!(r["caps"], json!(["batch"]));
+    assert_eq!(
+        (r["version"].clone(), r["seen"].clone()),
+        (Value::Null, Value::Null)
+    );
+    assert_eq!(reg.as_object().unwrap().len(), 1);
+    assert_eq!(js.call(json!({ "cmd": "can_batch" })), json!(true));
+
+    js.call(json!({ "cmd": "quit" }));
+    assert_eq!(run(&cfg_path, &lock, "stop").status.code(), Some(0));
+    assert_eq!(node.exit_code(Duration::from_secs(2)), Some(0));
+    let _ = std::fs::remove_dir_all(&root);
+}
