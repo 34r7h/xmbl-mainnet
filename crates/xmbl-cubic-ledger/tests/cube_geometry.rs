@@ -190,7 +190,7 @@ fn every_seal_matches_js() {
     assert_eq!(seals.len(), 14);
     for (i, s) in seals.iter().enumerate() {
         let pool: Vec<Value> = s["pool"].as_array().unwrap().iter().map(block).collect();
-        let (faces, leftover) = seal_blocks_into_faces(&pool, 0);
+        let (faces, leftover) = seal_blocks_into_faces(&pool, || Face::new(0.0, 0));
         let got = json!({
             "faces": faces.iter().map(face_view).collect::<Vec<_>>(),
             "leftover": leftover.iter().map(id_of).collect::<Vec<_>>(),

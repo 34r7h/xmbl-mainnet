@@ -8817,7 +8817,7 @@
      "ret": "undefined"
     },
     {
-     "block": "{\"id\":\"blk-602\",\"tx\":{\"validationTimestamp\":0}}",
+     "block": "{\"id\":\"blk-602\",\"hash\":0,\"tx\":{\"validationTimestamp\":0}}",
      "ret": "undefined"
     },
     {
@@ -8919,11 +8919,11 @@
      "ret": "undefined"
     },
     {
-     "block": "{\"id\":\"blk-703\",\"tx\":{\"validationTimestamp\":1700000000000}}",
+     "block": "{\"id\":\"blk-703\",\"hash\":null,\"tx\":{\"validationTimestamp\":1700000000000}}",
      "ret": "undefined"
     },
     {
-     "block": "{\"id\":\"blk-704\",\"tx\":{\"validationTimestamp\":null}}",
+     "block": "{\"id\":\"blk-704\",\"hash\":0,\"tx\":{\"validationTimestamp\":null}}",
      "ret": "undefined"
     },
     {
@@ -8989,7 +8989,7 @@
     ],
     "complete": true,
     "root": {
-     "err": "The \"data\" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received type number (NaN)"
+     "err": "The \"data\" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received type number (0)"
     },
     "avg": {
      "err": "The number NaN cannot be converted to a BigInt because it is not an integer"
@@ -9070,7 +9070,7 @@
      "ret": "undefined"
     },
     {
-     "block": "{\"id\":\"blk-907\",\"tx\":{\"validationTimestamp\":42}}",
+     "block": "{\"id\":\"blk-907\",\"hash\":null,\"tx\":{\"validationTimestamp\":42}}",
      "ret": "undefined"
     },
     {
@@ -9176,7 +9176,7 @@
      "ret": "undefined"
     },
     {
-     "block": "{\"id\":\"blk-1007\",\"timestamp\":1700000000001.5}",
+     "block": "{\"id\":\"blk-1007\",\"hash\":0,\"timestamp\":1700000000001.5}",
      "ret": "undefined"
     }
    ],
@@ -9433,11 +9433,11 @@
      "ret": "undefined"
     },
     {
-     "block": "{\"id\":\"blk-1504\",\"timestamp\":1700000000000}",
+     "block": "{\"id\":\"blk-1504\",\"hash\":null,\"timestamp\":1700000000000}",
      "ret": "undefined"
     },
     {
-     "block": "{\"id\":\"blk-1505\",\"tx\":{\"validationTimestamp\":42}}",
+     "block": "{\"id\":\"blk-1505\",\"hash\":0,\"tx\":{\"validationTimestamp\":42}}",
      "ret": "undefined"
     },
     {
@@ -9726,7 +9726,7 @@
      "ret": "undefined"
     },
     {
-     "block": "{\"id\":\"blk-2101\",\"timestamp\":42}",
+     "block": "{\"id\":\"blk-2101\",\"hash\":null,\"timestamp\":42}",
      "ret": "undefined"
     },
     {
@@ -10176,7 +10176,7 @@
      "ret": "undefined"
     },
     {
-     "block": "{\"id\":\"blk-3002\",\"validationTimestamp\":0}",
+     "block": "{\"id\":\"blk-3002\",\"hash\":0,\"validationTimestamp\":0}",
      "ret": "undefined"
     },
     {
@@ -10241,7 +10241,7 @@
      "ret": "undefined"
     },
     {
-     "block": "{\"id\":\"blk-3103\",\"tx\":{\"validationTimestamp\":true}}",
+     "block": "{\"id\":\"blk-3103\",\"hash\":null,\"tx\":{\"validationTimestamp\":true}}",
      "ret": "undefined"
     },
     {
@@ -10355,7 +10355,7 @@
      "ret": "undefined"
     },
     {
-     "block": "{\"id\":\"blk-3401\",\"timestamp\":0}",
+     "block": "{\"id\":\"blk-3401\",\"hash\":0,\"timestamp\":0}",
      "ret": "undefined"
     },
     {
@@ -10766,7 +10766,7 @@
   {
    "pool": [
     "{\"id\":\"blk-5100\",\"timestamp\":1700000000000}",
-    "{\"id\":\"blk-5101\",\"timestamp\":1700000000001}",
+    "{\"id\":\"blk-5101\",\"hash\":null,\"timestamp\":1700000000001}",
     "{\"id\":\"blk-5102\",\"hash\":\"dddfd2d2c4b015fe500ffacd9a0bf86b9984eeb997915cdbe4d1d32bfa26a40f\",\"timestamp\":1700000000002}",
     "{\"id\":\"blk-5103\",\"timestamp\":1700000000003}",
     "{\"id\":\"blk-5104\",\"hash\":\"\",\"timestamp\":1700000000004}",
@@ -10875,7 +10875,7 @@
      ],
      "complete": true,
      "root": {
-      "err": "The \"data\" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received type number (NaN)"
+      "err": "The \"data\" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received type number (0)"
      },
      "avg": {
       "ok": "1700000000008666652"
@@ -10886,7 +10886,7 @@
   },
   {
    "pool": [
-    "{\"id\":\"blk-5200\",\"timestamp\":1700000000000}",
+    "{\"id\":\"blk-5200\",\"hash\":null,\"timestamp\":1700000000000}",
     "{\"id\":\"blk-5201\",\"hash\":\"d8076e7b8365be2e541ee21545e4daafdc8f69f8e6de28e52bf941922a618d52\",\"timestamp\":1700000000001}",
     "{\"id\":\"blk-5202\",\"hash\":\"17b6d02737391d5487d18f1d82d1e93517a5fdfe0c3552be8124ac5ff74b38ae\",\"timestamp\":1700000000002}",
     "{\"id\":\"blk-5203\",\"hash\":\"12bd56a3b9d234e6ec6e40b30053256fdb214d94ad824620a9a98b1af6fd8a15\",\"timestamp\":1700000000003}",
@@ -10965,7 +10965,7 @@
     "{\"id\":\"blk-5309\",\"hash\":\"742fc2d4e09afdf4474b67fcbe1e517607a1aff82dab3575639a694ae795bc5a\",\"timestamp\":1700000000009}",
     "{\"id\":\"blk-5310\",\"hash\":\"0ecc8096d34a52c1b759544d4fcea2890ebdec0edeee8d6b0f5fb4783fed07bb\",\"timestamp\":1700000000010}",
     "{\"id\":\"blk-5311\",\"hash\":\"8294aa81e4376081f804f24e3ea246e89dde1652e13cf2e3631164a5a86e247a\",\"timestamp\":1700000000011}",
-    "{\"id\":\"blk-5312\",\"timestamp\":1700000000012}",
+    "{\"id\":\"blk-5312\",\"hash\":0,\"timestamp\":1700000000012}",
     "{\"id\":\"blk-5313\",\"hash\":\"\",\"timestamp\":1700000000013}",
     "{\"id\":\"blk-5314\",\"hash\":\"7560837305ab88a999298887d51615658a98848397c40d1e8ec8695d78d88da0\",\"timestamp\":1700000000014}",
     "{\"id\":\"blk-5315\",\"hash\":\"\",\"timestamp\":1700000000015}",
@@ -11079,7 +11079,7 @@
     "{\"id\":\"blk-5402\",\"hash\":\"a8bdec11ef2478e6fac3a93905cb2d53b120b63c6103d8614d4acca382c36b9c\",\"timestamp\":1700000000002}",
     "{\"id\":\"blk-5403\",\"timestamp\":1700000000003}",
     "{\"id\":\"blk-5404\",\"hash\":\"bb7861eae03d5238339b8cef394f71259025d9d38daf68aeafb68d05e5a113e5\",\"timestamp\":1700000000004}",
-    "{\"id\":\"blk-5405\",\"timestamp\":1700000000005}",
+    "{\"id\":\"blk-5405\",\"hash\":0,\"timestamp\":1700000000005}",
     "{\"id\":\"blk-5406\",\"hash\":\"6ec24a8dd7d831e6e022a2d6622a7ece490a4a3b41e3bb56d1ef8b702c6b812c\",\"timestamp\":1700000000006}",
     "{\"id\":\"blk-5407\",\"hash\":\"26539b3a93ae46742e5f98fbbdfb6adf68093aee43bf4fd275446d5631745c3f\",\"timestamp\":1700000000007}",
     "{\"id\":\"blk-5408\",\"hash\":\"265cd8e200a75987555a3febe205ab92bcfa5ff734302bd1b11058864227085e\",\"timestamp\":1700000000008}",
@@ -11191,7 +11191,7 @@
     "{\"id\":\"blk-5504\",\"hash\":\"82413d1d18df47369fe50437935066c595cabbbb746bcb7ff1dd28c47eee992c\",\"timestamp\":1700000000004}",
     "{\"id\":\"blk-5505\",\"hash\":\"ad7e12f032a916d8946c5e9e0481db8d1dc392adc67d02f8e70c8620759573c8\",\"timestamp\":1700000000005}",
     "{\"id\":\"blk-5506\",\"hash\":\"\",\"timestamp\":1700000000006}",
-    "{\"id\":\"blk-5507\",\"timestamp\":1700000000007}",
+    "{\"id\":\"blk-5507\",\"hash\":0,\"timestamp\":1700000000007}",
     "{\"id\":\"blk-5508\",\"hash\":\"bc67e10510102d6214a5b580d04ce23f94d73d5f75adac276bb424bf42ea1778\",\"timestamp\":1700000000008}",
     "{\"id\":\"blk-5509\",\"hash\":\"1f25ce5228b7f715de2073bc6fd2d8224362ffc9ac36be75acd1e6be7a5496eb\",\"timestamp\":1700000000009}",
     "{\"id\":\"blk-5510\",\"hash\":\"004827f2b0af89bd768921341fdf16201b8c8e4b3835aa2d30d8291349d77d77\",\"timestamp\":1700000000010}",
@@ -11279,7 +11279,7 @@
     "{\"id\":\"blk-5611\",\"hash\":\"24bb5d9f5f2ad2b7ed43c8781e1f402b992b58030d37c987e63264ff5b03bee0\",\"timestamp\":1700000000011}",
     "{\"id\":\"blk-5612\",\"hash\":\"37b6096a908c778099d3024ef742560b55e4f62b03dc7f1e03f457c75f0b6d65\",\"timestamp\":1700000000012}",
     "{\"id\":\"blk-5613\",\"hash\":\"47ff0256612cfc0f1e1d57ba4578bfde8307b0659c9ac25d47d995106b4265d8\",\"timestamp\":1700000000013}",
-    "{\"id\":\"blk-5614\",\"timestamp\":1700000000014}",
+    "{\"id\":\"blk-5614\",\"hash\":null,\"timestamp\":1700000000014}",
     "{\"id\":\"blk-5615\",\"hash\":\"\",\"timestamp\":1700000000015}",
     "{\"id\":\"blk-5616\",\"hash\":\"7dc79690f224f2e7d0217c961cbad5d4f5c454cceda7904891b8a8a9dfa11424\",\"timestamp\":1700000000016}",
     "{\"id\":\"blk-5617\",\"hash\":\"ffa7d264f0b7151ab2f1d81e08e4413fd4a24d5698430170cab38f650802e625\",\"timestamp\":1700000000017}",
@@ -11291,8 +11291,8 @@
     "{\"id\":\"blk-5623\",\"hash\":\"a2f56a3992465a08216b7717657a3a7772b79b61ca063b9c21821f55215b8c0f\",\"timestamp\":1700000000023}",
     "{\"id\":\"blk-5624\",\"hash\":\"\",\"timestamp\":1700000000024}",
     "{\"id\":\"blk-5625\",\"hash\":\"b24c742d0164ee2ae3851b5dbdc158493279d7fee577ae899bd50b4af1523df6\",\"timestamp\":1700000000025}",
-    "{\"id\":\"blk-5626\",\"timestamp\":1700000000026}",
-    "{\"id\":\"blk-5627\",\"timestamp\":1700000000027}",
+    "{\"id\":\"blk-5626\",\"hash\":null,\"timestamp\":1700000000026}",
+    "{\"id\":\"blk-5627\",\"hash\":0,\"timestamp\":1700000000027}",
     "{\"id\":\"blk-5628\",\"hash\":\"998f8ec52e47a9d996b3b610e2b7b9ad4b49c476f0ac206f948458c6f9933895\",\"timestamp\":1700000000028}",
     "{\"id\":\"blk-5629\",\"hash\":\"ae7715b67d99289af117a65498c5d630bff4a29000fe826c4dec0291b4dc0de0\",\"timestamp\":1700000000029}",
     "{\"id\":\"blk-5630\",\"hash\":\"51d0351310da0d9369a433d5c529543258fb1e7be0766e1e5a2f919edf6a703f\",\"timestamp\":1700000000030}",
@@ -11493,7 +11493,7 @@
      ],
      "complete": true,
      "root": {
-      "err": "The \"data\" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received type number (NaN)"
+      "err": "The \"data\" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received type number (0)"
      },
      "avg": {
       "ok": "1700000000018888903"
@@ -11511,7 +11511,7 @@
    "pool": [
     "{\"id\":\"blk-5700\",\"hash\":\"98a3daf472ca4652fa75360e04eb209fa72e45c4127dbf6ba743ad2e44bd99a7\",\"timestamp\":1700000000000}",
     "{\"id\":\"blk-5701\",\"hash\":\"cc309899d9bfb6537e0935ae7cae7c20d167ba2a0adf3bee262e951aea887ac2\",\"timestamp\":1700000000001}",
-    "{\"id\":\"blk-5702\",\"timestamp\":1700000000002}",
+    "{\"id\":\"blk-5702\",\"hash\":0,\"timestamp\":1700000000002}",
     "{\"id\":\"blk-5703\",\"timestamp\":1700000000003}",
     "{\"id\":\"blk-5704\",\"hash\":\"\",\"timestamp\":1700000000004}",
     "{\"id\":\"blk-5705\",\"hash\":\"3a08062cb756e2dc4b63c6e3020930dd8961fa35bfd839c05059b1129b3d238b\",\"timestamp\":1700000000005}",
@@ -11636,7 +11636,7 @@
     "{\"id\":\"blk-5803\",\"hash\":\"485448211f13fc6840cf34ad61cc383377986a82bf1224120d1dbaac78247b8a\",\"timestamp\":1700000000003}",
     "{\"id\":\"blk-5804\",\"hash\":\"9b08ba220eeb030bb10bef1c2ea7ce9a68d437b44a5be6c197f8f29404a18275\",\"timestamp\":1700000000004}",
     "{\"id\":\"blk-5805\",\"hash\":\"80bb0a50146ee11a403b3fd38080b9c4a0b39efc07973f44df62ac13605acd72\",\"timestamp\":1700000000005}",
-    "{\"id\":\"blk-5806\",\"timestamp\":1700000000006}",
+    "{\"id\":\"blk-5806\",\"hash\":null,\"timestamp\":1700000000006}",
     "{\"id\":\"blk-5807\",\"hash\":\"19c048c9274d07ecfc108805d5e657ea5d707b8b82ac568104dbbf2d4ce85cbd\",\"timestamp\":1700000000007}",
     "{\"id\":\"blk-5808\",\"hash\":\"d18b1f8ed685bbe9e78586704e84c488c32e6fa8e3b6f276c567bcf27966b029\",\"timestamp\":1700000000008}",
     "{\"id\":\"blk-5809\",\"hash\":\"9b6e739792f61e00cda907db6741d09ea96abdb26a30e81592bad76746fa1282\",\"timestamp\":1700000000009}",
@@ -11651,7 +11651,7 @@
     "{\"id\":\"blk-5818\",\"hash\":\"9e61c99fd9b90e018e24f1269d79ef36e003bf4e0ed6c524e3c0f3c5bcea7f2b\",\"timestamp\":1700000000018}",
     "{\"id\":\"blk-5819\",\"hash\":\"\",\"timestamp\":1700000000019}",
     "{\"id\":\"blk-5820\",\"hash\":\"cddc4b4321095fa797cd356132a3aed53740e1c8ab8f205671840a5ad3d86ea6\",\"timestamp\":1700000000020}",
-    "{\"id\":\"blk-5821\",\"timestamp\":1700000000021}",
+    "{\"id\":\"blk-5821\",\"hash\":null,\"timestamp\":1700000000021}",
     "{\"id\":\"blk-5822\",\"hash\":\"338a1896b273fb1ea133f2dc0d5f4db1a9849abdcdf5fd438fc50fd48fd3afce\",\"timestamp\":1700000000022}",
     "{\"id\":\"blk-5823\",\"hash\":\"e623c117af2fcdd7d0aa10a6d94cff80e5dae25af318ce7cb47ea71d4f6276b1\",\"timestamp\":1700000000023}",
     "{\"id\":\"blk-5824\",\"hash\":\"7549fd40236aa5b15df4848de321d54398998d41152d5620077f5edb4f8a5ac7\",\"timestamp\":1700000000024}",
@@ -11749,7 +11749,7 @@
      ],
      "complete": true,
      "root": {
-      "ok": "029cc81bfc417cf776a170fe363984780f1397af491582250c4f239c3454f729"
+      "ok": "8d65eda9b16e32c509008acd35fa40ba11da1ae5577085ad4c915c696e8fead6"
      },
      "avg": {
       "ok": "1700000000011888867"
@@ -11797,7 +11797,7 @@
      ],
      "complete": true,
      "root": {
-      "err": "The \"data\" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received type number (NaN)"
+      "err": "The \"data\" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received type number (0)"
      },
      "avg": {
       "ok": "1700000000016111104"
@@ -11811,7 +11811,7 @@
     "{\"id\":\"blk-5900\",\"hash\":\"da1adb342a8a39d475e23594d6a3016eb44c5a3248266f92e172a272a28b398e\",\"timestamp\":1700000000000}",
     "{\"id\":\"blk-5900\",\"hash\":\"da1adb342a8a39d475e23594d6a3016eb44c5a3248266f92e172a272a28b398e\",\"timestamp\":1700000000000}",
     "{\"id\":\"blk-5902\",\"hash\":\"3719981b97b01b0c760fe910bef104c284c9c7462b5f2e36ff21e1cd4f4f7df9\",\"timestamp\":1700000000002}",
-    "{\"id\":\"blk-5903\",\"timestamp\":1700000000003}",
+    "{\"id\":\"blk-5903\",\"hash\":0,\"timestamp\":1700000000003}",
     "{\"id\":\"blk-5904\",\"hash\":\"3d09d0117e0e4df0598b502ea2c7f0158aeb2a2556b82a9d84692cbdfa38b944\",\"timestamp\":1700000000004}",
     "{\"id\":\"blk-5905\",\"hash\":\"9e8a6c5b02fdf4e0f8e4088ed7839e02c4502232c2d365bf48a1018819c7c27b\",\"timestamp\":1700000000005}",
     "{\"id\":\"blk-5906\",\"hash\":\"fa7551abaf8efbbf95e595779c111f98fb8b4d5bbe7fc19681cd6263c37736a2\",\"timestamp\":1700000000006}",
@@ -11828,7 +11828,7 @@
     "{\"id\":\"blk-5917\",\"hash\":\"\",\"timestamp\":1700000000017}",
     "{\"id\":\"blk-5918\",\"hash\":\"e4bd52a4b3db025488f6cfdf113825a316ea69baa4ff77c7dfa7ace3d2d2bad9\",\"timestamp\":1700000000018}",
     "{\"id\":\"blk-5919\",\"hash\":\"b02717b446ed837bbdd257f39c23af246dbb8acd691008f6c87cd27817e15259\",\"timestamp\":1700000000019}",
-    "{\"id\":\"blk-5920\",\"timestamp\":1700000000020}",
+    "{\"id\":\"blk-5920\",\"hash\":null,\"timestamp\":1700000000020}",
     "{\"id\":\"blk-5921\",\"hash\":\"c9ed998b5542609d88cc2e0227281bcf19c8982826ff3dcb75a24436fed1ba65\",\"timestamp\":1700000000021}",
     "{\"id\":\"blk-5922\",\"hash\":\"8a5df6e6c1bbe1a06911ea35015b57434134e0a00bdb9bb6ac4f3cca2df2b3f2\",\"timestamp\":1700000000022}",
     "{\"id\":\"blk-5923\",\"hash\":\"a6442850ee68427871632d9b3791fb3142c1879c76ceeb323ea0ef9ae8c5782b\",\"timestamp\":1700000000023}",
@@ -11953,14 +11953,14 @@
     "{\"id\":\"blk-6004\",\"hash\":\"609b66a1904f50e0bd9836119f3bb0cc7862ea6649940459cef1fa68ee653e3c\",\"timestamp\":1700000000004}",
     "{\"id\":\"blk-6005\",\"hash\":\"570a159aa6b4dd344af60b0a603c39131cb3caefe4b48b5aa8b553f310d1c850\",\"timestamp\":1700000000005}",
     "{\"id\":\"blk-6006\",\"hash\":\"2c27d2f9d8abe4bb274e97f643d1a55c031864f3e55f0d106a699a4b80cb2fac\",\"timestamp\":1700000000006}",
-    "{\"id\":\"blk-6007\",\"timestamp\":1700000000007}",
+    "{\"id\":\"blk-6007\",\"hash\":null,\"timestamp\":1700000000007}",
     "{\"id\":\"blk-6008\",\"hash\":\"e4bcad1b8b52dc4731dcce3c91282d3155eba36ba00e797a6cf6f8eef7e294ac\",\"timestamp\":1700000000008}",
     "{\"id\":\"blk-6009\",\"hash\":\"193518c5b7a90fbb3ca9cd46ea7a373361aab21fcae473a2046a037a8776e3e5\",\"timestamp\":1700000000009}",
     "{\"id\":\"blk-6010\",\"hash\":\"015ef6fb02eef84083a3a3bc58afb1f34beb7cdb570bf8bd8c8eba75ba82ccc7\",\"timestamp\":1700000000010}",
     "{\"id\":\"blk-6011\",\"hash\":\"2a16d4621934605c61721ba5966352e826d354dbdc20d90c41bcd80b93ad3c10\",\"timestamp\":1700000000011}",
     "{\"id\":\"blk-6012\",\"hash\":\"57b0a97fc6e9cb1e36d69eae4f4c15abb2dab88d5e7a35f48525956d9b5a6632\",\"timestamp\":1700000000012}",
-    "{\"id\":\"blk-6013\",\"timestamp\":1700000000013}",
-    "{\"id\":\"blk-6014\",\"timestamp\":1700000000014}",
+    "{\"id\":\"blk-6013\",\"hash\":null,\"timestamp\":1700000000013}",
+    "{\"id\":\"blk-6014\",\"hash\":0,\"timestamp\":1700000000014}",
     "{\"id\":\"blk-6015\",\"hash\":\"001fe28440362c7d73402db554e31b573188a0afaff73e7195c0f10e32c8c451\",\"timestamp\":1700000000015}",
     "{\"id\":\"blk-6016\",\"hash\":\"091fb93f148bd27aba08ba916f80c96c6522b8e5f7d9a46d5d5c9339d2ab30cc\",\"timestamp\":1700000000016}",
     "{\"id\":\"blk-6017\",\"hash\":\"c2f5f22783c10b532a84b5c4be343e6773b65b325d4b5795670d61d85d2c355d\",\"timestamp\":1700000000017}",
@@ -11974,7 +11974,7 @@
     "{\"id\":\"blk-6025\",\"hash\":\"1241274738d176105427ecd46dc50af8da4591abb69e24affe589eae8539c931\",\"timestamp\":1700000000025}",
     "{\"id\":\"blk-6026\",\"hash\":\"aaeb8817b27c84c3a6df809e0707e924dd1eea0dd3b05da3ce898e39540509ad\",\"timestamp\":1700000000026}",
     "{\"id\":\"blk-6027\",\"hash\":\"7e355799296d6b963e0d808946ba408bdf7eb16c56c75b58bf30b24f851b1cf5\",\"timestamp\":1700000000027}",
-    "{\"id\":\"blk-6028\",\"timestamp\":1700000000028}",
+    "{\"id\":\"blk-6028\",\"hash\":null,\"timestamp\":1700000000028}",
     "{\"id\":\"blk-6029\",\"hash\":\"7a860aaeb7f947b05c162a6e6ab20dcaf3d667006be6b25490fcf7eed36b1b20\",\"timestamp\":1700000000029}",
     "{\"id\":\"blk-6030\",\"hash\":\"12a19df0c7fccc7cd51e60b86e930c4e3ebd20eb3dc22eca9f5094a4105bf8b5\",\"timestamp\":1700000000030}",
     "{\"id\":\"blk-6031\",\"hash\":\"\",\"timestamp\":1700000000031}",
@@ -12126,7 +12126,7 @@
      ],
      "complete": true,
      "root": {
-      "err": "The \"data\" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received type number (NaN)"
+      "err": "The \"data\" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received type number (0)"
      },
      "avg": {
       "ok": "1700000000021999985"
@@ -12229,7 +12229,7 @@
     "{\"id\":\"blk-6308\",\"hash\":\"529966169eb38d667008f23e7303657ad20819e9365e5eee3e9f0c63d1672969\",\"timestamp\":1700000000008}",
     "{\"id\":\"blk-6309\",\"hash\":\"e5886d26692132b7f0e9673ed67619f5f2a88e93d56c03b01311435b5f0e5f04\",\"timestamp\":1700000000009}",
     "{\"id\":\"blk-6310\",\"hash\":\"702c9d2efb979fd03db766c30c06f45e20d37635c95a47c1ec9cbbb6d03ae3b1\",\"timestamp\":1700000000010}",
-    "{\"id\":\"blk-6311\",\"timestamp\":1700000000011}",
+    "{\"id\":\"blk-6311\",\"hash\":0,\"timestamp\":1700000000011}",
     "{\"id\":\"blk-6312\",\"timestamp\":1700000000012}",
     "{\"id\":\"blk-6313\",\"hash\":\"6e43e0976e0b4bb396e6b4791527ba9d85c78ef80f71da6c8033bfc97f592875\",\"timestamp\":1700000000013}",
     "{\"id\":\"blk-6314\",\"hash\":\"\",\"timestamp\":1700000000014}",

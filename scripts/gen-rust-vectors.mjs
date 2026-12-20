@@ -1017,6 +1017,8 @@ const put = (crate, name, obj) => {
     const b = { id: `blk-${i}` };
     const hk = opts.hash ?? r(10);
     if (hk >= 2) b.hash = hx(`h${i}`); else if (hk === 1) b.hash = '';
+    else if (typeof i === 'number' && i % 3 === 1) b.hash = null; // falsy non-strings: `||` and `+` as JS has them
+    else if (typeof i === 'number' && i % 3 === 2) b.hash = 0;
     const w = opts.ts ?? r(4);
     const t = opts.t ?? pick(TS);
     if (w === 0 && t !== undefined) b.validationTimestamp = t;

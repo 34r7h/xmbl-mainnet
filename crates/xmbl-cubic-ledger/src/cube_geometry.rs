@@ -295,10 +295,6 @@ pub fn calculate_fractal_address(loc: &BlockLocation, cube_index_json: &Value) -
 
 // ── face.js ──
 
-fn hash_text(b: &Value) -> Option<String> {
-    b.get("hash").map(js_string)
-}
-
 /// `block.hash || sha256(block.id)`: the key a face dedupes and sorts by.
 fn face_key(b: &Value) -> String {
     match b.get("hash") {
@@ -307,30 +303,48 @@ fn face_key(b: &Value) -> String {
     }
 }
 
-/// `left + right` then sha256, JS's way: a missing hash is the text `undefined`, two missing is NaN, which
-/// `createHash().update` refuses.
-fn merkle(hashes: Vec<Option<String>>) -> Result<Option<String>, String> {
+/// JS `left + right` for two leaves (`None` = `undefined`): text if either side is a string (or an object),
+/// otherwise a number, which `createHash().update` refuses with Node's message.
+fn js_plus_text(l: &Option<Value>, r: &Option<Value>) -> Result<String, String> {
+    let textual = |v: &Option<Value>| {
+        matches!(
+            v,
+            Some(Value::String(_) | Value::Array(_) | Value::Object(_))
+        )
+    };
+    let text = |v: &Option<Value>| {
+        v.as_ref()
+            .map(js_string)
+            .unwrap_or_else(|| "undefined".into())
+    };
+    if textual(l) || textual(r) {
+        return Ok(format!("{}{}", text(l), text(r)));
+    }
+    let n = js_to_number(l.as_ref()) + js_to_number(r.as_ref());
+    Err(format!(
+        "The \"data\" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received type number ({})",
+        js_number_text(n)
+    ))
+}
+
+/// The face and cube merkle fold: pairs `left + (right || left)`, sha256 hex, until one is left. A leaf is the
+/// raw JSON value (`None` = `undefined`), so `||` and `+` follow JS for a `null`, `0` or missing hash.
+fn merkle(hashes: Vec<Option<Value>>) -> Result<String, String> {
     if hashes.len() == 1 {
-        return Ok(hashes.into_iter().next().unwrap());
+        return Ok(hashes[0]
+            .as_ref()
+            .map(js_string)
+            .unwrap_or_else(|| "undefined".into()));
     }
     let mut next = Vec::new();
     for i in (0..hashes.len()).step_by(2) {
-        let left = hashes[i].clone();
+        let left = &hashes[i];
         let right = match hashes.get(i + 1) {
-            Some(Some(r)) if !r.is_empty() => Some(r.clone()),
+            Some(Some(r)) if truthy(r) => Some(r.clone()),
             _ => left.clone(),
         };
-        let text = match (&left, &right) {
-            (None, None) => {
-                return Err("The \"data\" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received type number (NaN)".into())
-            }
-            (l, r) => format!(
-                "{}{}",
-                l.as_deref().unwrap_or("undefined"),
-                r.as_deref().unwrap_or("undefined")
-            ),
-        };
-        next.push(Some(sha256_hex(text.as_bytes())));
+        let text = js_plus_text(left, &right)?;
+        next.push(Some(Value::String(sha256_hex(text.as_bytes()))));
     }
     merkle(next)
 }
@@ -438,19 +452,23 @@ impl Face {
     pub fn merkle_root(&self) -> Result<String, String> {
         let hashes = (0..9)
             .map(|i| match self.blocks.get(i) {
-                Some(b) => hash_text(b),
-                None => Some("0".repeat(64)),
+                Some(b) => b.get("hash").cloned(),
+                None => Some(Value::String("0".repeat(64))),
             })
             .collect();
-        Ok(merkle(hashes)?.unwrap_or_else(|| "undefined".into()))
+        merkle(hashes)
     }
 }
 
 // ── face-sealing.js ──
 
 /// `sealBlocksIntoFaces`: sort the pool by `hash || id` and cut it into faces of nine; the rest is left over.
-/// Faces are made with index 0 and `timestamp`.
-pub fn seal_blocks_into_faces(blocks: &[Value], timestamp: i128) -> (Vec<Face>, Vec<Value>) {
+/// Each face comes from `face_factory` (JS: `opts.faceFactory`, default `new Face(0)` stamped with `hrtime`). Give
+/// each face its own timestamp: a [`Cube`] keys its faces by timestamp, so three faces sharing one make a 1-face cube.
+pub fn seal_blocks_into_faces(
+    blocks: &[Value],
+    mut face_factory: impl FnMut() -> Face,
+) -> (Vec<Face>, Vec<Value>) {
     let key = |b: &Value| match b.get("hash") {
         Some(h) if truthy(h) => js_string(h),
         _ => b
@@ -463,7 +481,7 @@ pub fn seal_blocks_into_faces(blocks: &[Value], timestamp: i128) -> (Vec<Face>, 
     let mut faces = Vec::new();
     let mut i = 0;
     while i + 9 <= sorted.len() {
-        let mut f = Face::new(0.0, timestamp);
+        let mut f = face_factory();
         for b in &sorted[i..i + 9] {
             f.add_block(b.clone());
         }
@@ -545,9 +563,9 @@ impl Cube {
         });
         let roots = faces
             .iter()
-            .map(|f| f.merkle_root().map(Some))
+            .map(|f| f.merkle_root().map(|r| Some(Value::String(r))))
             .collect::<Result<Vec<_>, _>>()?;
-        merkle(roots)
+        merkle(roots).map(Some)
     }
 
     /// `getAverageTimestamp` (ns), cached the way JS caches it.
@@ -795,6 +813,25 @@ mod tests {
         assert_eq!(js_parse_int("0x1f"), 31.0);
         assert!(js_parse_int("abc").is_nan());
         assert_eq!(js_parse_int(" -5"), -5.0);
+    }
+
+    #[test]
+    fn sealed_faces_with_their_own_timestamps_make_one_complete_cube() {
+        let pool: Vec<Value> = (0..27)
+            .map(|i| json!({ "id": format!("b{i}"), "hash": sha256_hex(&[i]) }))
+            .collect();
+        let mut t = 100;
+        let (faces, leftover) = seal_blocks_into_faces(&pool, || {
+            t += 1;
+            Face::new(0.0, t)
+        });
+        assert_eq!((faces.len(), leftover.len()), (3, 0));
+        let mut cube = Cube::new(1);
+        for f in faces {
+            cube.add_face(f).unwrap();
+        }
+        assert!(cube.is_complete());
+        assert!(cube.merkle_root().unwrap().is_some());
     }
 
     #[test]
