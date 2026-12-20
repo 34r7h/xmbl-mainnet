@@ -1,5 +1,16 @@
 # @xmbl/contracts
 
+## 0.1.42
+
+### Patch Changes
+
+- Updated dependencies [09e4d25]
+  - @xmbl/state-machine@0.1.42
+  - @xmbl/identity@0.1.42
+  - @xmbl/lng@0.1.42
+  - @xmbl/storage-compute@0.1.42
+  - @xmbl/zero-knowledge@0.1.42
+
 ## 0.1.41
 
 ### Patch Changes
