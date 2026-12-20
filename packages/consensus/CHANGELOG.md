@@ -1,5 +1,13 @@
 # @xmbl/consensus
 
+## 0.1.37
+
+### Patch Changes
+
+- Updated dependencies [d1b42f9]
+  - @xmbl/identity@0.1.37
+  - @xmbl/cubic-ledger@0.1.37
+
 ## 0.1.36
 
 ### Patch Changes
