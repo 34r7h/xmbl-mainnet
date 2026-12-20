@@ -72,8 +72,8 @@ pub fn base64_decode_lenient(s: &str) -> Vec<u8> {
 }
 
 /// The XMBL address of a base64 public key as the JS `Identity.deriveAddress` gives it: `"xmb"` + the first 40 hex
-/// digits of `sha256(key bytes)`. (The `xmbl-identity` crate's `derive_address` returns the full digest without the
-/// prefix; a manifest's `owner` is this form.) `None` for an empty key, which the JS refuses.
+/// digits of `sha256(key bytes)`, the same as `xmbl_identity::derive_address`; a manifest's `owner` is this form.
+/// `None` for an empty key, which the JS refuses.
 pub fn owner_address(public_key_b64: &str) -> Option<String> {
     if public_key_b64.is_empty() {
         return None;

@@ -3,13 +3,23 @@ name = "xmbl-identity"
 description = "XMBL identity and MAYO post-quantum signatures, with the cubic-curve cryptography seam."
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+# MIT for this crate; the MAYO C it builds under `mayo-c/` is Apache-2.0 (mayo-c/LICENSE, mayo-c/NOTICE).
+license = "MIT AND Apache-2.0"
 repository.workspace = true
 authors.workspace = true
 rust-version.workspace = true
 readme = "README.md"
 keywords = ["xmbl", "blockchain", "post-quantum"]
 categories = ["cryptography::cryptocurrencies"]
+
+[features]
+default = []
+# MAYO-1 signatures: builds the vendored MAYO-C under `mayo-c/` (the same sources and defines as the JS WASM
+# artifact in packages/identity/mayo-cube) with the `cc` crate, so it needs a C compiler.
+mayo = ["dep:cc"]
+
+[build-dependencies]
+cc = { version = "1", optional = true }
 
 [dependencies]
 sha2.workspace = true
