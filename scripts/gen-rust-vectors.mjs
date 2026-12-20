@@ -31,6 +31,7 @@ import { listModules, enableModule, disableModule, checkModules, XMBL_MODULES } 
 import { candidatePrefix, setHash, decideRound } from '../packages/consensus/src/seal-agreement.js';
 import { SealRoundManager } from '../packages/consensus/src/seal-round.js';
 import { LeaderElection } from '../packages/consensus/src/leader-election.js';
+import { VerkleStateTree } from '../packages/state-machine/src/verkle-tree.js';
 import { dialTimeouts } from '../packages/networking/src/node.js';
 import { ComputeSlots } from '../packages/storage-compute/src/compute-slots.js';
 import { StorageNode, PeerDownError } from '../packages/storage-compute/src/storage-node.js';
@@ -743,6 +744,224 @@ const put = (crate, name, obj) => {
   const nine = Array.from({ length: 9 }, (_, i) => hex(sha(`f|${i}`))), three = nine.slice(0, 3);
   put('xmbl-cubic-ledger', 'deterministic_placement', { cases, level2, ts, slots, merkle,
     face: [nine, faceRootOf(nine)], cube: [three, cubeIdOf(three), cubeRootOf(three)] });
+}
+
+// ── state-machine: verkle tree (in memory: insert, delete, clear, rebuild, root, proofs, keyPath, tree shape) ──
+// Each scenario is a script of ops on one VerkleStateTree; every op carries what the JS answered. Values and
+// proofs travel as wire text (JSON.parse here, jsjson::parse in Rust) so key order and number form are the JS's.
+// Big answers (a whole tree's shape, every proof) are pinned as sha256 of their JSON.stringify text.
+{
+  const shaB = (s) => createHash('sha256').update(s).digest();
+  const H = (o) => createHash('sha256').update(JSON.stringify(o)).digest('hex');
+  // `n` keys whose sha256 starts with the same `bytes` bytes as sha256('anchor-' + tag) (verkle-compression.test)
+  const sharing = (n, bytes, tag, skip = new Set()) => {
+    const t = shaB('anchor-' + tag), out = [];
+    for (let i = 0; out.length < n; i++) {
+      const k = `${tag}-${i}`;
+      if (!skip.has(k) && shaB(k).subarray(0, bytes).equals(t.subarray(0, bytes))) out.push(k);
+    }
+    return out;
+  };
+  // an answer longer than 1500 characters of JSON is pinned as { sha256 } of its JSON.stringify text
+  const pin = (o) => (JSON.stringify(o).length > 1500 ? { sha256: H(o) } : o);
+  const scenarios = [];
+  const run = async (name, ops) => {
+    const t = new VerkleStateTree();
+    const out = [];
+    for (const o of ops) {
+      const r = { ...o };
+      switch (o.op) {
+        case 'insert': await t.insert(o.key, JSON.parse(o.value)); break;
+        case 'delete': await t.delete(o.key); break;
+        case 'clear': await t.clear(); break;
+        case 'rebuild': t._rebuildTrie(); break;
+        case 'root': r.expect = t.getRoot(); break;
+        case 'size': r.expect = t.state.size; break;
+        case 'get': r.expect = t.state.has(o.key) ? { value: JSON.stringify(t.get(o.key)) } : null; break;
+        case 'proof': try { r.expect = { ok: pin(t.generateProof(o.key)) }; } catch (e) { r.expect = { error: e.message }; } break;
+        case 'proofs_hash': r.expect = H(o.keys.map((k) => t.generateProof(k))); break;
+        case 'path': r.expect = pin(t.keyPath(o.key)); break;
+        case 'paths_hash': r.expect = H(o.keys.map((k) => t.keyPath(k))); break;
+        case 'shape': r.expect = pin(t.getTreeShape({ maxDepth: o.max_depth, maxNodes: o.max_nodes, at: o.at })); break;
+        case 'shape_hash': r.expect = H(t.getTreeShape({ maxDepth: o.max_depth, maxNodes: o.max_nodes, at: o.at })); break;
+        case 'verify': {
+          let proof;
+          if (o.proof_of !== undefined) { proof = t.generateProof(o.proof_of); r.proof = JSON.stringify(o.tamper ? o.tamper(proof) : proof); delete r.tamper; delete r.proof_of; }
+          try { r.expect = { ok: VerkleStateTree.verifyProof(o.key, JSON.parse(o.value), JSON.parse(r.proof)) }; } catch { r.expect = { throws: true }; }
+          break;
+        }
+        default: throw new Error(`unknown op ${o.op}`);
+      }
+      out.push(r);
+    }
+    scenarios.push({ name, ops: out });
+  };
+  const ins = (key, value) => ({ op: 'insert', key, value: typeof value === 'string' && value.startsWith('raw:') ? value.slice(4) : JSON.stringify(value) });
+
+  // 1. the verkle-compression golden scenario, answers in full where they are small and hashed where not
+  {
+    const keys = [...Array.from({ length: 200 }, (_, i) => `k${i}`), ...sharing(5, 1, 'one'), ...sharing(4, 2, 'two')];
+    const ops = [{ op: 'root' }];
+    keys.forEach((k, i) => ops.push(ins(k, { i })));
+    ops.push({ op: 'root' }, { op: 'size' }, { op: 'proofs_hash', keys }, { op: 'paths_hash', keys });
+    for (const k of [...keys.slice(0, 3), ...keys.slice(200)]) ops.push({ op: 'proof', key: k }, { op: 'path', key: k });
+    ops.push({ op: 'shape_hash', max_depth: 40, max_nodes: 50000, at: [] }, { op: 'shape', max_depth: 3, max_nodes: 600, at: [] });
+    keys.forEach((k, i) => { if (i % 2 === 0) ops.push({ op: 'delete', key: k }); });
+    const odd = keys.filter((_, i) => i % 2);
+    ops.push({ op: 'root' }, { op: 'proofs_hash', keys: odd }, { op: 'paths_hash', keys: keys });
+    for (const k of keys.slice(200)) ops.push({ op: 'proof', key: k }, { op: 'path', key: k });
+    ops.push(ins(keys[1], 'replaced'), { op: 'root' }, { op: 'get', key: keys[1] }, { op: 'proof', key: keys[1] });
+    for (const k of keys) ops.push({ op: 'delete', key: k });
+    ops.push({ op: 'root' }, { op: 'size' }, { op: 'shape', max_depth: 4, max_nodes: 600, at: [] });
+    await run('golden-209', ops);
+  }
+
+  // 2. seeded random inserts, updates and deletes (verkle-compression's LCG), proofs and paths at checkpoints
+  {
+    const pool = [...Array.from({ length: 26 }, (_, i) => `r${i}`), ...sharing(8, 1, 'r1'), ...sharing(6, 2, 'r2')];
+    let seed = 7; const rnd = () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648);
+    const ops = [];
+    for (let step = 0; step < 1500; step++) {
+      const k = pool[Math.floor(rnd() * pool.length)];
+      if (rnd() < 0.55) ops.push(ins(k, { v: Math.floor(rnd() * 3) })); else ops.push({ op: 'delete', key: k });
+      const x = rnd();
+      if (x < 0.1) ops.push({ op: 'root' });
+      else if (x < 0.115) ops.push({ op: 'proof', key: pool[Math.floor(rnd() * pool.length)] });
+      else if (x < 0.13) ops.push({ op: 'path', key: pool[Math.floor(rnd() * pool.length)] });
+      else if (x < 0.133) ops.push({ op: 'shape_hash', max_depth: 40, max_nodes: 50000, at: [] });
+    }
+    ops.push({ op: 'root' }, { op: 'size' }, { op: 'paths_hash', keys: pool });
+    ops.push({ op: 'rebuild' }, { op: 'root' }, { op: 'paths_hash', keys: pool }, { op: 'shape_hash', max_depth: 40, max_nodes: 50000, at: [] });
+    await run('lcg-1500', ops);
+  }
+
+  // 3. children keep arrival order: a re-inserted key goes last, a split or a collapse keeps its slot
+  {
+    const two = sharing(2, 2, 'mid');
+    const one = sharing(40, 1, 'mid', new Set(two)).filter((k) => shaB(k)[1] !== shaB(two[0])[1]);
+    const [A, C, D] = one, [B1, B2] = two;
+    const ops = [ins(A, 'a'), ins(C, 'c'), ins(D, 'd'), { op: 'proof', key: A }, { op: 'delete', key: C }, ins(C, 'c'), { op: 'proof', key: A },
+      { op: 'shape', max_depth: 3, max_nodes: 600, at: [] },
+      ins(B1, 'b1'), { op: 'proof', key: A }, ins(B2, 'b2'), { op: 'proof', key: A }, { op: 'proof', key: B1 }, { op: 'path', key: B2 },
+      { op: 'shape', max_depth: 4, max_nodes: 600, at: [] },
+      { op: 'delete', key: B1 }, { op: 'proof', key: A }, { op: 'proof', key: B2 }, { op: 'path', key: B2 }, { op: 'root' },
+      { op: 'shape', max_depth: 4, max_nodes: 600, at: [] },
+      { op: 'delete', key: A }, { op: 'rebuild' }, { op: 'proof', key: B2 }, { op: 'root' },
+      { op: 'clear' }, { op: 'root' }, { op: 'size' }, { op: 'get', key: B2 }, ins(B2, 'b2'), ins(C, 'c'), { op: 'proof', key: C }, { op: 'root' }];
+    await run('arrival-order', ops);
+  }
+
+  // 4. values: a string is hashed raw, anything else as its JSON.stringify text
+  {
+    const vals = ['raw:""', 'raw:"plain"', 'raw:"ünïcødé \\u2028 😀"', 'raw:"{\\"a\\":1}"', 'raw:0', 'raw:-0', 'raw:1e21', 'raw:1E-7', 'raw:0.1',
+      'raw:9007199254740993', 'raw:123456789012345678901234567890', 'raw:null', 'raw:true', 'raw:false', 'raw:[]', 'raw:{}',
+      'raw:{"b":1,"a":2}', 'raw:{"a":2,"b":1}', 'raw:{"10":1,"2":2,"a":3,"1":4}', 'raw:{"4294967295":1,"4294967294":2}',
+      'raw:[1,"x",{"z":null,"y":[2.50,-0]}]', 'raw:{"__proto__":{"x":1},"k":"v"}', 'raw:{"a":1,"a":2}', 'raw:{"s":"\\u0000\\b\\f\\n\\r\\t\\"\\\\/"}',
+      'raw:"\\u007f\\u0080\\u00ff"', 'raw:{"e":1.5e300,"f":-1e-300}'];
+    const ops = [];
+    vals.forEach((v, i) => ops.push(ins(`val:${i}`, v)));
+    ops.push({ op: 'root' });
+    vals.forEach((v, i) => ops.push({ op: 'get', key: `val:${i}` }, { op: 'proof', key: `val:${i}` }, { op: 'verify', key: `val:${i}`, value: v.slice(4), proof_of: `val:${i}` }));
+    for (const k of ['', 'ü', '😀', 'a b', '\u0000', 'state:x', 'k'.repeat(1000)]) ops.push(ins(k, { k }), { op: 'path', key: k });
+    ops.push({ op: 'root' }, { op: 'path', key: 'absent' }, { op: 'proof', key: 'absent' }, { op: 'proof', key: '' });
+    await run('values', ops);
+  }
+
+  // 5. tree shape: bounds, truncation by depth and by count, drilling with `at`, and every refused prefix
+  {
+    const keys = [...Array.from({ length: 24 }, (_, i) => `s${i}`), ...sharing(3, 1, 's1'), ...sharing(3, 2, 's2')];
+    const ops = [{ op: 'shape', max_depth: 4, max_nodes: 600, at: [] }, { op: 'path', key: 'x' }];
+    for (const k of keys) ops.push(ins(k, k));
+    const t1 = shaB(keys[24]), t2 = shaB(keys[27]), lone = shaB('s0');
+    for (const [d, n] of [[4, 600], [1, 16], [8, 4000], [3, 20], [2, 5], [1, 1], [0, 3], [40, 50000]]) ops.push({ op: 'shape', max_depth: d, max_nodes: n, at: [] });
+    ops.push({ op: 'shape', max_depth: 3, max_nodes: 600, at: [t1[0]] }, { op: 'shape', max_depth: 3, max_nodes: 600, at: [t2[0], t2[1]] },
+      { op: 'shape', max_depth: 40, max_nodes: 50000, at: [t2[0], t2[1], t2[2]] },
+      { op: 'shape', max_depth: 2, max_nodes: 600, at: [...lone.subarray(0, 30)] }, { op: 'shape', max_depth: 4, max_nodes: 600, at: [...lone] },
+      { op: 'shape', max_depth: 4, max_nodes: 600, at: [...lone, 0] }, { op: 'shape', max_depth: 4, max_nodes: 600, at: [...lone.subarray(0, 5), (lone[5] + 1) % 256] },
+      { op: 'shape', max_depth: 4, max_nodes: 600, at: [lone[0] + 0.5] }, { op: 'shape', max_depth: 4, max_nodes: 600, at: [300] },
+      { op: 'shape', max_depth: 4, max_nodes: 600, at: [-1] }, { op: 'shape', max_depth: 4, max_nodes: 600, at: [1e21, 2] },
+      { op: 'shape', max_depth: 4, max_nodes: 600, at: [-0] }, { op: 'shape', max_depth: 2, max_nodes: 600, at: [t1[0], -0] });
+    for (const k of ['s0', keys[24], keys[27], 'nope', 'zzz']) ops.push({ op: 'path', key: k });
+    await run('shape', ops);
+  }
+
+  // 6. verifyProof on genuine, tampered and malformed proofs (the proof is wire text; `throws` is a JS throw)
+  {
+    const ENTRIES = [['account:xmbA', { balance: 100, nonce: 1 }], ['account:xmbB', { balance: 42, nonce: 7 }], ['contract:c1', { code: 'deadbeef', slots: 3 }],
+      ['anchor:task.created:zzz', 'sealed'], ...sharing(3, 1, 'vp').map((k) => [k, { k }])];
+    const ops = ENTRIES.map(([k, v]) => ins(k, v));
+    const A = 'account:xmbA', AV = JSON.stringify({ balance: 100, nonce: 1 });
+    const firstSib = (p) => p.path.find((l) => l.siblings.length);
+    const v = (name, tamper, extra = {}) => ops.push({ op: 'verify', note: name, key: A, value: AV, proof_of: A, tamper, ...extra });
+    v('genuine');
+    for (const [k, val] of ENTRIES) ops.push({ op: 'verify', note: 'genuine', key: k, value: JSON.stringify(val), proof_of: k });
+    ops.push({ op: 'verify', note: 'other value', key: A, value: JSON.stringify({ balance: 999, nonce: 1 }), proof_of: A });
+    ops.push({ op: 'verify', note: 'other key', key: 'account:xmbB', value: AV, proof_of: A });
+    ops.push({ op: 'verify', note: 'spliced', key: 'contract:c1', value: JSON.stringify({ code: 'deadbeef', slots: 3 }), proof_of: A });
+    v('forged root', (p) => ({ ...p, root: '0'.repeat(64) }));
+    v('upper-case root', (p) => ({ ...p, root: p.root.toUpperCase() }));
+    v('root with trailing junk', (p) => ({ ...p, root: p.root + 'zz' }));
+    v('root with an odd tail nibble', (p) => ({ ...p, root: p.root + 'a' }));
+    v('root cut short', (p) => ({ ...p, root: p.root.slice(0, 62) }));
+    v('root missing', (p) => { const { root, ...q } = p; return q; });
+    v('root a number', (p) => ({ ...p, root: 5 }));
+    v('valueHash wrong', (p) => ({ ...p, valueHash: '0'.repeat(64) }));
+    v('valueHash upper-case', (p) => ({ ...p, valueHash: p.valueHash.toUpperCase() }));
+    v('sibling flipped', (p) => { firstSib(p).siblings[0].hash = 'f'.repeat(64); return p; });
+    v('sibling hash upper-case', (p) => { const s = firstSib(p).siblings[0]; s.hash = s.hash.toUpperCase(); return p; });
+    v('sibling hash odd tail', (p) => { const s = firstSib(p).siblings[0]; s.hash += '0'; return p; });
+    v('sibling hash cut at a bad pair', (p) => { const s = firstSib(p).siblings[0]; s.hash = s.hash.slice(0, 10) + 'zz' + s.hash.slice(12); return p; });
+    v('sibling nibble a string', (p) => { const s = firstSib(p).siblings[0]; s.nibble = String(s.nibble); return p; });
+    v('sibling dropped', (p) => { firstSib(p).siblings.shift(); return p; });
+    v('sibling duplicated with junk after', (p) => { const l = firstSib(p); l.siblings.push({ ...l.siblings[0], hash: 'ab'.repeat(32) }); return p; });
+    v('sibling duplicated with junk before', (p) => { const l = firstSib(p); l.siblings.unshift({ ...l.siblings[0], hash: 'ab'.repeat(32) }); return p; });
+    v('sibling at the key own nibble', (p) => { const l = firstSib(p); l.siblings.push({ nibble: shaB(A)[l.depth], hash: 'ab'.repeat(32) }); return p; });
+    v('sibling hash a number', (p) => { firstSib(p).siblings[0].hash = 7; return p; });
+    v('sibling hash missing', (p) => { delete firstSib(p).siblings[0].hash; return p; });
+    v('null sibling', (p) => { firstSib(p).siblings.push(null); return p; });
+    v('primitive siblings', (p) => { firstSib(p).siblings.push(5, 'x', [], true); return p; });
+    v('siblings missing', (p) => { delete p.path[5].siblings; return p; });
+    v('siblings a string', (p) => { p.path[5].siblings = 'abc'; return p; });
+    v('path entry null', (p) => { p.path[3] = null; return p; });
+    v('path entry a number', (p) => { p.path[3] = 3; return p; });
+    v('depth fields ignored', (p) => { p.path.forEach((l) => { l.depth = 0; }); return p; });
+    v('path reversed', (p) => { p.path.reverse(); return p; });
+    v('path one short', (p) => { p.path.shift(); return p; });
+    v('path one long', (p) => { p.path.unshift({ depth: -1, siblings: [] }); return p; });
+    v('path empty', (p) => ({ ...p, path: [] }));
+    v('path empty, root is the value hash', (p) => ({ ...p, path: [], root: p.valueHash }));
+    v('path missing', (p) => { const { path, ...q } = p; return q; });
+    v('path a string', (p) => ({ ...p, path: 'x' }));
+    v('path an empty string', (p) => ({ ...p, path: '', root: p.valueHash }));
+    v('path a number', (p) => ({ ...p, path: 5, root: p.valueHash }));
+    v('path an object', (p) => ({ ...p, path: { a: 1 }, root: p.valueHash }));
+    v('path null', (p) => ({ ...p, path: null }));
+    ops.push({ op: 'verify', note: 'proof null', key: A, value: AV, proof: 'null' }, { op: 'verify', note: 'proof a string', key: A, value: AV, proof: '"p"' },
+      { op: 'verify', note: 'proof an array', key: A, value: AV, proof: '[]' }, { op: 'verify', note: 'proof empty', key: A, value: AV, proof: '{}' });
+    // the same genuine proof as text with every nibble written 3.0-style: JS reads 3.0 as 3, so it still verifies
+    ops.push({ op: 'verify', note: 'nibbles as N.0', key: A, value: AV, proof_of: A, tamper: (p) => p });
+    await run('verify', ops);
+    const last = scenarios.at(-1).ops.at(-1);
+    last.proof = last.proof.replace(/"nibble":(\d+)/g, '"nibble":$1.0');
+    last.expect = { ok: VerkleStateTree.verifyProof(A, JSON.parse(AV), JSON.parse(last.proof)) };
+    // GAP: JS's Buffer.from also takes a byte array for a hash; Rust refuses (Err) rather than coerce. Recorded so
+    // the Rust test can hold it to exactly these cases and to never answering `true` where JS says `false`.
+    const t = new VerkleStateTree(); for (const [k, val] of ENTRIES) await t.insert(k, val);
+    const p = t.generateProof(A); const s = firstSib(p).siblings[0]; s.hash = [...Buffer.from(s.hash, 'hex')];
+    const q = t.generateProof(A); q.root = [...Buffer.from(q.root, 'hex')];
+    const gaps = [['sibling hash a byte array', p], ['root a byte array', q]].map(([note, proof]) => {
+      const text = JSON.stringify(proof);
+      return { op: 'verify', note, gap: true, key: A, value: AV, proof: text, expect: { ok: VerkleStateTree.verifyProof(A, JSON.parse(AV), JSON.parse(text)) } };
+    });
+    scenarios.at(-1).ops.push(...gaps);
+  }
+
+  put('xmbl-state-machine', 'verkle_tree', {
+    golden: { empty: '0'.repeat(64), all: 'e8068d948d6d5b21417f57eeffb72fb4f568aeb0427f3dab417aaa6010d9dc43', proofs: 'e932e62ecd4cbdf00f1bc098ade4da0f1f7bf00f4701a17b6235d04112fe23c7',
+      paths: 'fe7697932fd3293e941b752ceffc3718d6bfed5a0df82b0cc2edd450fd08c194', odd: '4beab6337cb57c6562e82ee38e1e26f4784b917e8b66caa63193667931e2b0aa',
+      oddProofs: '29c3f8bbc63a35c188a075cf6909ac4513f28e9c83b64e304a896208b8ca6fbc', replaced: '66013a247584ea58f9f0766274a17502e2f8f053551f1f01cf3ec1582f18624d' },
+    scenarios,
+  });
 }
 
 // ── consensus: seal agreement (pure policy) ──
