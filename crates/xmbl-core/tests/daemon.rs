@@ -181,6 +181,17 @@ fn daemon_serves_storage_and_compute() {
     let cap = ok(&sock, json!({ "op": "compute_capacity" }));
     assert_eq!(cap["totalSlots"], json!(4), "{cap}");
     assert_eq!(cap["leases"], json!([]));
+    // The data dir's disk, as statvfs reads it here, and whether /dev/kvm opens for this user.
+    let (_, total) = xmbl_storage_compute::host_memory::disk_bytes(&dir).unwrap();
+    assert_eq!(cap["diskTotalBytes"], json!(total), "{cap}");
+    let free = cap["diskFreeBytes"].as_u64().unwrap();
+    assert!(free > 0 && free <= total, "{cap}");
+    let kvm = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/kvm")
+        .is_ok();
+    assert_eq!(cap["kvm"], json!(kvm), "{cap}");
     assert_eq!(
         ask(&sock, json!({ "op": "nope" })).unwrap(),
         json!({ "ok": false, "error": "unknown op" })
@@ -228,6 +239,10 @@ fn daemon_serves_storage_and_compute() {
     assert_eq!(cap["freeSlots"], json!(2), "{cap}");
     let found = block_on(compute.find_capacity(std::slice::from_ref(&peer_id), 2));
     assert_eq!(found.len(), 1, "{found:?}");
+    // A peer reads the same host facts in the `cap` reply.
+    assert_eq!(found[0]["diskTotalBytes"], json!(total), "{found:?}");
+    assert!(found[0]["diskFreeBytes"].is_u64(), "{found:?}");
+    assert_eq!(found[0]["kvm"], json!(kvm), "{found:?}");
     assert!(
         block_on(compute.lease_on(&peer_id, 3, None, json!({}))).is_err(),
         "only 2 slots are free"

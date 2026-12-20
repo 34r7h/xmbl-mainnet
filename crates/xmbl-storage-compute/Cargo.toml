@@ -24,6 +24,9 @@ xmbl-networking = { version = "0.1.42", path = "../xmbl-networking", optional = 
 futures = { version = "0.3", optional = true }
 tokio = { version = "1", optional = true, features = ["rt", "sync", "time", "macros"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [features]
 default = []
 # The shard and compute stream protocols over xmbl-networking's libp2p node: servers, clients, and placement over
