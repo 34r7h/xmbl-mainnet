@@ -13,8 +13,9 @@
 //!
 //! It keeps `node.pid` and `node.status.json` in `data_dir`, takes the same one-node-per-machine lock as the JS
 //! daemon, and answers newline-delimited JSON on `<data_dir>/node.sock`: `status`, `release`, `roles`, `peers`,
-//! `addrs`, `connect`, `compute_capacity` (the slots and live leases, for the host software that runs leased
-//! workloads), `xsc`, `store_shard` and `presence` (the peer registry presence gossip filled), with the JS replies. A
+//! `addrs`, `connect`, `compute_capacity` (the slots and live leases, and the data dir's disk free and total
+//! bytes and whether `/dev/kvm` opens, for the host software that runs leased workloads; peers read the same in the
+//! `cap` reply), `xsc`, `store_shard` and `presence` (the peer registry presence gossip filled), with the JS replies. A
 //! socket some live process answers on is never unlinked.
 //!
 //! It speaks consensus gossip on `consensus:raw_tx` (floodsub-compatible, see xmbl-networking): it announces its
@@ -409,7 +410,8 @@ impl Daemon {
                     .map(String::from),
                 ..SlotConfig::default()
             };
-            let s = ComputeSlots::new(sc, LiveHost::default(), now_ms()).map_err(|e| e.message)?;
+            let s = ComputeSlots::new(sc, LiveHost::default().with_disk(&dir), now_ms())
+                .map_err(|e| e.message)?;
             let s = Arc::new(Mutex::new(s));
             serve_compute(&node, s.clone())?;
             Some(s)

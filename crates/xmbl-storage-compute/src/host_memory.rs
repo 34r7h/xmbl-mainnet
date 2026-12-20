@@ -7,6 +7,11 @@
 //! * macOS: `(free + inactive + purgeable + speculative) × page size`, from `vm_stat`;
 //! * Linux: `MemAvailable` from `/proc/meminfo`, capped by the cgroup v2 headroom (`memory.max − memory.current`);
 //! * otherwise, or when a read fails: `None` (JS falls back to `os.freemem()`, which std Rust has no call for).
+//!
+//! A host also says what a VM placed on it would get beyond memory and CPUs: the free and total bytes of the disk its
+//! data lives on ([`disk_bytes`]) and whether this process can open `/dev/kvm` ([`kvm_usable`]). The JS node reports
+//! neither.
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -129,11 +134,60 @@ pub fn total_mem_bytes() -> Option<u64> {
     })
 }
 
-/// What a compute-slot host offers, as `ComputeSlots` reads it. Tests inject a scripted one.
+/// The free bytes (what an unprivileged writer may still use) and total bytes of the filesystem holding `path`.
+/// `None` when it cannot be read (no such path, or not a Unix host).
+pub fn disk_bytes(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `c` is a NUL-terminated path and `st` a statvfs the call fills; nothing is kept past the call.
+        if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+            return None;
+        }
+        let unit = if st.f_frsize > 0 {
+            st.f_frsize as u64
+        } else {
+            st.f_bsize as u64
+        };
+        Some((
+            (st.f_bavail as u64).saturating_mul(unit),
+            (st.f_blocks as u64).saturating_mul(unit),
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// True when this process can open `/dev/kvm` for reading and writing, so it could start a KVM-accelerated VM.
+/// Always false off Linux.
+pub fn kvm_usable() -> bool {
+    cfg!(target_os = "linux")
+        && std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/kvm")
+            .is_ok()
+}
+
+/// What a compute-slot host offers, as `ComputeSlots` reads it. Tests inject a scripted one. `disk` and `kvm` are
+/// `None` for a host that does not say (the JS node, a scripted host), and a capacity report then leaves them out.
 pub trait HostProbe {
     fn totalmem(&mut self) -> f64;
     fn freemem(&mut self) -> f64;
     fn cpus(&mut self) -> f64;
+    /// Free and total bytes of the disk a workload's data would live on.
+    fn disk(&mut self) -> Option<(u64, u64)> {
+        None
+    }
+    /// Whether a workload could use KVM here.
+    fn kvm(&mut self) -> Option<bool> {
+        None
+    }
 }
 
 /// The live host: available memory cached for `cache` (default 1 s) so a capacity check per request does not fork
@@ -142,6 +196,9 @@ pub struct LiveHost {
     cache: Duration,
     at: Option<Instant>,
     free: f64,
+    disk_path: Option<PathBuf>,
+    disk_at: Option<Instant>,
+    disk: Option<(u64, u64)>,
 }
 
 impl LiveHost {
@@ -150,7 +207,17 @@ impl LiveHost {
             cache,
             at: None,
             free: 0.0,
+            disk_path: None,
+            disk_at: None,
+            disk: None,
         }
+    }
+
+    /// Report the disk holding `path` (a node's data dir), read at most once per cache period. Without it the host
+    /// reports no disk.
+    pub fn with_disk(mut self, path: impl Into<PathBuf>) -> Self {
+        self.disk_path = Some(path.into());
+        self
     }
 }
 
@@ -171,7 +238,39 @@ impl HostProbe for LiveHost {
         }
         self.free
     }
+    fn disk(&mut self) -> Option<(u64, u64)> {
+        let path = self.disk_path.as_ref()?;
+        if self.disk_at.map_or(true, |t| t.elapsed() >= self.cache) {
+            self.disk = disk_bytes(path);
+            self.disk_at = Some(Instant::now());
+        }
+        self.disk
+    }
+    fn kvm(&mut self) -> Option<bool> {
+        Some(kvm_usable())
+    }
     fn cpus(&mut self) -> f64 {
         std::thread::available_parallelism().map_or(1, |n| n.get()) as f64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_live_host_reports_its_data_disk_and_kvm() {
+        let dir = std::env::temp_dir();
+        let (free, total) = disk_bytes(&dir).expect("statvfs of the temp dir");
+        assert!(total > 0 && free <= total, "{free} {total}");
+        assert_eq!(disk_bytes(Path::new("/no/such/xmbl/path")), None);
+        let mut h = LiveHost::default().with_disk(&dir);
+        assert_eq!(h.disk().map(|d| d.1), Some(total));
+        assert_eq!(LiveHost::default().disk(), None);
+        let kvm = h.kvm().unwrap();
+        if !cfg!(target_os = "linux") {
+            assert!(!kvm);
+        }
+        assert_eq!(kvm, kvm_usable());
     }
 }

@@ -109,7 +109,8 @@ impl LeaseView {
     }
 }
 
-/// Live capacity, as the JS `capacity()` returns it.
+/// Live capacity, as the JS `capacity()` returns it, plus the host's disk and KVM when its [`HostProbe`] says
+/// (`diskFreeBytes`, `diskTotalBytes`, `kvm`; left out when it does not, as from a JS node).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Capacity {
     pub slot_mem_mb: f64,
@@ -121,13 +122,24 @@ pub struct Capacity {
     pub reserve_mem_mb: f64,
     pub failure_domain: Option<String>,
     pub leases: usize,
+    /// Free and total bytes of the host's data disk.
+    pub disk: Option<(u64, u64)>,
+    pub kvm: Option<bool>,
 }
 
 impl Capacity {
     pub fn to_json(&self) -> Value {
-        json!({ "slotMemMb": num(self.slot_mem_mb), "slotCpus": num(self.slot_cpus), "totalSlots": self.total_slots,
+        let mut v = json!({ "slotMemMb": num(self.slot_mem_mb), "slotCpus": num(self.slot_cpus), "totalSlots": self.total_slots,
             "leasedSlots": self.leased_slots, "freeSlots": self.free_slots, "hostFreeMemMb": num(self.host_free_mem_mb),
-            "reserveMemMb": num(self.reserve_mem_mb), "failureDomain": self.failure_domain, "leases": self.leases })
+            "reserveMemMb": num(self.reserve_mem_mb), "failureDomain": self.failure_domain, "leases": self.leases });
+        if let Some((free, total)) = self.disk {
+            v["diskFreeBytes"] = json!(free);
+            v["diskTotalBytes"] = json!(total);
+        }
+        if let Some(k) = self.kvm {
+            v["kvm"] = json!(k);
+        }
+        v
     }
 }
 
@@ -297,6 +309,8 @@ impl<H: HostProbe> ComputeSlots<H> {
             reserve_mem_mb: self.cfg.reserve_mem_mb,
             failure_domain: self.cfg.failure_domain.clone(),
             leases: self.leases.len(),
+            disk: self.host.disk(),
+            kvm: self.host.kvm(),
         }
     }
 
