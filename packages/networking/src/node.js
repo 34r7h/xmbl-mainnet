@@ -58,6 +58,20 @@ export function mdnsEnabled(options = {}, env = process.env) {
   return env.XMBL_MDNS !== '0';
 }
 
+/**
+ * The libp2p dial budgets a node runs with: { dialTimeout, addressDialTimeout } in ms, from the options
+ * dialTimeoutMs / addressDialTimeoutMs, else XMBL_DIAL_TIMEOUT_MS / XMBL_ADDRESS_DIAL_TIMEOUT_MS, else null (library
+ * defaults). addressDialTimeout never exceeds dialTimeout.
+ */
+export function dialTimeouts(options = {}, env = process.env) {
+  const num = (v) => (Number.isFinite(Number(v)) && Number(v) > 0 ? Math.floor(Number(v)) : undefined);
+  const dial = num(options.dialTimeoutMs) ?? num(env.XMBL_DIAL_TIMEOUT_MS);
+  let addr = num(options.addressDialTimeoutMs) ?? num(env.XMBL_ADDRESS_DIAL_TIMEOUT_MS);
+  if (dial === undefined && addr === undefined) return null;
+  if (dial !== undefined && addr !== undefined && addr > dial) addr = dial;
+  return { ...(dial !== undefined ? { dialTimeout: dial } : {}), ...(addr !== undefined ? { addressDialTimeout: addr } : {}) };
+}
+
 export class XNNode extends EventEmitter {
   constructor(options = {}) {
     super();
@@ -181,6 +195,11 @@ export class XNNode extends EventEmitter {
       peerDiscovery: this.mdns ? [mdns()] : [],
       services,
     };
+    // DIAL BUDGETS. libp2p gives a whole dial 10 s and each address 6 s, which a lossy or long link (a relayed hop,
+    // a box on a congested uplink) misses while the peer is perfectly reachable. dialTimeoutMs/addressDialTimeoutMs
+    // (or XMBL_DIAL_TIMEOUT_MS / XMBL_ADDRESS_DIAL_TIMEOUT_MS) set them; unset keeps the library defaults.
+    const dialBudget = dialTimeouts(this.options);
+    if (dialBudget) libp2pOptions.connectionManager = { ...(libp2pOptions.connectionManager || {}), ...dialBudget };
     // A5f: use the persisted node key when provided so peer_id is STABLE across
     // restarts; absent → libp2p mints a fresh key (unchanged default behavior, so
     // existing XNNode callers that pass no privateKey are unaffected).
@@ -355,12 +374,13 @@ export class XNNode extends EventEmitter {
    * Open a stream to a named peer (peer id string, or a multiaddr ending in /p2p/<id>). Prefers a direct
    * connection; when only a relayed one exists and `allowRelay` is true it uses the relay (dcutr upgrades
    * relayed links to direct ones in the background, so a later stream may be direct). Returns
-   * `{ stream, relayed, peer }`.
+   * `{ stream, relayed, peer }`. `timeoutMs` bounds the dial and protocol negotiation (combined with `signal`).
    */
-  async openStream(peer, protocol, { allowRelay = true, signal } = {}) {
+  async openStream(peer, protocol, { allowRelay = true, signal, timeoutMs } = {}) {
     if (!this.started) throw new Error('Node must be started before opening streams');
     let target = peer;
     if (typeof peer === 'string') target = peer.startsWith('/') ? multiaddr(peer) : peerIdFromString(peer);
+    if (timeoutMs > 0) signal = signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
     const stream = await this.node.dialProtocol(target, protocol, { runOnLimitedConnection: allowRelay, signal });
     const peerStr = typeof peer === 'string' && !peer.startsWith('/') ? peer : String(target.getPeerId?.() ?? target);
     const conn = this.node.getConnections().find((c) => c.streams?.includes?.(stream))

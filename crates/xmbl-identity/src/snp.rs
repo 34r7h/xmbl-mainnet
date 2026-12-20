@@ -52,7 +52,12 @@ pub struct Tcb {
 }
 impl Tcb {
     fn from_u64(v: u64) -> Tcb {
-        Tcb { bootloader: v as u8, tee: (v >> 8) as u8, snp: (v >> 48) as u8, microcode: (v >> 56) as u8 }
+        Tcb {
+            bootloader: v as u8,
+            tee: (v >> 8) as u8,
+            snp: (v >> 48) as u8,
+            microcode: (v >> 56) as u8,
+        }
     }
     pub fn get(&self, k: &str) -> u8 {
         match k {
@@ -96,7 +101,10 @@ fn arr<const N: usize>(b: &[u8], o: usize) -> [u8; N] {
 
 pub fn parse_snp_report(b: &[u8]) -> Result<SnpReport, String> {
     if b.len() < SNP_REPORT_SIZE {
-        return Err(format!("report is {} bytes, need {SNP_REPORT_SIZE}", b.len()));
+        return Err(format!(
+            "report is {} bytes, need {SNP_REPORT_SIZE}",
+            b.len()
+        ));
     }
     let u32le = |o: usize| u32::from_le_bytes(arr(b, o));
     let u64le = |o: usize| u64::from_le_bytes(arr(b, o));
@@ -195,7 +203,10 @@ fn extensions(der: &[u8]) -> Vec<(String, Vec<u8>)> {
                         let kids = children(der, t);
                         if let Some(val) = kids.last() {
                             if kids.len() >= 2 && val.tag == 0x04 {
-                                found.push((oid_str(&der[first.start..first.end]), der[val.start..val.end].to_vec()));
+                                found.push((
+                                    oid_str(&der[first.start..first.end]),
+                                    der[val.start..val.end].to_vec(),
+                                ));
                             }
                         }
                     }
@@ -210,7 +221,9 @@ fn extensions(der: &[u8]) -> Vec<(String, Vec<u8>)> {
     found
 }
 fn ext<'a>(exts: &'a [(String, Vec<u8>)], oid: &str) -> Option<&'a [u8]> {
-    exts.iter().find(|(o, _)| o == oid).map(|(_, v)| v.as_slice())
+    exts.iter()
+        .find(|(o, _)| o == oid)
+        .map(|(_, v)| v.as_slice())
 }
 fn ext_int(v: Option<&[u8]>) -> Option<u64> {
     let v = v?;
@@ -218,7 +231,11 @@ fn ext_int(v: Option<&[u8]>) -> Option<u64> {
         return None;
     }
     let t = tlv(v, 0)?;
-    Some(v[t.start..t.end].iter().fold(0u64, |n, &b| n * 256 + b as u64))
+    Some(
+        v[t.start..t.end]
+            .iter()
+            .fold(0u64, |n, &b| n * 256 + b as u64),
+    )
 }
 fn ext_bytes(v: Option<&[u8]>) -> Option<&[u8]> {
     let v = v?;
@@ -237,7 +254,9 @@ pub fn cert_der(pem_or_der: &[u8]) -> Result<Vec<u8>, String> {
     let s = String::from_utf8_lossy(pem_or_der);
     if let Some(i) = s.find("-----BEGIN CERTIFICATE-----") {
         let body = &s[i + 27..];
-        let j = body.find("-----END CERTIFICATE-----").ok_or("unterminated PEM")?;
+        let j = body
+            .find("-----END CERTIFICATE-----")
+            .ok_or("unterminated PEM")?;
         let b64: String = body[..j].chars().filter(|c| !c.is_whitespace()).collect();
         return B64.decode(b64).map_err(|e| format!("bad PEM base64: {e}"));
     }
@@ -283,12 +302,20 @@ pub struct Verdict {
     pub reason: Option<String>,
 }
 fn no(r: impl Into<String>) -> Verdict {
-    Verdict { attested: false, reason: Some(r.into()) }
+    Verdict {
+        attested: false,
+        reason: Some(r.into()),
+    }
 }
 
 /// Every report check the JS verifier makes AFTER the chain check, in the same order and with the same
 /// `reason` strings. ⛔ Does not verify the VCEK came from AMD — see the module docs.
-pub fn check_report_with_vcek(report: &[u8], vcek_pem_or_der: &[u8], policy: &ReportPolicy, bind: Option<&str>) -> Verdict {
+pub fn check_report_with_vcek(
+    report: &[u8],
+    vcek_pem_or_der: &[u8],
+    policy: &ReportPolicy,
+    bind: Option<&str>,
+) -> Verdict {
     if policy.measurements.is_empty() {
         return no("no-measurement-policy");
     }
@@ -301,14 +328,19 @@ pub fn check_report_with_vcek(report: &[u8], vcek_pem_or_der: &[u8], policy: &Re
         if r.signing_key != 0 {
             return Ok(no("not-signed-by-vcek"));
         }
-        let key = VerifyingKey::from_sec1_bytes(&cert_public_key(&vcek)?).map_err(|e| format!("vcek key: {e}"))?;
-        let sig_ok = Signature::from_slice(&r.signature).map(|s| key.verify(&r.signed, &s).is_ok()).unwrap_or(false);
+        let key = VerifyingKey::from_sec1_bytes(&cert_public_key(&vcek)?)
+            .map_err(|e| format!("vcek key: {e}"))?;
+        let sig_ok = Signature::from_slice(&r.signature)
+            .map(|s| key.verify(&r.signed, &s).is_ok())
+            .unwrap_or(false);
         if !sig_ok {
             return Ok(no("report-signature"));
         }
         let exts = extensions(&vcek);
         for (k, oid) in OID_TCB {
-            let Some(v) = ext_int(ext(&exts, oid)) else { return Ok(no(format!("vcek-missing-tcb-{k}"))) };
+            let Some(v) = ext_int(ext(&exts, oid)) else {
+                return Ok(no(format!("vcek-missing-tcb-{k}")));
+            };
             if v != r.reported_tcb.get(k) as u64 {
                 return Ok(no(format!("tcb-mismatch-{k}")));
             }
@@ -317,7 +349,11 @@ pub fn check_report_with_vcek(report: &[u8], vcek_pem_or_der: &[u8], policy: &Re
             return Ok(no("chip-id-mismatch"));
         }
         let meas = hex::encode(r.measurement);
-        if !policy.measurements.iter().any(|m| m.eq_ignore_ascii_case(&meas)) {
+        if !policy
+            .measurements
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(&meas))
+        {
             return Ok(no("measurement-not-allowed"));
         }
         if !policy.allow_debug && (r.policy >> POLICY_DEBUG_BIT) & 1 == 1 {
@@ -335,11 +371,16 @@ pub fn check_report_with_vcek(report: &[u8], vcek_pem_or_der: &[u8], policy: &Re
                 }
             }
         }
-        let Some(bind) = bind else { return Ok(no("no-binding")) };
+        let Some(bind) = bind else {
+            return Ok(no("no-binding"));
+        };
         if r.report_data != snp_report_data(bind) {
             return Ok(no("report-data-binding"));
         }
-        Ok(Verdict { attested: true, reason: None })
+        Ok(Verdict {
+            attested: true,
+            reason: None,
+        })
     };
     inner().unwrap_or_else(|_| no("malformed"))
 }
@@ -356,21 +397,35 @@ pub struct SealedKey {
 
 /// Inside the VM: open a key sealed to the VM's X25519 key. `recipient_pub` is the base64 public key the
 /// VM's REPORT_DATA committed to (it is also the GCM AAD, so a key sealed to another VM does not open).
-pub fn open_attested_key(sealed: &SealedKey, vm_private: &[u8; 32], recipient_pub: &str) -> Result<Vec<u8>, String> {
+pub fn open_attested_key(
+    sealed: &SealedKey,
+    vm_private: &[u8; 32],
+    recipient_pub: &str,
+) -> Result<Vec<u8>, String> {
     let d = |s: &str, what: &str| B64.decode(s).map_err(|e| format!("{what}: {e}"));
-    let epk: [u8; 32] = d(&sealed.epk, "epk")?.try_into().map_err(|_| "epk must be 32 bytes")?;
-    let shared = x25519_dalek::StaticSecret::from(*vm_private).diffie_hellman(&x25519_dalek::PublicKey::from(epk));
+    let epk: [u8; 32] = d(&sealed.epk, "epk")?
+        .try_into()
+        .map_err(|_| "epk must be 32 bytes")?;
+    let shared = x25519_dalek::StaticSecret::from(*vm_private)
+        .diffie_hellman(&x25519_dalek::PublicKey::from(epk));
     let mut wrap = [0u8; 32];
     Hkdf::<Sha256>::new(Some(&d(&sealed.salt, "salt")?), shared.as_bytes())
         .expand(b"xmbl-attested-key-release-v1", &mut wrap)
         .expect("32 bytes is valid");
-    let iv = d(&sealed.iv, "iv")?;
-    if iv.len() != 12 {
-        return Err("iv must be 12 bytes".into());
-    }
+    let iv: [u8; 12] = d(&sealed.iv, "iv")?
+        .try_into()
+        .map_err(|_| "iv must be 12 bytes")?;
     let mut msg = d(&sealed.ct, "ct")?;
     msg.extend_from_slice(&d(&sealed.tag, "tag")?);
     Aes256Gcm::new((&wrap).into())
-        .decrypt(Nonce::from_slice(&iv), Payload { msg: &msg, aad: recipient_pub.as_bytes() })
-        .map_err(|_| "attested key release: authentication failed (wrong VM key or tampered envelope)".into())
+        .decrypt(
+            &Nonce::from(iv),
+            Payload {
+                msg: &msg,
+                aad: recipient_pub.as_bytes(),
+            },
+        )
+        .map_err(|_| {
+            "attested key release: authentication failed (wrong VM key or tampered envelope)".into()
+        })
 }

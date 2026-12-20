@@ -320,6 +320,17 @@
      "bootstrap_peers": [],
      "announce_addrs": [],
      "failure_domain": "",
+     "storage_writers": [],
+     "dial_timeout_ms": 0,
+     "compute_slots": {
+      "slot_mem_mb": 0,
+      "slot_cpus": 1,
+      "reserve_mem_mb": 1024,
+      "reserve_cpus": 0,
+      "max_slots": 0,
+      "max_ttl_ms": 600000
+     },
+     "compute_lessees": [],
      "roles": {
       "validate": false,
       "storage": false,
@@ -352,6 +363,17 @@
      "bootstrap_peers": [],
      "announce_addrs": [],
      "failure_domain": "",
+     "storage_writers": [],
+     "dial_timeout_ms": 0,
+     "compute_slots": {
+      "slot_mem_mb": 0,
+      "slot_cpus": 1,
+      "reserve_mem_mb": 1024,
+      "reserve_cpus": 0,
+      "max_slots": 0,
+      "max_ttl_ms": 600000
+     },
+     "compute_lessees": [],
      "roles": {
       "validate": false,
       "storage": false,
@@ -383,6 +405,17 @@
      "bootstrap_peers": [],
      "announce_addrs": [],
      "failure_domain": "",
+     "storage_writers": [],
+     "dial_timeout_ms": 0,
+     "compute_slots": {
+      "slot_mem_mb": 0,
+      "slot_cpus": 1,
+      "reserve_mem_mb": 1024,
+      "reserve_cpus": 0,
+      "max_slots": 0,
+      "max_ttl_ms": 600000
+     },
+     "compute_lessees": [],
      "roles": {
       "validate": false,
       "storage": false,
@@ -412,6 +445,17 @@
      "bootstrap_peers": [],
      "announce_addrs": [],
      "failure_domain": "",
+     "storage_writers": [],
+     "dial_timeout_ms": 0,
+     "compute_slots": {
+      "slot_mem_mb": 0,
+      "slot_cpus": 1,
+      "reserve_mem_mb": 1024,
+      "reserve_cpus": 0,
+      "max_slots": 0,
+      "max_ttl_ms": 600000
+     },
+     "compute_lessees": [],
      "roles": {
       "validate": false,
       "storage": false,
@@ -450,6 +494,17 @@
      "bootstrap_peers": [],
      "announce_addrs": [],
      "failure_domain": "",
+     "storage_writers": [],
+     "dial_timeout_ms": 0,
+     "compute_slots": {
+      "slot_mem_mb": 0,
+      "slot_cpus": 1,
+      "reserve_mem_mb": 1024,
+      "reserve_cpus": 0,
+      "max_slots": 0,
+      "max_ttl_ms": 600000
+     },
+     "compute_lessees": [],
      "roles": {
       "validate": false,
       "storage": false,
@@ -481,6 +536,17 @@
      "bootstrap_peers": [],
      "announce_addrs": [],
      "failure_domain": "",
+     "storage_writers": [],
+     "dial_timeout_ms": 0,
+     "compute_slots": {
+      "slot_mem_mb": 0,
+      "slot_cpus": 1,
+      "reserve_mem_mb": 1024,
+      "reserve_cpus": 0,
+      "max_slots": 0,
+      "max_ttl_ms": 600000
+     },
+     "compute_lessees": [],
      "roles": {
       "validate": false,
       "storage": false,

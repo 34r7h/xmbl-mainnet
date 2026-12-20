@@ -78,7 +78,7 @@ const suspendedReply = (core) => ({ ok: false, suspended: core.suspended, error:
  *   unknown:  { ok: false, error: "unknown op" }
  * Bad JSON on a line is ignored (matches the coordinator).
  *
- * Ops: status, peers, wallet, submit_tx, submit_batch, compute_job, roles, detach, leaders, earnings,
+ * Ops: status, peers, wallet, submit_tx, submit_batch, compute_job, compute_capacity, roles, detach, leaders, earnings,
  * validations, zk, state_tree, apply_backfill, apply_canonical, rebuild_ledger, evict,
  * ledger_capabilities, identity_status, contract_deploy, contract_call, contracts, settlement_seal,
  * settlement_chains, addrs, connect, xsc, store_shard, list_cube_keys, chain, publish, subscribe.
@@ -992,6 +992,12 @@ export async function createControlServer({ core, config, sockPath, statusSnapsh
         const result = await withTimeout(core.computeNode.runJob(req.job), SUBMIT_TIMEOUT_MS, 'compute_job');
         return result;
       }
+      case 'compute_capacity': {
+        // The slots this node offers and the live leases on them, for the host software that runs the leased
+        // workloads: it starts work for a lease it sees here and stops it when the lease is gone.
+        if (!core.computeSlots) return { ok: false, error: 'no compute slots on this node (roles.compute with compute_slots.slot_mem_mb > 0)' };
+        return { ok: true, ...core.computeSlots.capacity(), leases: core.computeSlots.leases() };
+      }
       case 'addrs': {
         // This node's own peer id + dialable listen multiaddrs (each embeds the peer id). A peer
         // broker/coordinator needs these to add this node to its bootstrap_peers or `connect` to it.
@@ -1028,10 +1034,15 @@ export async function createControlServer({ core, config, sockPath, statusSnapsh
             used_bytes: used ?? null,
             // A percentage the caller does not have to compute (and cannot get subtly wrong).
             used_pct: capacity ? Math.round(((used || 0) / capacity) * 1000) / 10 : null,
+            accept_peer_puts: stor.acceptPeerPuts === true,
+            writers: stor.writers ? [...stor.writers] : null,
+            down_peers: typeof stor.downPeers === 'function' ? stor.downPeers() : [],
+            ops_served: stor.opsServed || {},
           } : { enabled: false, reason: 'no storage node on this core' },
           // COMPUTE IS OPT-IN AND SAYS SO. roles.compute defaults false, so a node reporting enabled:false is
           // configured that way, not broken — the distinction a surface must show rather than render as a zero.
-          compute: comp ? { enabled: true, jobs_run: comp.computeJobsRun ?? 0 }
+          compute: comp ? { enabled: true, jobs_run: comp.computeJobsRun ?? 0,
+                            slots: core.computeSlots ? { ...core.computeSlots.capacity(), leases: core.computeSlots.leases() } : null }
                         : { enabled: false, reason: 'roles.compute is false on this node — set it to accept compute jobs' },
           roles: config.roles,
         };

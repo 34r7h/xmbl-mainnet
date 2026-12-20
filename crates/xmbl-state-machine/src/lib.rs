@@ -24,7 +24,10 @@ mod tests {
     use super::*;
     #[test]
     fn diff_holds_kv() {
-        let d = StateDiff { key: b"k".to_vec(), value: b"v".to_vec() };
+        let d = StateDiff {
+            key: b"k".to_vec(),
+            value: b"v".to_vec(),
+        };
         assert_eq!(d.key, b"k");
     }
 }

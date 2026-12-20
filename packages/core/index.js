@@ -3,7 +3,7 @@ import { XNNode } from '@xmbl/networking';
 import { Ledger, micromineTx } from '@xmbl/cubic-ledger';
 import { StateMachine } from '@xmbl/state-machine';
 import { ConsensusWorkflow, ConsensusGossip, everyLivePeerHas, ValidationWorker, runValidationRetryTick, SealRoundManager, sealSetHash, SignerKeys } from '@xmbl/consensus';
-import { StorageNode, MarketPricing, ComputeNode } from '@xmbl/storage-compute';
+import { StorageNode, MarketPricing, ComputeNode, ComputeSlots } from '@xmbl/storage-compute';
 import { loadModule } from './modules.js';
 import { LeadWorker } from './lead-worker.js';
 import { compareVersions } from './release.js';
@@ -156,7 +156,13 @@ export class XMBLCore {
       // roles.storage IS this switch (core/modules.js): a storage-role node holds other nodes' shards.
       acceptPeerPuts: config.storage?.acceptPeerPuts === true || config.roles?.storage === true,
       failureDomain: config.storage?.failureDomain,
+      // Peers allowed to write here (null = any, when acceptPeerPuts); per-call deadline and down-peer window for
+      // this node's own outbound shard calls.
+      writers: config.storage?.writers ?? null,
+      ...(config.storage?.callTimeoutMs ? { callTimeoutMs: config.storage.callTimeoutMs } : {}),
+      ...(config.storage?.downForMs ? { downForMs: config.storage.downForMs } : {}),
     });
+    this.computeSlots = null;
   }
   
   async start() {
@@ -227,6 +233,12 @@ export class XMBLCore {
           state: this.xvsm?.stateTree,
         });
         this.computeNode.contractHost = this.contractHost;
+      }
+      // LEASABLE SLOTS: offered on /xmbl/compute/1.0.0 only when the config gives a slot shape. xmbl admits and
+      // fences leases; the host software that runs workloads acts on the ComputeSlots events.
+      if (this.config.compute?.slots?.slotMemMb > 0) {
+        this.computeSlots = new ComputeSlots({ xn: this.xn, ...this.config.compute.slots });
+        await this.computeSlots.attachNetwork();
       }
     } else if (this.config.roles?.contracts) {
       // FAIL LOUDLY, NEVER SILENTLY HALF-ON. A config asking for contracts without compute is a
@@ -781,6 +793,7 @@ export class XMBLCore {
   }
 
   async stop() {
+    this.computeSlots?.close?.();
     if (this._presenceTimer) {
       clearInterval(this._presenceTimer);
       this._presenceTimer = null;

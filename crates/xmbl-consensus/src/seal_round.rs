@@ -42,7 +42,10 @@ pub enum TickResult {
 
 /// `XPC_SEAL_DONE_REBROADCAST`, read as the JS reads it: `max(1, Number(v) || 3)`. Non-integers are floored.
 pub fn done_rebroadcast_from_env() -> usize {
-    let n = std::env::var("XPC_SEAL_DONE_REBROADCAST").ok().and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(0.0);
+    let n = std::env::var("XPC_SEAL_DONE_REBROADCAST")
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .unwrap_or(0.0);
     let n = if n == 0.0 || n.is_nan() { 3.0 } else { n };
     n.max(1.0) as usize
 }
@@ -68,7 +71,14 @@ impl<D: SealDeps> SealRoundManager<D> {
     }
 
     pub fn with_done_rebroadcast(deps: D, done_rebroadcast: usize) -> Self {
-        SealRoundManager { deps, done_rebroadcast: done_rebroadcast.max(1), peers: Vec::new(), done: HashSet::new(), done_order: VecDeque::new(), done_members: Vec::new() }
+        SealRoundManager {
+            deps,
+            done_rebroadcast: done_rebroadcast.max(1),
+            peers: Vec::new(),
+            done: HashSet::new(),
+            done_order: VecDeque::new(),
+            done_members: Vec::new(),
+        }
     }
 
     /// Sets resolved and still remembered (capped at 4096).
@@ -82,12 +92,20 @@ impl<D: SealDeps> SealRoundManager<D> {
     }
 
     fn members_of_done(&self, h: &str) -> Option<Vec<String>> {
-        self.done_members.iter().find(|(k, _)| k == h).map(|(_, m)| m.clone())
+        self.done_members
+            .iter()
+            .find(|(k, _)| k == h)
+            .map(|(_, m)| m.clone())
     }
 
     fn rebroadcast_done(&mut self) {
         let n = self.done_rebroadcast.max(1);
-        let recent: Vec<String> = self.done_order.iter().skip(self.done_order.len().saturating_sub(n)).cloned().collect();
+        let recent: Vec<String> = self
+            .done_order
+            .iter()
+            .skip(self.done_order.len().saturating_sub(n))
+            .cloned()
+            .collect();
         for h in recent {
             if let Some(m) = self.members_of_done(&h) {
                 self.deps.broadcast(&h, &m);
@@ -98,7 +116,10 @@ impl<D: SealDeps> SealRoundManager<D> {
     /// Record a peer's proposal; idempotent per (set hash, node). A proposal for a set this node already
     /// resolved is answered at once with that set.
     pub fn on_peer_proposal(&mut self, p: &Proposal) {
-        let (Some(h), Some(node)) = (p.hash(), p.node_id.as_deref().filter(|n| !n.is_empty())) else { return };
+        let (Some(h), Some(node)) = (p.hash(), p.node_id.as_deref().filter(|n| !n.is_empty()))
+        else {
+            return;
+        };
         if self.done.contains(h) {
             if let Some(m) = self.members_of_done(h) {
                 self.deps.broadcast(h, &m);
@@ -138,17 +159,28 @@ impl<D: SealDeps> SealRoundManager<D> {
         let mut peers = Vec::new();
         for (h, by_node) in &self.peers {
             for (node, ids) in by_node {
-                peers.push(Proposal { node_id: Some(node.clone()), set_hash: Some(h.clone()), member_ids: ids.clone() });
+                peers.push(Proposal {
+                    node_id: Some(node.clone()),
+                    set_hash: Some(h.clone()),
+                    member_ids: ids.clone(),
+                });
             }
         }
-        let mine = Proposal { node_id: None, set_hash: Some(my_hash.clone()), member_ids: Some(my_ids.clone()) };
+        let mine = Proposal {
+            node_id: None,
+            set_hash: Some(my_hash.clone()),
+            member_ids: Some(my_ids.clone()),
+        };
         match decide_round(Some(&mine), &peers, self.deps.quorum()) {
             Decision::Seal { .. } => {
                 self.deps.seal_set(&cand);
                 self.mark_done(&my_hash, Some(my_ids));
                 TickResult::Seal(my_hash)
             }
-            Decision::Adopt { set_hash, member_ids } => {
+            Decision::Adopt {
+                set_hash,
+                member_ids,
+            } => {
                 if self.deps.adopt_set(&set_hash, member_ids.as_deref()) {
                     self.mark_done(&set_hash, member_ids);
                     TickResult::Adopt(set_hash)
@@ -179,7 +211,11 @@ impl<D: SealDeps> SealRoundManager<D> {
         }
         let window = self.done_rebroadcast.saturating_mul(4);
         if self.done_members.len() > window {
-            let keep: HashSet<&String> = self.done_order.iter().skip(self.done_order.len().saturating_sub(window)).collect();
+            let keep: HashSet<&String> = self
+                .done_order
+                .iter()
+                .skip(self.done_order.len().saturating_sub(window))
+                .collect();
             let mut i = 0;
             while i < self.done_members.len() && self.done_members.len() > window {
                 if keep.contains(&self.done_members[i].0) {

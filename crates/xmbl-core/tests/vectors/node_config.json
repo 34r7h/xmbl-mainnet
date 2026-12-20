@@ -8,6 +8,17 @@
   "bootstrap_peers": [],
   "announce_addrs": [],
   "failure_domain": "",
+  "storage_writers": [],
+  "dial_timeout_ms": 0,
+  "compute_slots": {
+   "slot_mem_mb": 0,
+   "slot_cpus": 1,
+   "reserve_mem_mb": 1024,
+   "reserve_cpus": 0,
+   "max_slots": 0,
+   "max_ttl_ms": 600000
+  },
+  "compute_lessees": [],
   "roles": {
    "validate": false,
    "storage": false,
@@ -40,6 +51,17 @@
     "bootstrap_peers": [],
     "announce_addrs": [],
     "failure_domain": "",
+    "storage_writers": [],
+    "dial_timeout_ms": 0,
+    "compute_slots": {
+     "slot_mem_mb": 0,
+     "slot_cpus": 1,
+     "reserve_mem_mb": 1024,
+     "reserve_cpus": 0,
+     "max_slots": 0,
+     "max_ttl_ms": 600000
+    },
+    "compute_lessees": [],
     "roles": {
      "validate": false,
      "storage": false,
@@ -72,6 +94,17 @@
     "bootstrap_peers": [],
     "announce_addrs": [],
     "failure_domain": "",
+    "storage_writers": [],
+    "dial_timeout_ms": 0,
+    "compute_slots": {
+     "slot_mem_mb": 0,
+     "slot_cpus": 1,
+     "reserve_mem_mb": 1024,
+     "reserve_cpus": 0,
+     "max_slots": 0,
+     "max_ttl_ms": 600000
+    },
+    "compute_lessees": [],
     "roles": {
      "validate": false,
      "storage": false,
@@ -106,6 +139,17 @@
     "bootstrap_peers": [],
     "announce_addrs": [],
     "failure_domain": "",
+    "storage_writers": [],
+    "dial_timeout_ms": 0,
+    "compute_slots": {
+     "slot_mem_mb": 0,
+     "slot_cpus": 1,
+     "reserve_mem_mb": 1024,
+     "reserve_cpus": 0,
+     "max_slots": 0,
+     "max_ttl_ms": 600000
+    },
+    "compute_lessees": [],
     "roles": {
      "validate": false,
      "storage": false,
@@ -140,6 +184,17 @@
     "bootstrap_peers": [],
     "announce_addrs": [],
     "failure_domain": "",
+    "storage_writers": [],
+    "dial_timeout_ms": 0,
+    "compute_slots": {
+     "slot_mem_mb": 0,
+     "slot_cpus": 1,
+     "reserve_mem_mb": 1024,
+     "reserve_cpus": 0,
+     "max_slots": 0,
+     "max_ttl_ms": 600000
+    },
+    "compute_lessees": [],
     "roles": {
      "validate": false,
      "storage": false,
@@ -174,6 +229,17 @@
     "bootstrap_peers": [],
     "announce_addrs": [],
     "failure_domain": "",
+    "storage_writers": [],
+    "dial_timeout_ms": 0,
+    "compute_slots": {
+     "slot_mem_mb": 0,
+     "slot_cpus": 1,
+     "reserve_mem_mb": 1024,
+     "reserve_cpus": 0,
+     "max_slots": 0,
+     "max_ttl_ms": 600000
+    },
+    "compute_lessees": [],
     "roles": {
      "validate": false,
      "storage": false,
@@ -209,6 +275,17 @@
     "bootstrap_peers": [],
     "announce_addrs": [],
     "failure_domain": "",
+    "storage_writers": [],
+    "dial_timeout_ms": 0,
+    "compute_slots": {
+     "slot_mem_mb": 0,
+     "slot_cpus": 1,
+     "reserve_mem_mb": 1024,
+     "reserve_cpus": 0,
+     "max_slots": 0,
+     "max_ttl_ms": 600000
+    },
+    "compute_lessees": [],
     "roles": {
      "validate": false,
      "storage": false,
@@ -247,6 +324,17 @@
     "bootstrap_peers": [],
     "announce_addrs": [],
     "failure_domain": "",
+    "storage_writers": [],
+    "dial_timeout_ms": 0,
+    "compute_slots": {
+     "slot_mem_mb": 0,
+     "slot_cpus": 1,
+     "reserve_mem_mb": 1024,
+     "reserve_cpus": 0,
+     "max_slots": 0,
+     "max_ttl_ms": 600000
+    },
+    "compute_lessees": [],
     "roles": {
      "validate": false,
      "storage": false,
@@ -285,6 +373,17 @@
     "bootstrap_peers": [],
     "announce_addrs": [],
     "failure_domain": "",
+    "storage_writers": [],
+    "dial_timeout_ms": 0,
+    "compute_slots": {
+     "slot_mem_mb": 0,
+     "slot_cpus": 1,
+     "reserve_mem_mb": 1024,
+     "reserve_cpus": 0,
+     "max_slots": 0,
+     "max_ttl_ms": 600000
+    },
+    "compute_lessees": [],
     "roles": {
      "validate": "yes",
      "storage": false,
@@ -322,6 +421,17 @@
     "bootstrap_peers": [],
     "announce_addrs": [],
     "failure_domain": "",
+    "storage_writers": [],
+    "dial_timeout_ms": 0,
+    "compute_slots": {
+     "slot_mem_mb": 0,
+     "slot_cpus": 1,
+     "reserve_mem_mb": 1024,
+     "reserve_cpus": 0,
+     "max_slots": 0,
+     "max_ttl_ms": 600000
+    },
+    "compute_lessees": [],
     "roles": {
      "validate": false,
      "storage": false,
@@ -359,6 +469,17 @@
     "bootstrap_peers": [],
     "announce_addrs": [],
     "failure_domain": "",
+    "storage_writers": [],
+    "dial_timeout_ms": 0,
+    "compute_slots": {
+     "slot_mem_mb": 0,
+     "slot_cpus": 1,
+     "reserve_mem_mb": 1024,
+     "reserve_cpus": 0,
+     "max_slots": 0,
+     "max_ttl_ms": 600000
+    },
+    "compute_lessees": [],
     "roles": {
      "validate": false,
      "storage": false,
@@ -398,6 +519,17 @@
     "bootstrap_peers": [],
     "announce_addrs": [],
     "failure_domain": "",
+    "storage_writers": [],
+    "dial_timeout_ms": 0,
+    "compute_slots": {
+     "slot_mem_mb": 0,
+     "slot_cpus": 1,
+     "reserve_mem_mb": 1024,
+     "reserve_cpus": 0,
+     "max_slots": 0,
+     "max_ttl_ms": 600000
+    },
+    "compute_lessees": [],
     "roles": {
      "validate": false,
      "storage": false,
@@ -433,6 +565,17 @@
     "bootstrap_peers": [],
     "announce_addrs": [],
     "failure_domain": "",
+    "storage_writers": [],
+    "dial_timeout_ms": 0,
+    "compute_slots": {
+     "slot_mem_mb": 0,
+     "slot_cpus": 1,
+     "reserve_mem_mb": 1024,
+     "reserve_cpus": 0,
+     "max_slots": 0,
+     "max_ttl_ms": 600000
+    },
+    "compute_lessees": [],
     "roles": {
      "validate": false,
      "storage": false,
@@ -466,6 +609,17 @@
     "bootstrap_peers": [],
     "announce_addrs": [],
     "failure_domain": "rack-a1",
+    "storage_writers": [],
+    "dial_timeout_ms": 0,
+    "compute_slots": {
+     "slot_mem_mb": 0,
+     "slot_cpus": 1,
+     "reserve_mem_mb": 1024,
+     "reserve_cpus": 0,
+     "max_slots": 0,
+     "max_ttl_ms": 600000
+    },
+    "compute_lessees": [],
     "roles": {
      "validate": false,
      "storage": false,
@@ -501,6 +655,17 @@
     "bootstrap_peers": [],
     "announce_addrs": [],
     "failure_domain": 7,
+    "storage_writers": [],
+    "dial_timeout_ms": 0,
+    "compute_slots": {
+     "slot_mem_mb": 0,
+     "slot_cpus": 1,
+     "reserve_mem_mb": 1024,
+     "reserve_cpus": 0,
+     "max_slots": 0,
+     "max_ttl_ms": 600000
+    },
+    "compute_lessees": [],
     "roles": {
      "validate": false,
      "storage": false,
@@ -570,6 +735,17 @@
     "bootstrap_peers": [],
     "announce_addrs": [],
     "failure_domain": "",
+    "storage_writers": [],
+    "dial_timeout_ms": 0,
+    "compute_slots": {
+     "slot_mem_mb": 0,
+     "slot_cpus": 1,
+     "reserve_mem_mb": 1024,
+     "reserve_cpus": 0,
+     "max_slots": 0,
+     "max_ttl_ms": 600000
+    },
+    "compute_lessees": [],
     "roles": {
      "validate": false,
      "storage": false,
@@ -582,6 +758,2104 @@
      "disk_mb": 1024,
      "compute_cpu_ms": 10000,
      "compute_mem_mb": 64
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "storage_writers": [
+     "12D3KooWa",
+     "12D3KooWb"
+    ],
+    "compute_lessees": [
+     "12D3KooWc"
+    ],
+    "dial_timeout_ms": 30000
+   },
+   "result": {
+    "valid": true,
+    "errors": []
+   },
+   "normalized": {
+    "identity_path": "/x/id.json",
+    "data_dir": "./xmbl-data",
+    "listen_addrs": [
+     "/ip4/0.0.0.0/tcp/0"
+    ],
+    "bootstrap_peers": [],
+    "announce_addrs": [],
+    "failure_domain": "",
+    "storage_writers": [
+     "12D3KooWa",
+     "12D3KooWb"
+    ],
+    "dial_timeout_ms": 30000,
+    "compute_slots": {
+     "slot_mem_mb": 0,
+     "slot_cpus": 1,
+     "reserve_mem_mb": 1024,
+     "reserve_cpus": 0,
+     "max_slots": 0,
+     "max_ttl_ms": 600000
+    },
+    "compute_lessees": [
+     "12D3KooWc"
+    ],
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    },
+    "resource_caps": {
+     "disk_mb": 1024,
+     "compute_cpu_ms": 10000,
+     "compute_mem_mb": 512
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "storage_writers": "p1"
+   },
+   "result": {
+    "valid": false,
+    "errors": [
+     "field storage_writers must be string[]"
+    ]
+   },
+   "normalized": {
+    "identity_path": "/x/id.json",
+    "data_dir": "./xmbl-data",
+    "listen_addrs": [
+     "/ip4/0.0.0.0/tcp/0"
+    ],
+    "bootstrap_peers": [],
+    "announce_addrs": [],
+    "failure_domain": "",
+    "storage_writers": "p1",
+    "dial_timeout_ms": 0,
+    "compute_slots": {
+     "slot_mem_mb": 0,
+     "slot_cpus": 1,
+     "reserve_mem_mb": 1024,
+     "reserve_cpus": 0,
+     "max_slots": 0,
+     "max_ttl_ms": 600000
+    },
+    "compute_lessees": [],
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    },
+    "resource_caps": {
+     "disk_mb": 1024,
+     "compute_cpu_ms": 10000,
+     "compute_mem_mb": 512
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "compute_lessees": [
+     1
+    ]
+   },
+   "result": {
+    "valid": false,
+    "errors": [
+     "field compute_lessees must be string[]"
+    ]
+   },
+   "normalized": {
+    "identity_path": "/x/id.json",
+    "data_dir": "./xmbl-data",
+    "listen_addrs": [
+     "/ip4/0.0.0.0/tcp/0"
+    ],
+    "bootstrap_peers": [],
+    "announce_addrs": [],
+    "failure_domain": "",
+    "storage_writers": [],
+    "dial_timeout_ms": 0,
+    "compute_slots": {
+     "slot_mem_mb": 0,
+     "slot_cpus": 1,
+     "reserve_mem_mb": 1024,
+     "reserve_cpus": 0,
+     "max_slots": 0,
+     "max_ttl_ms": 600000
+    },
+    "compute_lessees": [
+     1
+    ],
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    },
+    "resource_caps": {
+     "disk_mb": 1024,
+     "compute_cpu_ms": 10000,
+     "compute_mem_mb": 512
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "dial_timeout_ms": "5s"
+   },
+   "result": {
+    "valid": false,
+    "errors": [
+     "field dial_timeout_ms must be number"
+    ]
+   },
+   "normalized": {
+    "identity_path": "/x/id.json",
+    "data_dir": "./xmbl-data",
+    "listen_addrs": [
+     "/ip4/0.0.0.0/tcp/0"
+    ],
+    "bootstrap_peers": [],
+    "announce_addrs": [],
+    "failure_domain": "",
+    "storage_writers": [],
+    "dial_timeout_ms": "5s",
+    "compute_slots": {
+     "slot_mem_mb": 0,
+     "slot_cpus": 1,
+     "reserve_mem_mb": 1024,
+     "reserve_cpus": 0,
+     "max_slots": 0,
+     "max_ttl_ms": 600000
+    },
+    "compute_lessees": [],
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    },
+    "resource_caps": {
+     "disk_mb": 1024,
+     "compute_cpu_ms": 10000,
+     "compute_mem_mb": 512
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "compute_slots": {
+     "slot_mem_mb": 2048,
+     "slot_cpus": 2
+    }
+   },
+   "result": {
+    "valid": true,
+    "errors": []
+   },
+   "normalized": {
+    "identity_path": "/x/id.json",
+    "data_dir": "./xmbl-data",
+    "listen_addrs": [
+     "/ip4/0.0.0.0/tcp/0"
+    ],
+    "bootstrap_peers": [],
+    "announce_addrs": [],
+    "failure_domain": "",
+    "storage_writers": [],
+    "dial_timeout_ms": 0,
+    "compute_slots": {
+     "slot_mem_mb": 2048,
+     "slot_cpus": 2,
+     "reserve_mem_mb": 1024,
+     "reserve_cpus": 0,
+     "max_slots": 0,
+     "max_ttl_ms": 600000
+    },
+    "compute_lessees": [],
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    },
+    "resource_caps": {
+     "disk_mb": 1024,
+     "compute_cpu_ms": 10000,
+     "compute_mem_mb": 512
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "compute_slots": {
+     "slot_mem_mb": -1
+    }
+   },
+   "result": {
+    "valid": false,
+    "errors": [
+     "field compute_slots.slot_mem_mb must be >= 0"
+    ]
+   },
+   "normalized": {
+    "identity_path": "/x/id.json",
+    "data_dir": "./xmbl-data",
+    "listen_addrs": [
+     "/ip4/0.0.0.0/tcp/0"
+    ],
+    "bootstrap_peers": [],
+    "announce_addrs": [],
+    "failure_domain": "",
+    "storage_writers": [],
+    "dial_timeout_ms": 0,
+    "compute_slots": {
+     "slot_mem_mb": -1,
+     "slot_cpus": 1,
+     "reserve_mem_mb": 1024,
+     "reserve_cpus": 0,
+     "max_slots": 0,
+     "max_ttl_ms": 600000
+    },
+    "compute_lessees": [],
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    },
+    "resource_caps": {
+     "disk_mb": 1024,
+     "compute_cpu_ms": 10000,
+     "compute_mem_mb": 512
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "compute_slots": {
+     "slot_mb": 1
+    }
+   },
+   "result": {
+    "valid": false,
+    "errors": [
+     "unknown field: compute_slots.slot_mb"
+    ]
+   },
+   "normalized": {
+    "identity_path": "/x/id.json",
+    "data_dir": "./xmbl-data",
+    "listen_addrs": [
+     "/ip4/0.0.0.0/tcp/0"
+    ],
+    "bootstrap_peers": [],
+    "announce_addrs": [],
+    "failure_domain": "",
+    "storage_writers": [],
+    "dial_timeout_ms": 0,
+    "compute_slots": {
+     "slot_mem_mb": 0,
+     "slot_cpus": 1,
+     "reserve_mem_mb": 1024,
+     "reserve_cpus": 0,
+     "max_slots": 0,
+     "max_ttl_ms": 600000,
+     "slot_mb": 1
+    },
+    "compute_lessees": [],
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    },
+    "resource_caps": {
+     "disk_mb": 1024,
+     "compute_cpu_ms": 10000,
+     "compute_mem_mb": 512
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "compute_slots": "big"
+   },
+   "result": {
+    "valid": false,
+    "errors": [
+     "field compute_slots must be object"
+    ]
+   },
+   "normalized": {
+    "identity_path": "/x/id.json",
+    "data_dir": "./xmbl-data",
+    "listen_addrs": [
+     "/ip4/0.0.0.0/tcp/0"
+    ],
+    "bootstrap_peers": [],
+    "announce_addrs": [],
+    "failure_domain": "",
+    "storage_writers": [],
+    "dial_timeout_ms": 0,
+    "compute_slots": {
+     "slot_mem_mb": 0,
+     "slot_cpus": 1,
+     "reserve_mem_mb": 1024,
+     "reserve_cpus": 0,
+     "max_slots": 0,
+     "max_ttl_ms": 600000
+    },
+    "compute_lessees": [],
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    },
+    "resource_caps": {
+     "disk_mb": 1024,
+     "compute_cpu_ms": 10000,
+     "compute_mem_mb": 512
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "failure_domain": "rack-b",
+    "roles": {
+     "storage": true,
+     "compute": true
+    },
+    "resource_caps": {
+     "disk_mb": 4096
+    },
+    "compute_slots": {
+     "slot_mem_mb": 1024,
+     "slot_cpus": 1,
+     "reserve_mem_mb": 512,
+     "max_slots": 6,
+     "max_ttl_ms": 120000
+    }
+   },
+   "result": {
+    "valid": true,
+    "errors": []
+   },
+   "normalized": {
+    "identity_path": "/x/id.json",
+    "data_dir": "./xmbl-data",
+    "listen_addrs": [
+     "/ip4/0.0.0.0/tcp/0"
+    ],
+    "bootstrap_peers": [],
+    "announce_addrs": [],
+    "failure_domain": "rack-b",
+    "storage_writers": [],
+    "dial_timeout_ms": 0,
+    "compute_slots": {
+     "slot_mem_mb": 1024,
+     "slot_cpus": 1,
+     "reserve_mem_mb": 512,
+     "reserve_cpus": 0,
+     "max_slots": 6,
+     "max_ttl_ms": 120000
+    },
+    "compute_lessees": [],
+    "roles": {
+     "validate": false,
+     "storage": true,
+     "compute": true,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    },
+    "resource_caps": {
+     "disk_mb": 4096,
+     "compute_cpu_ms": 10000,
+     "compute_mem_mb": 512
+    }
+   }
+  }
+ ],
+ "core": [
+  {
+   "input": {
+    "identity_path": "/x/id.json"
+   },
+   "dataDir": "./xmbl-data",
+   "core": {
+    "network": {
+     "addresses": [
+      "/ip4/0.0.0.0/tcp/0"
+     ],
+     "bootstrap": [],
+     "announce": [],
+     "peerCache": "xmbl-data/known-peers.json"
+    },
+    "ledger": {
+     "dbPath": "xmbl-data/ledger"
+    },
+    "stateMachine": {
+     "dbPath": "xmbl-data/xvsm",
+     "totalShards": 4
+    },
+    "consensus": {
+     "dbPath": "xmbl-data/xpc"
+    },
+    "storage": {
+     "dbPath": "xmbl-data/storage",
+     "capacity": 1073741824
+    },
+    "compute": {
+     "cpuMs": 10000,
+     "memMb": 512
+    },
+    "logging": {
+     "level": "info"
+    },
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "failure_domain": "rack-a1"
+   },
+   "dataDir": "./xmbl-data",
+   "core": {
+    "network": {
+     "addresses": [
+      "/ip4/0.0.0.0/tcp/0"
+     ],
+     "bootstrap": [],
+     "announce": [],
+     "peerCache": "xmbl-data/known-peers.json"
+    },
+    "ledger": {
+     "dbPath": "xmbl-data/ledger"
+    },
+    "stateMachine": {
+     "dbPath": "xmbl-data/xvsm",
+     "totalShards": 4
+    },
+    "consensus": {
+     "dbPath": "xmbl-data/xpc"
+    },
+    "storage": {
+     "dbPath": "xmbl-data/storage",
+     "capacity": 1073741824,
+     "failureDomain": "rack-a1"
+    },
+    "compute": {
+     "cpuMs": 10000,
+     "memMb": 512
+    },
+    "logging": {
+     "level": "info"
+    },
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "roles": {
+     "contracts": true,
+     "compute": true
+    },
+    "resource_caps": {
+     "compute_mem_mb": 64
+    }
+   },
+   "dataDir": "./xmbl-data",
+   "core": {
+    "network": {
+     "addresses": [
+      "/ip4/0.0.0.0/tcp/0"
+     ],
+     "bootstrap": [],
+     "announce": [],
+     "peerCache": "xmbl-data/known-peers.json"
+    },
+    "ledger": {
+     "dbPath": "xmbl-data/ledger"
+    },
+    "stateMachine": {
+     "dbPath": "xmbl-data/xvsm",
+     "totalShards": 4
+    },
+    "consensus": {
+     "dbPath": "xmbl-data/xpc"
+    },
+    "storage": {
+     "dbPath": "xmbl-data/storage",
+     "capacity": 1073741824
+    },
+    "compute": {
+     "cpuMs": 10000,
+     "memMb": 64
+    },
+    "logging": {
+     "level": "info"
+    },
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": true,
+     "relay": false,
+     "lead": false,
+     "contracts": true
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "storage_writers": [
+     "12D3KooWa",
+     "12D3KooWb"
+    ],
+    "compute_lessees": [
+     "12D3KooWc"
+    ],
+    "dial_timeout_ms": 30000
+   },
+   "dataDir": "./xmbl-data",
+   "core": {
+    "network": {
+     "addresses": [
+      "/ip4/0.0.0.0/tcp/0"
+     ],
+     "bootstrap": [],
+     "announce": [],
+     "peerCache": "xmbl-data/known-peers.json",
+     "dialTimeoutMs": 30000
+    },
+    "ledger": {
+     "dbPath": "xmbl-data/ledger"
+    },
+    "stateMachine": {
+     "dbPath": "xmbl-data/xvsm",
+     "totalShards": 4
+    },
+    "consensus": {
+     "dbPath": "xmbl-data/xpc"
+    },
+    "storage": {
+     "dbPath": "xmbl-data/storage",
+     "capacity": 1073741824,
+     "writers": [
+      "12D3KooWa",
+      "12D3KooWb"
+     ]
+    },
+    "compute": {
+     "cpuMs": 10000,
+     "memMb": 512
+    },
+    "logging": {
+     "level": "info"
+    },
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "compute_slots": {
+     "slot_mem_mb": 2048,
+     "slot_cpus": 2
+    }
+   },
+   "dataDir": "./xmbl-data",
+   "core": {
+    "network": {
+     "addresses": [
+      "/ip4/0.0.0.0/tcp/0"
+     ],
+     "bootstrap": [],
+     "announce": [],
+     "peerCache": "xmbl-data/known-peers.json"
+    },
+    "ledger": {
+     "dbPath": "xmbl-data/ledger"
+    },
+    "stateMachine": {
+     "dbPath": "xmbl-data/xvsm",
+     "totalShards": 4
+    },
+    "consensus": {
+     "dbPath": "xmbl-data/xpc"
+    },
+    "storage": {
+     "dbPath": "xmbl-data/storage",
+     "capacity": 1073741824
+    },
+    "compute": {
+     "cpuMs": 10000,
+     "memMb": 512,
+     "slots": {
+      "slotMemMb": 2048,
+      "slotCpus": 2,
+      "reserveMemMb": 1024,
+      "reserveCpus": 0,
+      "maxSlots": null,
+      "maxTtlMs": 600000,
+      "failureDomain": null
+     }
+    },
+    "logging": {
+     "level": "info"
+    },
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "failure_domain": "rack-b",
+    "roles": {
+     "storage": true,
+     "compute": true
+    },
+    "resource_caps": {
+     "disk_mb": 4096
+    },
+    "compute_slots": {
+     "slot_mem_mb": 1024,
+     "slot_cpus": 1,
+     "reserve_mem_mb": 512,
+     "max_slots": 6,
+     "max_ttl_ms": 120000
+    }
+   },
+   "dataDir": "./xmbl-data",
+   "core": {
+    "network": {
+     "addresses": [
+      "/ip4/0.0.0.0/tcp/0"
+     ],
+     "bootstrap": [],
+     "announce": [],
+     "peerCache": "xmbl-data/known-peers.json"
+    },
+    "ledger": {
+     "dbPath": "xmbl-data/ledger"
+    },
+    "stateMachine": {
+     "dbPath": "xmbl-data/xvsm",
+     "totalShards": 4
+    },
+    "consensus": {
+     "dbPath": "xmbl-data/xpc"
+    },
+    "storage": {
+     "dbPath": "xmbl-data/storage",
+     "capacity": 4294967296,
+     "failureDomain": "rack-b"
+    },
+    "compute": {
+     "cpuMs": 10000,
+     "memMb": 512,
+     "slots": {
+      "slotMemMb": 1024,
+      "slotCpus": 1,
+      "reserveMemMb": 512,
+      "reserveCpus": 0,
+      "maxSlots": 6,
+      "maxTtlMs": 120000,
+      "failureDomain": "rack-b"
+     }
+    },
+    "logging": {
+     "level": "info"
+    },
+    "roles": {
+     "validate": false,
+     "storage": true,
+     "compute": true,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json"
+   },
+   "dataDir": "/var/lib/xmbl/",
+   "core": {
+    "network": {
+     "addresses": [
+      "/ip4/0.0.0.0/tcp/0"
+     ],
+     "bootstrap": [],
+     "announce": [],
+     "peerCache": "/var/lib/xmbl/known-peers.json"
+    },
+    "ledger": {
+     "dbPath": "/var/lib/xmbl/ledger"
+    },
+    "stateMachine": {
+     "dbPath": "/var/lib/xmbl/xvsm",
+     "totalShards": 4
+    },
+    "consensus": {
+     "dbPath": "/var/lib/xmbl/xpc"
+    },
+    "storage": {
+     "dbPath": "/var/lib/xmbl/storage",
+     "capacity": 1073741824
+    },
+    "compute": {
+     "cpuMs": 10000,
+     "memMb": 512
+    },
+    "logging": {
+     "level": "info"
+    },
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "failure_domain": "rack-a1"
+   },
+   "dataDir": "/var/lib/xmbl/",
+   "core": {
+    "network": {
+     "addresses": [
+      "/ip4/0.0.0.0/tcp/0"
+     ],
+     "bootstrap": [],
+     "announce": [],
+     "peerCache": "/var/lib/xmbl/known-peers.json"
+    },
+    "ledger": {
+     "dbPath": "/var/lib/xmbl/ledger"
+    },
+    "stateMachine": {
+     "dbPath": "/var/lib/xmbl/xvsm",
+     "totalShards": 4
+    },
+    "consensus": {
+     "dbPath": "/var/lib/xmbl/xpc"
+    },
+    "storage": {
+     "dbPath": "/var/lib/xmbl/storage",
+     "capacity": 1073741824,
+     "failureDomain": "rack-a1"
+    },
+    "compute": {
+     "cpuMs": 10000,
+     "memMb": 512
+    },
+    "logging": {
+     "level": "info"
+    },
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "roles": {
+     "contracts": true,
+     "compute": true
+    },
+    "resource_caps": {
+     "compute_mem_mb": 64
+    }
+   },
+   "dataDir": "/var/lib/xmbl/",
+   "core": {
+    "network": {
+     "addresses": [
+      "/ip4/0.0.0.0/tcp/0"
+     ],
+     "bootstrap": [],
+     "announce": [],
+     "peerCache": "/var/lib/xmbl/known-peers.json"
+    },
+    "ledger": {
+     "dbPath": "/var/lib/xmbl/ledger"
+    },
+    "stateMachine": {
+     "dbPath": "/var/lib/xmbl/xvsm",
+     "totalShards": 4
+    },
+    "consensus": {
+     "dbPath": "/var/lib/xmbl/xpc"
+    },
+    "storage": {
+     "dbPath": "/var/lib/xmbl/storage",
+     "capacity": 1073741824
+    },
+    "compute": {
+     "cpuMs": 10000,
+     "memMb": 64
+    },
+    "logging": {
+     "level": "info"
+    },
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": true,
+     "relay": false,
+     "lead": false,
+     "contracts": true
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "storage_writers": [
+     "12D3KooWa",
+     "12D3KooWb"
+    ],
+    "compute_lessees": [
+     "12D3KooWc"
+    ],
+    "dial_timeout_ms": 30000
+   },
+   "dataDir": "/var/lib/xmbl/",
+   "core": {
+    "network": {
+     "addresses": [
+      "/ip4/0.0.0.0/tcp/0"
+     ],
+     "bootstrap": [],
+     "announce": [],
+     "peerCache": "/var/lib/xmbl/known-peers.json",
+     "dialTimeoutMs": 30000
+    },
+    "ledger": {
+     "dbPath": "/var/lib/xmbl/ledger"
+    },
+    "stateMachine": {
+     "dbPath": "/var/lib/xmbl/xvsm",
+     "totalShards": 4
+    },
+    "consensus": {
+     "dbPath": "/var/lib/xmbl/xpc"
+    },
+    "storage": {
+     "dbPath": "/var/lib/xmbl/storage",
+     "capacity": 1073741824,
+     "writers": [
+      "12D3KooWa",
+      "12D3KooWb"
+     ]
+    },
+    "compute": {
+     "cpuMs": 10000,
+     "memMb": 512
+    },
+    "logging": {
+     "level": "info"
+    },
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "compute_slots": {
+     "slot_mem_mb": 2048,
+     "slot_cpus": 2
+    }
+   },
+   "dataDir": "/var/lib/xmbl/",
+   "core": {
+    "network": {
+     "addresses": [
+      "/ip4/0.0.0.0/tcp/0"
+     ],
+     "bootstrap": [],
+     "announce": [],
+     "peerCache": "/var/lib/xmbl/known-peers.json"
+    },
+    "ledger": {
+     "dbPath": "/var/lib/xmbl/ledger"
+    },
+    "stateMachine": {
+     "dbPath": "/var/lib/xmbl/xvsm",
+     "totalShards": 4
+    },
+    "consensus": {
+     "dbPath": "/var/lib/xmbl/xpc"
+    },
+    "storage": {
+     "dbPath": "/var/lib/xmbl/storage",
+     "capacity": 1073741824
+    },
+    "compute": {
+     "cpuMs": 10000,
+     "memMb": 512,
+     "slots": {
+      "slotMemMb": 2048,
+      "slotCpus": 2,
+      "reserveMemMb": 1024,
+      "reserveCpus": 0,
+      "maxSlots": null,
+      "maxTtlMs": 600000,
+      "failureDomain": null
+     }
+    },
+    "logging": {
+     "level": "info"
+    },
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "failure_domain": "rack-b",
+    "roles": {
+     "storage": true,
+     "compute": true
+    },
+    "resource_caps": {
+     "disk_mb": 4096
+    },
+    "compute_slots": {
+     "slot_mem_mb": 1024,
+     "slot_cpus": 1,
+     "reserve_mem_mb": 512,
+     "max_slots": 6,
+     "max_ttl_ms": 120000
+    }
+   },
+   "dataDir": "/var/lib/xmbl/",
+   "core": {
+    "network": {
+     "addresses": [
+      "/ip4/0.0.0.0/tcp/0"
+     ],
+     "bootstrap": [],
+     "announce": [],
+     "peerCache": "/var/lib/xmbl/known-peers.json"
+    },
+    "ledger": {
+     "dbPath": "/var/lib/xmbl/ledger"
+    },
+    "stateMachine": {
+     "dbPath": "/var/lib/xmbl/xvsm",
+     "totalShards": 4
+    },
+    "consensus": {
+     "dbPath": "/var/lib/xmbl/xpc"
+    },
+    "storage": {
+     "dbPath": "/var/lib/xmbl/storage",
+     "capacity": 4294967296,
+     "failureDomain": "rack-b"
+    },
+    "compute": {
+     "cpuMs": 10000,
+     "memMb": 512,
+     "slots": {
+      "slotMemMb": 1024,
+      "slotCpus": 1,
+      "reserveMemMb": 512,
+      "reserveCpus": 0,
+      "maxSlots": 6,
+      "maxTtlMs": 120000,
+      "failureDomain": "rack-b"
+     }
+    },
+    "logging": {
+     "level": "info"
+    },
+    "roles": {
+     "validate": false,
+     "storage": true,
+     "compute": true,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json"
+   },
+   "dataDir": "data",
+   "core": {
+    "network": {
+     "addresses": [
+      "/ip4/0.0.0.0/tcp/0"
+     ],
+     "bootstrap": [],
+     "announce": [],
+     "peerCache": "data/known-peers.json"
+    },
+    "ledger": {
+     "dbPath": "data/ledger"
+    },
+    "stateMachine": {
+     "dbPath": "data/xvsm",
+     "totalShards": 4
+    },
+    "consensus": {
+     "dbPath": "data/xpc"
+    },
+    "storage": {
+     "dbPath": "data/storage",
+     "capacity": 1073741824
+    },
+    "compute": {
+     "cpuMs": 10000,
+     "memMb": 512
+    },
+    "logging": {
+     "level": "info"
+    },
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "failure_domain": "rack-a1"
+   },
+   "dataDir": "data",
+   "core": {
+    "network": {
+     "addresses": [
+      "/ip4/0.0.0.0/tcp/0"
+     ],
+     "bootstrap": [],
+     "announce": [],
+     "peerCache": "data/known-peers.json"
+    },
+    "ledger": {
+     "dbPath": "data/ledger"
+    },
+    "stateMachine": {
+     "dbPath": "data/xvsm",
+     "totalShards": 4
+    },
+    "consensus": {
+     "dbPath": "data/xpc"
+    },
+    "storage": {
+     "dbPath": "data/storage",
+     "capacity": 1073741824,
+     "failureDomain": "rack-a1"
+    },
+    "compute": {
+     "cpuMs": 10000,
+     "memMb": 512
+    },
+    "logging": {
+     "level": "info"
+    },
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "roles": {
+     "contracts": true,
+     "compute": true
+    },
+    "resource_caps": {
+     "compute_mem_mb": 64
+    }
+   },
+   "dataDir": "data",
+   "core": {
+    "network": {
+     "addresses": [
+      "/ip4/0.0.0.0/tcp/0"
+     ],
+     "bootstrap": [],
+     "announce": [],
+     "peerCache": "data/known-peers.json"
+    },
+    "ledger": {
+     "dbPath": "data/ledger"
+    },
+    "stateMachine": {
+     "dbPath": "data/xvsm",
+     "totalShards": 4
+    },
+    "consensus": {
+     "dbPath": "data/xpc"
+    },
+    "storage": {
+     "dbPath": "data/storage",
+     "capacity": 1073741824
+    },
+    "compute": {
+     "cpuMs": 10000,
+     "memMb": 64
+    },
+    "logging": {
+     "level": "info"
+    },
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": true,
+     "relay": false,
+     "lead": false,
+     "contracts": true
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "storage_writers": [
+     "12D3KooWa",
+     "12D3KooWb"
+    ],
+    "compute_lessees": [
+     "12D3KooWc"
+    ],
+    "dial_timeout_ms": 30000
+   },
+   "dataDir": "data",
+   "core": {
+    "network": {
+     "addresses": [
+      "/ip4/0.0.0.0/tcp/0"
+     ],
+     "bootstrap": [],
+     "announce": [],
+     "peerCache": "data/known-peers.json",
+     "dialTimeoutMs": 30000
+    },
+    "ledger": {
+     "dbPath": "data/ledger"
+    },
+    "stateMachine": {
+     "dbPath": "data/xvsm",
+     "totalShards": 4
+    },
+    "consensus": {
+     "dbPath": "data/xpc"
+    },
+    "storage": {
+     "dbPath": "data/storage",
+     "capacity": 1073741824,
+     "writers": [
+      "12D3KooWa",
+      "12D3KooWb"
+     ]
+    },
+    "compute": {
+     "cpuMs": 10000,
+     "memMb": 512
+    },
+    "logging": {
+     "level": "info"
+    },
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "compute_slots": {
+     "slot_mem_mb": 2048,
+     "slot_cpus": 2
+    }
+   },
+   "dataDir": "data",
+   "core": {
+    "network": {
+     "addresses": [
+      "/ip4/0.0.0.0/tcp/0"
+     ],
+     "bootstrap": [],
+     "announce": [],
+     "peerCache": "data/known-peers.json"
+    },
+    "ledger": {
+     "dbPath": "data/ledger"
+    },
+    "stateMachine": {
+     "dbPath": "data/xvsm",
+     "totalShards": 4
+    },
+    "consensus": {
+     "dbPath": "data/xpc"
+    },
+    "storage": {
+     "dbPath": "data/storage",
+     "capacity": 1073741824
+    },
+    "compute": {
+     "cpuMs": 10000,
+     "memMb": 512,
+     "slots": {
+      "slotMemMb": 2048,
+      "slotCpus": 2,
+      "reserveMemMb": 1024,
+      "reserveCpus": 0,
+      "maxSlots": null,
+      "maxTtlMs": 600000,
+      "failureDomain": null
+     }
+    },
+    "logging": {
+     "level": "info"
+    },
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "failure_domain": "rack-b",
+    "roles": {
+     "storage": true,
+     "compute": true
+    },
+    "resource_caps": {
+     "disk_mb": 4096
+    },
+    "compute_slots": {
+     "slot_mem_mb": 1024,
+     "slot_cpus": 1,
+     "reserve_mem_mb": 512,
+     "max_slots": 6,
+     "max_ttl_ms": 120000
+    }
+   },
+   "dataDir": "data",
+   "core": {
+    "network": {
+     "addresses": [
+      "/ip4/0.0.0.0/tcp/0"
+     ],
+     "bootstrap": [],
+     "announce": [],
+     "peerCache": "data/known-peers.json"
+    },
+    "ledger": {
+     "dbPath": "data/ledger"
+    },
+    "stateMachine": {
+     "dbPath": "data/xvsm",
+     "totalShards": 4
+    },
+    "consensus": {
+     "dbPath": "data/xpc"
+    },
+    "storage": {
+     "dbPath": "data/storage",
+     "capacity": 4294967296,
+     "failureDomain": "rack-b"
+    },
+    "compute": {
+     "cpuMs": 10000,
+     "memMb": 512,
+     "slots": {
+      "slotMemMb": 1024,
+      "slotCpus": 1,
+      "reserveMemMb": 512,
+      "reserveCpus": 0,
+      "maxSlots": 6,
+      "maxTtlMs": 120000,
+      "failureDomain": "rack-b"
+     }
+    },
+    "logging": {
+     "level": "info"
+    },
+    "roles": {
+     "validate": false,
+     "storage": true,
+     "compute": true,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json"
+   },
+   "dataDir": "../srv//x/./y/..",
+   "core": {
+    "network": {
+     "addresses": [
+      "/ip4/0.0.0.0/tcp/0"
+     ],
+     "bootstrap": [],
+     "announce": [],
+     "peerCache": "../srv/x/known-peers.json"
+    },
+    "ledger": {
+     "dbPath": "../srv/x/ledger"
+    },
+    "stateMachine": {
+     "dbPath": "../srv/x/xvsm",
+     "totalShards": 4
+    },
+    "consensus": {
+     "dbPath": "../srv/x/xpc"
+    },
+    "storage": {
+     "dbPath": "../srv/x/storage",
+     "capacity": 1073741824
+    },
+    "compute": {
+     "cpuMs": 10000,
+     "memMb": 512
+    },
+    "logging": {
+     "level": "info"
+    },
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "failure_domain": "rack-a1"
+   },
+   "dataDir": "../srv//x/./y/..",
+   "core": {
+    "network": {
+     "addresses": [
+      "/ip4/0.0.0.0/tcp/0"
+     ],
+     "bootstrap": [],
+     "announce": [],
+     "peerCache": "../srv/x/known-peers.json"
+    },
+    "ledger": {
+     "dbPath": "../srv/x/ledger"
+    },
+    "stateMachine": {
+     "dbPath": "../srv/x/xvsm",
+     "totalShards": 4
+    },
+    "consensus": {
+     "dbPath": "../srv/x/xpc"
+    },
+    "storage": {
+     "dbPath": "../srv/x/storage",
+     "capacity": 1073741824,
+     "failureDomain": "rack-a1"
+    },
+    "compute": {
+     "cpuMs": 10000,
+     "memMb": 512
+    },
+    "logging": {
+     "level": "info"
+    },
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "roles": {
+     "contracts": true,
+     "compute": true
+    },
+    "resource_caps": {
+     "compute_mem_mb": 64
+    }
+   },
+   "dataDir": "../srv//x/./y/..",
+   "core": {
+    "network": {
+     "addresses": [
+      "/ip4/0.0.0.0/tcp/0"
+     ],
+     "bootstrap": [],
+     "announce": [],
+     "peerCache": "../srv/x/known-peers.json"
+    },
+    "ledger": {
+     "dbPath": "../srv/x/ledger"
+    },
+    "stateMachine": {
+     "dbPath": "../srv/x/xvsm",
+     "totalShards": 4
+    },
+    "consensus": {
+     "dbPath": "../srv/x/xpc"
+    },
+    "storage": {
+     "dbPath": "../srv/x/storage",
+     "capacity": 1073741824
+    },
+    "compute": {
+     "cpuMs": 10000,
+     "memMb": 64
+    },
+    "logging": {
+     "level": "info"
+    },
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": true,
+     "relay": false,
+     "lead": false,
+     "contracts": true
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "storage_writers": [
+     "12D3KooWa",
+     "12D3KooWb"
+    ],
+    "compute_lessees": [
+     "12D3KooWc"
+    ],
+    "dial_timeout_ms": 30000
+   },
+   "dataDir": "../srv//x/./y/..",
+   "core": {
+    "network": {
+     "addresses": [
+      "/ip4/0.0.0.0/tcp/0"
+     ],
+     "bootstrap": [],
+     "announce": [],
+     "peerCache": "../srv/x/known-peers.json",
+     "dialTimeoutMs": 30000
+    },
+    "ledger": {
+     "dbPath": "../srv/x/ledger"
+    },
+    "stateMachine": {
+     "dbPath": "../srv/x/xvsm",
+     "totalShards": 4
+    },
+    "consensus": {
+     "dbPath": "../srv/x/xpc"
+    },
+    "storage": {
+     "dbPath": "../srv/x/storage",
+     "capacity": 1073741824,
+     "writers": [
+      "12D3KooWa",
+      "12D3KooWb"
+     ]
+    },
+    "compute": {
+     "cpuMs": 10000,
+     "memMb": 512
+    },
+    "logging": {
+     "level": "info"
+    },
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "compute_slots": {
+     "slot_mem_mb": 2048,
+     "slot_cpus": 2
+    }
+   },
+   "dataDir": "../srv//x/./y/..",
+   "core": {
+    "network": {
+     "addresses": [
+      "/ip4/0.0.0.0/tcp/0"
+     ],
+     "bootstrap": [],
+     "announce": [],
+     "peerCache": "../srv/x/known-peers.json"
+    },
+    "ledger": {
+     "dbPath": "../srv/x/ledger"
+    },
+    "stateMachine": {
+     "dbPath": "../srv/x/xvsm",
+     "totalShards": 4
+    },
+    "consensus": {
+     "dbPath": "../srv/x/xpc"
+    },
+    "storage": {
+     "dbPath": "../srv/x/storage",
+     "capacity": 1073741824
+    },
+    "compute": {
+     "cpuMs": 10000,
+     "memMb": 512,
+     "slots": {
+      "slotMemMb": 2048,
+      "slotCpus": 2,
+      "reserveMemMb": 1024,
+      "reserveCpus": 0,
+      "maxSlots": null,
+      "maxTtlMs": 600000,
+      "failureDomain": null
+     }
+    },
+    "logging": {
+     "level": "info"
+    },
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "failure_domain": "rack-b",
+    "roles": {
+     "storage": true,
+     "compute": true
+    },
+    "resource_caps": {
+     "disk_mb": 4096
+    },
+    "compute_slots": {
+     "slot_mem_mb": 1024,
+     "slot_cpus": 1,
+     "reserve_mem_mb": 512,
+     "max_slots": 6,
+     "max_ttl_ms": 120000
+    }
+   },
+   "dataDir": "../srv//x/./y/..",
+   "core": {
+    "network": {
+     "addresses": [
+      "/ip4/0.0.0.0/tcp/0"
+     ],
+     "bootstrap": [],
+     "announce": [],
+     "peerCache": "../srv/x/known-peers.json"
+    },
+    "ledger": {
+     "dbPath": "../srv/x/ledger"
+    },
+    "stateMachine": {
+     "dbPath": "../srv/x/xvsm",
+     "totalShards": 4
+    },
+    "consensus": {
+     "dbPath": "../srv/x/xpc"
+    },
+    "storage": {
+     "dbPath": "../srv/x/storage",
+     "capacity": 4294967296,
+     "failureDomain": "rack-b"
+    },
+    "compute": {
+     "cpuMs": 10000,
+     "memMb": 512,
+     "slots": {
+      "slotMemMb": 1024,
+      "slotCpus": 1,
+      "reserveMemMb": 512,
+      "reserveCpus": 0,
+      "maxSlots": 6,
+      "maxTtlMs": 120000,
+      "failureDomain": "rack-b"
+     }
+    },
+    "logging": {
+     "level": "info"
+    },
+    "roles": {
+     "validate": false,
+     "storage": true,
+     "compute": true,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json"
+   },
+   "dataDir": "/",
+   "core": {
+    "network": {
+     "addresses": [
+      "/ip4/0.0.0.0/tcp/0"
+     ],
+     "bootstrap": [],
+     "announce": [],
+     "peerCache": "/known-peers.json"
+    },
+    "ledger": {
+     "dbPath": "/ledger"
+    },
+    "stateMachine": {
+     "dbPath": "/xvsm",
+     "totalShards": 4
+    },
+    "consensus": {
+     "dbPath": "/xpc"
+    },
+    "storage": {
+     "dbPath": "/storage",
+     "capacity": 1073741824
+    },
+    "compute": {
+     "cpuMs": 10000,
+     "memMb": 512
+    },
+    "logging": {
+     "level": "info"
+    },
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "failure_domain": "rack-a1"
+   },
+   "dataDir": "/",
+   "core": {
+    "network": {
+     "addresses": [
+      "/ip4/0.0.0.0/tcp/0"
+     ],
+     "bootstrap": [],
+     "announce": [],
+     "peerCache": "/known-peers.json"
+    },
+    "ledger": {
+     "dbPath": "/ledger"
+    },
+    "stateMachine": {
+     "dbPath": "/xvsm",
+     "totalShards": 4
+    },
+    "consensus": {
+     "dbPath": "/xpc"
+    },
+    "storage": {
+     "dbPath": "/storage",
+     "capacity": 1073741824,
+     "failureDomain": "rack-a1"
+    },
+    "compute": {
+     "cpuMs": 10000,
+     "memMb": 512
+    },
+    "logging": {
+     "level": "info"
+    },
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "roles": {
+     "contracts": true,
+     "compute": true
+    },
+    "resource_caps": {
+     "compute_mem_mb": 64
+    }
+   },
+   "dataDir": "/",
+   "core": {
+    "network": {
+     "addresses": [
+      "/ip4/0.0.0.0/tcp/0"
+     ],
+     "bootstrap": [],
+     "announce": [],
+     "peerCache": "/known-peers.json"
+    },
+    "ledger": {
+     "dbPath": "/ledger"
+    },
+    "stateMachine": {
+     "dbPath": "/xvsm",
+     "totalShards": 4
+    },
+    "consensus": {
+     "dbPath": "/xpc"
+    },
+    "storage": {
+     "dbPath": "/storage",
+     "capacity": 1073741824
+    },
+    "compute": {
+     "cpuMs": 10000,
+     "memMb": 64
+    },
+    "logging": {
+     "level": "info"
+    },
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": true,
+     "relay": false,
+     "lead": false,
+     "contracts": true
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "storage_writers": [
+     "12D3KooWa",
+     "12D3KooWb"
+    ],
+    "compute_lessees": [
+     "12D3KooWc"
+    ],
+    "dial_timeout_ms": 30000
+   },
+   "dataDir": "/",
+   "core": {
+    "network": {
+     "addresses": [
+      "/ip4/0.0.0.0/tcp/0"
+     ],
+     "bootstrap": [],
+     "announce": [],
+     "peerCache": "/known-peers.json",
+     "dialTimeoutMs": 30000
+    },
+    "ledger": {
+     "dbPath": "/ledger"
+    },
+    "stateMachine": {
+     "dbPath": "/xvsm",
+     "totalShards": 4
+    },
+    "consensus": {
+     "dbPath": "/xpc"
+    },
+    "storage": {
+     "dbPath": "/storage",
+     "capacity": 1073741824,
+     "writers": [
+      "12D3KooWa",
+      "12D3KooWb"
+     ]
+    },
+    "compute": {
+     "cpuMs": 10000,
+     "memMb": 512
+    },
+    "logging": {
+     "level": "info"
+    },
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "compute_slots": {
+     "slot_mem_mb": 2048,
+     "slot_cpus": 2
+    }
+   },
+   "dataDir": "/",
+   "core": {
+    "network": {
+     "addresses": [
+      "/ip4/0.0.0.0/tcp/0"
+     ],
+     "bootstrap": [],
+     "announce": [],
+     "peerCache": "/known-peers.json"
+    },
+    "ledger": {
+     "dbPath": "/ledger"
+    },
+    "stateMachine": {
+     "dbPath": "/xvsm",
+     "totalShards": 4
+    },
+    "consensus": {
+     "dbPath": "/xpc"
+    },
+    "storage": {
+     "dbPath": "/storage",
+     "capacity": 1073741824
+    },
+    "compute": {
+     "cpuMs": 10000,
+     "memMb": 512,
+     "slots": {
+      "slotMemMb": 2048,
+      "slotCpus": 2,
+      "reserveMemMb": 1024,
+      "reserveCpus": 0,
+      "maxSlots": null,
+      "maxTtlMs": 600000,
+      "failureDomain": null
+     }
+    },
+    "logging": {
+     "level": "info"
+    },
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "failure_domain": "rack-b",
+    "roles": {
+     "storage": true,
+     "compute": true
+    },
+    "resource_caps": {
+     "disk_mb": 4096
+    },
+    "compute_slots": {
+     "slot_mem_mb": 1024,
+     "slot_cpus": 1,
+     "reserve_mem_mb": 512,
+     "max_slots": 6,
+     "max_ttl_ms": 120000
+    }
+   },
+   "dataDir": "/",
+   "core": {
+    "network": {
+     "addresses": [
+      "/ip4/0.0.0.0/tcp/0"
+     ],
+     "bootstrap": [],
+     "announce": [],
+     "peerCache": "/known-peers.json"
+    },
+    "ledger": {
+     "dbPath": "/ledger"
+    },
+    "stateMachine": {
+     "dbPath": "/xvsm",
+     "totalShards": 4
+    },
+    "consensus": {
+     "dbPath": "/xpc"
+    },
+    "storage": {
+     "dbPath": "/storage",
+     "capacity": 4294967296,
+     "failureDomain": "rack-b"
+    },
+    "compute": {
+     "cpuMs": 10000,
+     "memMb": 512,
+     "slots": {
+      "slotMemMb": 1024,
+      "slotCpus": 1,
+      "reserveMemMb": 512,
+      "reserveCpus": 0,
+      "maxSlots": 6,
+      "maxTtlMs": 120000,
+      "failureDomain": "rack-b"
+     }
+    },
+    "logging": {
+     "level": "info"
+    },
+    "roles": {
+     "validate": false,
+     "storage": true,
+     "compute": true,
+     "relay": false,
+     "lead": false,
+     "contracts": false
     }
    }
   }

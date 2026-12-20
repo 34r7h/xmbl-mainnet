@@ -1,0 +1,58 @@
+{
+ "vmStat": [
+  {
+   "text": "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:                               5120.\nPages active:                           300000.\nPages inactive:                         290000.\nPages speculative:                        8000.\nPages throttled:                             0.\nPages wired down:                       150000.\nPages purgeable:                         51234.\n",
+   "out": 5805735936
+  },
+  {
+   "text": "Mach Virtual Memory Statistics: (page size of 4096 bytes)\nPages free:                                  1.\nPages inactive:                              2.\n",
+   "out": 12288
+  },
+  {
+   "text": "Pages free: 10.\nPages inactive: 20.\nPages purgeable: 30.\nPages speculative: 40.\n",
+   "out": 409600
+  },
+  {
+   "text": "",
+   "out": 0
+  },
+  {
+   "text": "garbage\nPages free:\n",
+   "out": 0
+  },
+  {
+   "text": "Mach Virtual Memory Statistics: (page size of 0 bytes)\nPages free: 3.\n",
+   "out": 12288
+  },
+  {
+   "text": "  Pages free: 99.\nPages free: 7.\n",
+   "out": 28672
+  }
+ ],
+ "memAvailable": [
+  {
+   "text": "MemTotal:       16303428 kB\nMemFree:          512340 kB\nMemAvailable:    9876543 kB\nBuffers:          100 kB\n",
+   "out": 10113580032
+  },
+  {
+   "text": "MemTotal: 100 kB\nMemFree: 50 kB\n",
+   "out": null
+  },
+  {
+   "text": "MemAvailable:0kB\n",
+   "out": null
+  },
+  {
+   "text": "",
+   "out": null
+  },
+  {
+   "text": "xMemAvailable: 5 kB\nMemAvailable:\t\t77 kB\n",
+   "out": 78848
+  },
+  {
+   "text": "MemAvailable: 12 MB\n",
+   "out": null
+  }
+ ]
+}

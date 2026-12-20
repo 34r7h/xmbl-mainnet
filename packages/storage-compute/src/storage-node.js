@@ -4,6 +4,24 @@ import { writeFrame, writeJSON, frameReader } from './stream-frames.js';
 export const SHARD_PROTOCOL = '/xmbl/shard/1.0.0';
 import { Level } from 'level';
 
+/** Thrown by a shard call that fails fast because the peer was marked down by an earlier failed dial or deadline. */
+export class PeerDownError extends Error {
+  constructor(peer, until) {
+    super(`peer ${peer} is down (a recent dial or deadline failed); retry after ${new Date(until).toISOString()}`);
+    this.code = 'PEER_DOWN'; this.peer = peer; this.until = until;
+  }
+}
+
+/** Thrown by a shard call that did not finish within its deadline. */
+export class ShardCallTimeoutError extends Error {
+  constructor(peer, op, ms) {
+    super(`peer ${peer}: shard ${op} did not finish within ${ms} ms`);
+    this.code = 'SHARD_TIMEOUT'; this.peer = peer; this.op = op; this.timeoutMs = ms;
+  }
+}
+
+const SELF = 'self';
+
 /**
  * Availability-probe proof: sha256(nonce || shard bytes). The prober picks a
  * fresh nonce per probe, so a responder cannot pre-compute or replay proofs —
@@ -53,6 +71,18 @@ export class StorageNode {
     // Peer writes (another node pushing a shard here over a direct stream) are OFF unless asked for: a node
     // that accepts bytes from any peer is a free disk for the mesh, so the operator opts in.
     this.acceptPeerPuts = options.acceptPeerPuts === true;
+    // WHO MAY WRITE HERE. With acceptPeerPuts on and no list, any peer may put (and unref its own refs). A list of
+    // libp2p peer ids narrows put/unref/list to those peers; the id is the one the connection authenticated
+    // (noise), never a claim inside the request. setWriters() changes it at runtime.
+    this.writers = Array.isArray(options.writers) ? new Set(options.writers.map(String)) : null;
+    // DEADLINES AND THE CIRCUIT BREAKER. Every outbound shard call (dial + request + reply) must finish within
+    // callTimeoutMs or it rejects with ShardCallTimeoutError. A call whose dial fails or misses its deadline marks
+    // the peer down for downForMs, and calls to a down peer reject at once with PeerDownError instead of waiting
+    // out another dial. A peer that answers — even with an error — is up.
+    this.callTimeoutMs = options.callTimeoutMs ?? 30000;
+    this.downForMs = options.downForMs ?? 10000;
+    this._down = new Map(); // peer -> { until, error }
+    this.opsServed = {}; // op -> count of inbound shard-protocol requests answered (metrics)
     // Where this node can fail together with others (a rack, a host, a region). Placement spreads an object's
     // shards across distinct domains. Defaults to unique-per-node, which is only true if each node is its own box.
     this.failureDomain = options.failureDomain || null;
@@ -97,6 +127,7 @@ export class StorageNode {
     let bytes = null;
     try {
       const req = await r.json();
+      this.opsServed[req.op] = (this.opsServed[req.op] || 0) + 1;
       if (req.op === 'get') {
         const shard = await this.getShard(req.shardId);
         reply = { ok: true, shardId: shard.shardId, index: shard.index, size: shard.data.length };
@@ -109,11 +140,18 @@ export class StorageNode {
       } else if (req.op === 'probe') {
         reply = { ok: true, ...(await this.respondToProbe(req)) };
       } else if (req.op === 'put') {
-        if (!this.acceptPeerPuts) throw new Error('this node does not accept shards from peers (acceptPeerPuts is off)');
+        this._assertWriter(info?.peer);
         const data = Buffer.from(await r.next());
         const meta = req.meta && typeof req.meta === 'object' ? req.meta : {};
-        const shardId = await this.storeShard({ ...meta, index: req.index, data });
+        const { ref: _r, refs: _rs, ...cleanMeta } = meta;
+        const shardId = await this.storeShard({ ...cleanMeta, index: req.index, data }, null, { writer: info?.peer, ref: req.ref });
         reply = { ok: true, shardId, from: info?.peer };
+      } else if (req.op === 'unref') {
+        this._assertWriter(info?.peer);
+        reply = { ok: true, ...(await this.unrefLocal(req.shardId, { writer: info?.peer, ref: req.ref })) };
+      } else if (req.op === 'list') {
+        this._assertWriter(info?.peer);
+        reply = { ok: true, ...this.listLocal({ writer: info?.peer, ref: req.ref, after: req.after, limit: req.limit }) };
       } else {
         throw new Error(`unknown op ${req.op}`);
       }
@@ -125,17 +163,79 @@ export class StorageNode {
     await stream.close();
   }
 
-  async _shardCall(peer, req, payload = null, { allowRelay = true, signal } = {}) {
+  _assertWriter(peer) {
+    if (!this.acceptPeerPuts) throw new Error('this node does not accept shards from peers (acceptPeerPuts is off)');
+    if (this.writers && !this.writers.has(String(peer))) throw new Error(`peer ${peer} is not an allowed writer on this node`);
+  }
+
+  /** Replace the writer allowlist (an array of peer ids), or pass null to admit any peer when acceptPeerPuts is on. */
+  setWriters(list) { this.writers = Array.isArray(list) ? new Set(list.map(String)) : null; }
+
+  /** Is `peer` currently marked down by the circuit breaker? Returns { until, error } or null. */
+  peerDown(peer) {
+    const d = this._down.get(String(peer));
+    if (!d) return null;
+    if (d.until <= Date.now()) { this._down.delete(String(peer)); return null; }
+    return d;
+  }
+
+  /** Every peer the circuit breaker currently holds down: [{ peer, until, error }]. */
+  downPeers() {
+    return [...this._down.keys()].map((p) => ({ peer: p, ...this.peerDown(p) })).filter((d) => d.until);
+  }
+
+  /** Forget a peer's down mark (e.g. after the caller learns it reconnected). */
+  markPeerUp(peer) { this._down.delete(String(peer)); }
+
+  async _shardCall(peer, req, payload = null, { allowRelay = true, signal, timeoutMs } = {}) {
     if (!this.xn || typeof this.xn.openStream !== 'function') throw new Error('no network attached');
-    const { stream, relayed } = await this.xn.openStream(peer, this.shardProtocol, { allowRelay, signal });
-    await writeJSON(stream, req);
-    if (payload) await writeFrame(stream, payload);
-    await stream.close();
-    const r = frameReader(stream);
-    const reply = await r.json();
-    if (!reply.ok) throw new Error(`peer ${peer}: ${reply.error}`);
-    const data = req.op === 'get' ? Buffer.from(await r.next()) : null;
-    return { reply, data, relayed };
+    const key = String(peer);
+    const down = this.peerDown(key);
+    if (down) throw new PeerDownError(key, down.until);
+    const ms = timeoutMs ?? this.callTimeoutMs;
+    const ac = new AbortController();
+    const onOuter = () => ac.abort(signal.reason);
+    if (signal) { if (signal.aborted) ac.abort(signal.reason); else signal.addEventListener('abort', onOuter, { once: true }); }
+    let stream = null;
+    let answered = false;
+    let timer;
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        const err = new ShardCallTimeoutError(key, req.op, ms);
+        ac.abort(err);
+        try { stream?.abort?.(err); } catch {}
+        reject(err);
+      }, ms);
+    });
+    const work = (async () => {
+      const opened = await this.xn.openStream(peer, this.shardProtocol, { allowRelay, signal: ac.signal });
+      stream = opened.stream;
+      await writeJSON(stream, req);
+      if (payload) await writeFrame(stream, payload);
+      await stream.close();
+      const r = frameReader(stream);
+      const reply = await r.json();
+      answered = true;
+      if (!reply.ok) throw Object.assign(new Error(`peer ${peer}: ${reply.error}`), { code: 'PEER_REFUSED', peer: key });
+      const data = req.op === 'get' ? Buffer.from(await r.next()) : null;
+      return { reply, data, relayed: opened.relayed };
+    })();
+    work.catch(() => {});
+    try {
+      const out = await Promise.race([work, deadline]);
+      this._down.delete(key);
+      return out;
+    } catch (err) {
+      // A peer that answered is up, whatever it said. One that never answered (dial failed, deadline passed,
+      // stream died before the reply) is marked down so the next call fails fast instead of waiting again.
+      if (!answered && !(signal && signal.aborted && err === signal.reason)) {
+        this._down.set(key, { until: Date.now() + this.downForMs, error: err?.message || String(err) });
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onOuter);
+    }
   }
 
   /** Fetch a shard's bytes from a named peer over a direct stream. Verifies the bytes hash to `shardId`. */
@@ -145,13 +245,34 @@ export class StorageNode {
     return { shardId, index: reply.index, data, relayed };
   }
 
-  /** Store a shard on a named peer (it must run with acceptPeerPuts). Returns the shardId the peer computed. */
-  async pushShard(peer, shard, opts) {
+  /**
+   * Store a shard on a named peer (it must run with acceptPeerPuts, and list this node if it keeps a writer list).
+   * `opts.ref` names what holds the shard there (e.g. an object or lineage id); the peer keeps the bytes while any
+   * ref remains, and only the writer that added a ref can drop it (unrefShard). Returns the shardId the peer computed.
+   */
+  async pushShard(peer, shard, opts = {}) {
     const { data, index, ...meta } = shard;
+    const { ref, ...callOpts } = opts || {};
     const expect = this._hashShard({ index, data });
-    const { reply, relayed } = await this._shardCall(peer, { op: 'put', index, meta }, data, opts);
+    const { reply, relayed } = await this._shardCall(peer, { op: 'put', index, meta, ...(ref != null ? { ref: String(ref) } : {}) }, data, callOpts);
     if (reply.shardId !== expect) throw new Error(`integrity: peer ${peer} stored ${reply.shardId}, expected ${expect}`);
     return { shardId: reply.shardId, relayed };
+  }
+
+  /**
+   * Drop this node's ref on a shard held by a named peer. With `opts.ref` only that ref goes; without it every ref
+   * this node holds on the shard goes. The peer deletes the bytes when no ref from any writer remains.
+   * Returns { shardId, deleted, refs } — `refs` is how many refs (all writers) still hold the shard.
+   */
+  async unrefShard(peer, shardId, opts = {}) {
+    const { ref, ...callOpts } = opts || {};
+    return (await this._shardCall(peer, { op: 'unref', shardId, ...(ref != null ? { ref: String(ref) } : {}) }, null, callOpts)).reply;
+  }
+
+  /** List the shards a named peer holds for this node (optionally only under `ref`), paged: { shards:[{shardId,size,refs}], next }. */
+  async listPeerShards(peer, { ref, after, limit, ...callOpts } = {}) {
+    const { reply } = await this._shardCall(peer, { op: 'list', ...(ref != null ? { ref: String(ref) } : {}), after, limit }, null, callOpts);
+    return { shards: reply.shards, next: reply.next ?? null };
   }
 
   /** A named peer's storage stats: { capacity, used, free, failureDomain, acceptPeerPuts, durable }. */
@@ -323,7 +444,7 @@ export class StorageNode {
     };
   }
 
-  async storeShard(shard, paymentTx = null) {
+  async storeShard(shard, paymentTx = null, { writer = SELF, ref = null } = {}) {
     await this._ensureInit();
 
     // "Stored" has to mean stored. Accepting bytes into a store that cannot keep them — and returning a
@@ -340,17 +461,32 @@ export class StorageNode {
       // In real system, would verify payment amount and finalization
     }
     
+    const shardId = this._hashShard(shard);
+    const w = String(writer ?? SELF);
+    const refName = ref == null ? '' : String(ref);
+
+    // THE SAME SHARD TWICE IS ONE SHARD. Its id is its content, so a second put (another generation that kept the
+    // chunk, a retry) adds a ref and nothing else: no second copy of the bytes, no second charge against capacity.
+    const have = this.shards.get(shardId);
+    if (have) {
+      const refs = have.refs || {};
+      const list = refs[w] || [];
+      if (!list.includes(refName)) {
+        have.refs = { ...refs, [w]: [...list, refName] };
+        await this._putMeta(have);
+      }
+      return shardId;
+    }
+
     if (this.used + shard.data.length > this.capacity) {
       throw new Error('Storage full');
     }
-    
-    const shardId = this._hashShard(shard);
-    
+
     // Metadata is persisted alongside the bytes so the shard set (and its
     // quota accounting) can be rebuilt on restart. `data` stays out of the
     // metadata record — it lives under the shard: key.
     const { data: _data, ...rest } = shard;
-    const meta = { ...rest, shardId, size: shard.data.length };
+    const meta = { ...rest, shardId, size: shard.data.length, refs: { [w]: [refName] } };
     if (this.db instanceof Map) {
       this.db.set(`shard:${shardId}`, shard.data);
     } else {
@@ -394,6 +530,63 @@ export class StorageNode {
     }
     
     return { ...shard, data };
+  }
+
+  async _putMeta(meta) {
+    if (!(this.db instanceof Map)) await this.db.put(`meta:${meta.shardId}`, Buffer.from(JSON.stringify(meta)));
+  }
+
+  /**
+   * Drop `writer`'s ref (or all of its refs when `ref` is undefined) on a shard held here; delete the bytes when no
+   * ref from any writer remains. A shard stored before refs existed has none recorded and is deleted by any allowed
+   * writer. Returns { shardId, deleted, refs } (refs = remaining ref count across writers). Unknown shard → deleted:false, refs:0.
+   */
+  async unrefLocal(shardId, { writer = SELF, ref } = {}) {
+    await this._ensureInit();
+    const have = this.shards.get(shardId);
+    if (!have) return { shardId, deleted: false, refs: 0, missing: true };
+    const w = String(writer ?? SELF);
+    const refs = { ...(have.refs || {}) };
+    if (have.refs) {
+      if (!refs[w]) {
+        const n = Object.values(refs).reduce((a, l) => a + l.length, 0);
+        return { shardId, deleted: false, refs: n };
+      }
+      if (ref === undefined || ref === null) delete refs[w];
+      else {
+        const left = refs[w].filter((x) => x !== String(ref));
+        if (left.length) refs[w] = left; else delete refs[w];
+      }
+    }
+    const remaining = Object.values(refs).reduce((a, l) => a + l.length, 0);
+    if (have.refs && remaining > 0) {
+      have.refs = refs;
+      await this._putMeta(have);
+      return { shardId, deleted: false, refs: remaining };
+    }
+    await this.deleteShard(shardId);
+    return { shardId, deleted: true, refs: 0 };
+  }
+
+  /**
+   * The shards `writer` holds a ref on here (all shards when writer is null), optionally under one `ref`, sorted by
+   * id and paged by `after`/`limit` (max 5000). Returns { shards: [{ shardId, size, refs }], next }.
+   */
+  listLocal({ writer = SELF, ref, after, limit = 1000 } = {}) {
+    const w = writer == null ? null : String(writer);
+    const lim = Math.max(1, Math.min(5000, Number(limit) || 1000));
+    const ids = [...this.shards.keys()].sort().filter((id) => !after || id > after);
+    const out = [];
+    let next = null;
+    for (const id of ids) {
+      const m = this.shards.get(id);
+      const mine = w == null ? Object.values(m.refs || {}).flat() : (m.refs?.[w] || []);
+      if (w != null && !mine.length) continue;
+      if (ref != null && !mine.includes(String(ref))) continue;
+      if (out.length >= lim) { next = out[out.length - 1].shardId; break; }
+      out.push({ shardId: id, size: m.size, refs: mine });
+    }
+    return { shards: out, next };
   }
 
   async deleteShard(shardId) {

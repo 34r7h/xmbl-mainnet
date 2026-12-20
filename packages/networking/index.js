@@ -1,5 +1,5 @@
 // xmbl networking module
-export { XNNode } from './src/node.js';
+export { XNNode, dialTimeouts } from './src/node.js';
 export { PeerDiscovery } from './src/discovery.js';
 export { MessageRouter } from './src/routing.js';
 export { PubSubManager } from './src/pubsub.js';

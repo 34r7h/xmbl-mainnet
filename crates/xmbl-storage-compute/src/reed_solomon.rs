@@ -67,11 +67,28 @@ fn mul_add(dst: &mut [u8], src: &[u8], c: u8) {
 /// Errors, worded as the JS throws them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RsError {
-    InvalidParams { k: usize, m: usize },
-    ShardCount { expected: usize },
-    ShardSize { index: usize, size: usize, expected: usize },
-    Unrecoverable { present: usize, n: usize, k: usize },
-    LengthRange { length: usize, k: usize, shard_size: usize },
+    InvalidParams {
+        k: usize,
+        m: usize,
+    },
+    ShardCount {
+        expected: usize,
+    },
+    ShardSize {
+        index: usize,
+        size: usize,
+        expected: usize,
+    },
+    Unrecoverable {
+        present: usize,
+        n: usize,
+        k: usize,
+    },
+    LengthRange {
+        length: usize,
+        k: usize,
+        shard_size: usize,
+    },
     Singular,
 }
 
@@ -110,9 +127,17 @@ pub struct ReedSolomon {
 
 fn invert(mut a: Vec<Vec<u8>>) -> Result<Vec<Vec<u8>>, RsError> {
     let n = a.len();
-    let mut inv: Vec<Vec<u8>> = (0..n).map(|i| { let mut r = vec![0u8; n]; r[i] = 1; r }).collect();
+    let mut inv: Vec<Vec<u8>> = (0..n)
+        .map(|i| {
+            let mut r = vec![0u8; n];
+            r[i] = 1;
+            r
+        })
+        .collect();
     for col in 0..n {
-        let piv = (col..n).find(|&p| a[p][col] != 0).ok_or(RsError::Singular)?;
+        let piv = (col..n)
+            .find(|&p| a[p][col] != 0)
+            .ok_or(RsError::Singular)?;
         a.swap(piv, col);
         inv.swap(piv, col);
         let s = gf_inv(a[col][col]);
@@ -145,7 +170,9 @@ impl ReedSolomon {
         if k < 1 || k + m > 255 {
             return Err(RsError::InvalidParams { k, m });
         }
-        let parity = (0..m).map(|i| (0..k).map(|j| gf_inv(((k + i) ^ j) as u8)).collect()).collect();
+        let parity = (0..m)
+            .map(|i| (0..k).map(|j| gf_inv(((k + i) ^ j) as u8)).collect())
+            .collect();
         Ok(ReedSolomon { k, m, parity })
     }
 
@@ -177,14 +204,20 @@ impl ReedSolomon {
                 s
             })
             .collect();
-        for i in 0..m {
+        for row in self.parity.iter().take(m) {
             let mut p = vec![0u8; shard_size];
-            for j in 0..k {
-                mul_add(&mut p, &shards[j], self.parity[i][j]);
+            for (s, &c) in shards.iter().take(k).zip(row) {
+                mul_add(&mut p, s, c);
             }
             shards.push(p);
         }
-        Encoded { k, m, length, shard_size, shards }
+        Encoded {
+            k,
+            m,
+            length,
+            shard_size,
+            shards,
+        }
     }
 
     fn survey(&self, shards: &[Option<Vec<u8>>]) -> Result<(Vec<usize>, usize), RsError> {
@@ -197,21 +230,38 @@ impl ReedSolomon {
             let Some(s) = s else { continue };
             match size {
                 None => size = Some(s.len()),
-                Some(e) if e != s.len() => return Err(RsError::ShardSize { index: i, size: s.len(), expected: e }),
+                Some(e) if e != s.len() => {
+                    return Err(RsError::ShardSize {
+                        index: i,
+                        size: s.len(),
+                        expected: e,
+                    })
+                }
                 _ => {}
             }
             present.push(i);
         }
         if present.len() < self.k {
-            return Err(RsError::Unrecoverable { present: present.len(), n: self.n(), k: self.k });
+            return Err(RsError::Unrecoverable {
+                present: present.len(),
+                n: self.n(),
+                k: self.k,
+            });
         }
         Ok((present, size.unwrap_or(0)))
     }
 
-    fn data_shards(&self, shards: &[Option<Vec<u8>>], present: &[usize], shard_size: usize) -> Result<Vec<Vec<u8>>, RsError> {
+    fn data_shards(
+        &self,
+        shards: &[Option<Vec<u8>>],
+        present: &[usize],
+        shard_size: usize,
+    ) -> Result<Vec<Vec<u8>>, RsError> {
         let k = self.k;
         let missing: Vec<usize> = (0..k).filter(|&j| shards[j].is_none()).collect();
-        let mut data: Vec<Vec<u8>> = (0..k).map(|j| shards[j].clone().unwrap_or_default()).collect();
+        let mut data: Vec<Vec<u8>> = (0..k)
+            .map(|j| shards[j].clone().unwrap_or_default())
+            .collect();
         if missing.is_empty() {
             return Ok(data);
         }
@@ -231,7 +281,11 @@ impl ReedSolomon {
     pub fn decode(&self, shards: &[Option<Vec<u8>>], length: usize) -> Result<Vec<u8>, RsError> {
         let (present, shard_size) = self.survey(shards)?;
         if length > self.k * shard_size {
-            return Err(RsError::LengthRange { length, k: self.k, shard_size });
+            return Err(RsError::LengthRange {
+                length,
+                k: self.k,
+                shard_size,
+            });
         }
         let data = self.data_shards(shards, &present, shard_size)?;
         let mut out = Vec::with_capacity(length);
@@ -256,8 +310,8 @@ impl ReedSolomon {
                 continue;
             }
             let mut p = vec![0u8; shard_size];
-            for j in 0..self.k {
-                mul_add(&mut p, &data[j], self.parity[i][j]);
+            for (d, &c) in data.iter().take(self.k).zip(&self.parity[i]) {
+                mul_add(&mut p, d, c);
             }
             out.push(p);
         }

@@ -1,0 +1,1953 @@
+{
+ "scenarios": [
+  {
+   "name": "refs",
+   "opts": {
+    "capacity": 1000,
+    "acceptPeerPuts": true
+   },
+   "ops": [
+    {
+     "op": "store",
+     "index": 0,
+     "data": "a",
+     "size": 100
+    },
+    {
+     "op": "store",
+     "index": 0,
+     "data": "a",
+     "size": 100
+    },
+    {
+     "op": "store",
+     "index": 0,
+     "data": "a",
+     "size": 100,
+     "writer": "peerA",
+     "ref": "gen1"
+    },
+    {
+     "op": "store",
+     "index": 0,
+     "data": "a",
+     "size": 100,
+     "writer": "peerA",
+     "ref": "gen2"
+    },
+    {
+     "op": "store",
+     "index": 0,
+     "data": "a",
+     "size": 100,
+     "writer": "peerA",
+     "ref": "gen1"
+    },
+    {
+     "op": "store",
+     "index": 0,
+     "data": "a",
+     "size": 100,
+     "writer": "10",
+     "ref": null
+    },
+    {
+     "op": "store",
+     "index": 0,
+     "data": "a",
+     "size": 100,
+     "writer": "7",
+     "ref": "x"
+    },
+    {
+     "op": "store",
+     "index": 1,
+     "data": "b",
+     "size": 200,
+     "writer": "peerB",
+     "ref": "gen1"
+    },
+    {
+     "op": "store",
+     "index": 2,
+     "data": "c",
+     "size": 300,
+     "writer": "peerA",
+     "ref": "gen2"
+    },
+    {
+     "op": "list"
+    },
+    {
+     "op": "list",
+     "writer": null
+    },
+    {
+     "op": "list",
+     "writer": "peerA"
+    },
+    {
+     "op": "list",
+     "writer": "peerA",
+     "ref": "gen1"
+    },
+    {
+     "op": "list",
+     "writer": "peerA",
+     "ref": "nope"
+    },
+    {
+     "op": "list",
+     "writer": null,
+     "ref": "gen1"
+    },
+    {
+     "op": "list",
+     "writer": "7"
+    },
+    {
+     "op": "store",
+     "index": 3,
+     "data": "d",
+     "size": 500
+    },
+    {
+     "op": "store",
+     "index": 3,
+     "data": "d",
+     "size": 400
+    },
+    {
+     "op": "unref",
+     "id": "444f7cc86e94e1ffd76cf3b33be06e76d6a733e7a22390d0a25b9a23936f0103",
+     "writer": "peerZ"
+    },
+    {
+     "op": "unref",
+     "id": "444f7cc86e94e1ffd76cf3b33be06e76d6a733e7a22390d0a25b9a23936f0103",
+     "writer": "peerA",
+     "ref": "gen1"
+    },
+    {
+     "op": "unref",
+     "id": "444f7cc86e94e1ffd76cf3b33be06e76d6a733e7a22390d0a25b9a23936f0103",
+     "writer": "peerA",
+     "ref": "nope"
+    },
+    {
+     "op": "unref",
+     "id": "444f7cc86e94e1ffd76cf3b33be06e76d6a733e7a22390d0a25b9a23936f0103",
+     "writer": "peerA"
+    },
+    {
+     "op": "unref",
+     "id": "444f7cc86e94e1ffd76cf3b33be06e76d6a733e7a22390d0a25b9a23936f0103"
+    },
+    {
+     "op": "unref",
+     "id": "444f7cc86e94e1ffd76cf3b33be06e76d6a733e7a22390d0a25b9a23936f0103",
+     "writer": "10",
+     "ref": ""
+    },
+    {
+     "op": "list",
+     "writer": null
+    },
+    {
+     "op": "unref",
+     "id": "444f7cc86e94e1ffd76cf3b33be06e76d6a733e7a22390d0a25b9a23936f0103",
+     "writer": "7",
+     "ref": "x"
+    },
+    {
+     "op": "unref",
+     "id": "444f7cc86e94e1ffd76cf3b33be06e76d6a733e7a22390d0a25b9a23936f0103",
+     "writer": "7",
+     "ref": "x"
+    },
+    {
+     "op": "unref",
+     "id": "93d6a739623809dd0ab1f14f124ecdfbc2781f8dce9e9b9848b43add29595ba4",
+     "writer": "peerB",
+     "ref": null
+    },
+    {
+     "op": "unref",
+     "id": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    },
+    {
+     "op": "store",
+     "index": 0,
+     "data": "a",
+     "size": 100,
+     "writer": "peerQ",
+     "ref": "r"
+    },
+    {
+     "op": "list",
+     "writer": null
+    }
+   ],
+   "steps": [
+    {
+     "ok": "444f7cc86e94e1ffd76cf3b33be06e76d6a733e7a22390d0a25b9a23936f0103",
+     "used": 100,
+     "held": 1
+    },
+    {
+     "ok": "444f7cc86e94e1ffd76cf3b33be06e76d6a733e7a22390d0a25b9a23936f0103",
+     "used": 100,
+     "held": 1
+    },
+    {
+     "ok": "444f7cc86e94e1ffd76cf3b33be06e76d6a733e7a22390d0a25b9a23936f0103",
+     "used": 100,
+     "held": 1
+    },
+    {
+     "ok": "444f7cc86e94e1ffd76cf3b33be06e76d6a733e7a22390d0a25b9a23936f0103",
+     "used": 100,
+     "held": 1
+    },
+    {
+     "ok": "444f7cc86e94e1ffd76cf3b33be06e76d6a733e7a22390d0a25b9a23936f0103",
+     "used": 100,
+     "held": 1
+    },
+    {
+     "ok": "444f7cc86e94e1ffd76cf3b33be06e76d6a733e7a22390d0a25b9a23936f0103",
+     "used": 100,
+     "held": 1
+    },
+    {
+     "ok": "444f7cc86e94e1ffd76cf3b33be06e76d6a733e7a22390d0a25b9a23936f0103",
+     "used": 100,
+     "held": 1
+    },
+    {
+     "ok": "93d6a739623809dd0ab1f14f124ecdfbc2781f8dce9e9b9848b43add29595ba4",
+     "used": 300,
+     "held": 2
+    },
+    {
+     "ok": "1076de981a1c7e522ce741bb3da2ea0527a333011cab45849bb15086fe420d2d",
+     "used": 600,
+     "held": 3
+    },
+    {
+     "ok": {
+      "shards": [
+       {
+        "shardId": "444f7cc86e94e1ffd76cf3b33be06e76d6a733e7a22390d0a25b9a23936f0103",
+        "size": 100,
+        "refs": [
+         ""
+        ]
+       }
+      ],
+      "next": null
+     },
+     "used": 600,
+     "held": 3
+    },
+    {
+     "ok": {
+      "shards": [
+       {
+        "shardId": "1076de981a1c7e522ce741bb3da2ea0527a333011cab45849bb15086fe420d2d",
+        "size": 300,
+        "refs": [
+         "gen2"
+        ]
+       },
+       {
+        "shardId": "444f7cc86e94e1ffd76cf3b33be06e76d6a733e7a22390d0a25b9a23936f0103",
+        "size": 100,
+        "refs": [
+         "x",
+         "",
+         "",
+         "gen1",
+         "gen2"
+        ]
+       },
+       {
+        "shardId": "93d6a739623809dd0ab1f14f124ecdfbc2781f8dce9e9b9848b43add29595ba4",
+        "size": 200,
+        "refs": [
+         "gen1"
+        ]
+       }
+      ],
+      "next": null
+     },
+     "used": 600,
+     "held": 3
+    },
+    {
+     "ok": {
+      "shards": [
+       {
+        "shardId": "1076de981a1c7e522ce741bb3da2ea0527a333011cab45849bb15086fe420d2d",
+        "size": 300,
+        "refs": [
+         "gen2"
+        ]
+       },
+       {
+        "shardId": "444f7cc86e94e1ffd76cf3b33be06e76d6a733e7a22390d0a25b9a23936f0103",
+        "size": 100,
+        "refs": [
+         "gen1",
+         "gen2"
+        ]
+       }
+      ],
+      "next": null
+     },
+     "used": 600,
+     "held": 3
+    },
+    {
+     "ok": {
+      "shards": [
+       {
+        "shardId": "444f7cc86e94e1ffd76cf3b33be06e76d6a733e7a22390d0a25b9a23936f0103",
+        "size": 100,
+        "refs": [
+         "gen1",
+         "gen2"
+        ]
+       }
+      ],
+      "next": null
+     },
+     "used": 600,
+     "held": 3
+    },
+    {
+     "ok": {
+      "shards": [],
+      "next": null
+     },
+     "used": 600,
+     "held": 3
+    },
+    {
+     "ok": {
+      "shards": [
+       {
+        "shardId": "444f7cc86e94e1ffd76cf3b33be06e76d6a733e7a22390d0a25b9a23936f0103",
+        "size": 100,
+        "refs": [
+         "x",
+         "",
+         "",
+         "gen1",
+         "gen2"
+        ]
+       },
+       {
+        "shardId": "93d6a739623809dd0ab1f14f124ecdfbc2781f8dce9e9b9848b43add29595ba4",
+        "size": 200,
+        "refs": [
+         "gen1"
+        ]
+       }
+      ],
+      "next": null
+     },
+     "used": 600,
+     "held": 3
+    },
+    {
+     "ok": {
+      "shards": [
+       {
+        "shardId": "444f7cc86e94e1ffd76cf3b33be06e76d6a733e7a22390d0a25b9a23936f0103",
+        "size": 100,
+        "refs": [
+         "x"
+        ]
+       }
+      ],
+      "next": null
+     },
+     "used": 600,
+     "held": 3
+    },
+    {
+     "err": "Storage full",
+     "used": 600,
+     "held": 3
+    },
+    {
+     "ok": "05933a8704e43bc78683804f833f9023d5ed5793dea7f88974845ef823e2ba4f",
+     "used": 1000,
+     "held": 4
+    },
+    {
+     "ok": {
+      "shardId": "444f7cc86e94e1ffd76cf3b33be06e76d6a733e7a22390d0a25b9a23936f0103",
+      "deleted": false,
+      "refs": 5
+     },
+     "used": 1000,
+     "held": 4
+    },
+    {
+     "ok": {
+      "shardId": "444f7cc86e94e1ffd76cf3b33be06e76d6a733e7a22390d0a25b9a23936f0103",
+      "deleted": false,
+      "refs": 4
+     },
+     "used": 1000,
+     "held": 4
+    },
+    {
+     "ok": {
+      "shardId": "444f7cc86e94e1ffd76cf3b33be06e76d6a733e7a22390d0a25b9a23936f0103",
+      "deleted": false,
+      "refs": 4
+     },
+     "used": 1000,
+     "held": 4
+    },
+    {
+     "ok": {
+      "shardId": "444f7cc86e94e1ffd76cf3b33be06e76d6a733e7a22390d0a25b9a23936f0103",
+      "deleted": false,
+      "refs": 3
+     },
+     "used": 1000,
+     "held": 4
+    },
+    {
+     "ok": {
+      "shardId": "444f7cc86e94e1ffd76cf3b33be06e76d6a733e7a22390d0a25b9a23936f0103",
+      "deleted": false,
+      "refs": 2
+     },
+     "used": 1000,
+     "held": 4
+    },
+    {
+     "ok": {
+      "shardId": "444f7cc86e94e1ffd76cf3b33be06e76d6a733e7a22390d0a25b9a23936f0103",
+      "deleted": false,
+      "refs": 1
+     },
+     "used": 1000,
+     "held": 4
+    },
+    {
+     "ok": {
+      "shards": [
+       {
+        "shardId": "05933a8704e43bc78683804f833f9023d5ed5793dea7f88974845ef823e2ba4f",
+        "size": 400,
+        "refs": [
+         ""
+        ]
+       },
+       {
+        "shardId": "1076de981a1c7e522ce741bb3da2ea0527a333011cab45849bb15086fe420d2d",
+        "size": 300,
+        "refs": [
+         "gen2"
+        ]
+       },
+       {
+        "shardId": "444f7cc86e94e1ffd76cf3b33be06e76d6a733e7a22390d0a25b9a23936f0103",
+        "size": 100,
+        "refs": [
+         "x"
+        ]
+       },
+       {
+        "shardId": "93d6a739623809dd0ab1f14f124ecdfbc2781f8dce9e9b9848b43add29595ba4",
+        "size": 200,
+        "refs": [
+         "gen1"
+        ]
+       }
+      ],
+      "next": null
+     },
+     "used": 1000,
+     "held": 4
+    },
+    {
+     "ok": {
+      "shardId": "444f7cc86e94e1ffd76cf3b33be06e76d6a733e7a22390d0a25b9a23936f0103",
+      "deleted": true,
+      "refs": 0
+     },
+     "used": 900,
+     "held": 3
+    },
+    {
+     "ok": {
+      "shardId": "444f7cc86e94e1ffd76cf3b33be06e76d6a733e7a22390d0a25b9a23936f0103",
+      "deleted": false,
+      "refs": 0,
+      "missing": true
+     },
+     "used": 900,
+     "held": 3
+    },
+    {
+     "ok": {
+      "shardId": "93d6a739623809dd0ab1f14f124ecdfbc2781f8dce9e9b9848b43add29595ba4",
+      "deleted": true,
+      "refs": 0
+     },
+     "used": 700,
+     "held": 2
+    },
+    {
+     "ok": {
+      "shardId": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "deleted": false,
+      "refs": 0,
+      "missing": true
+     },
+     "used": 700,
+     "held": 2
+    },
+    {
+     "ok": "444f7cc86e94e1ffd76cf3b33be06e76d6a733e7a22390d0a25b9a23936f0103",
+     "used": 800,
+     "held": 3
+    },
+    {
+     "ok": {
+      "shards": [
+       {
+        "shardId": "05933a8704e43bc78683804f833f9023d5ed5793dea7f88974845ef823e2ba4f",
+        "size": 400,
+        "refs": [
+         ""
+        ]
+       },
+       {
+        "shardId": "1076de981a1c7e522ce741bb3da2ea0527a333011cab45849bb15086fe420d2d",
+        "size": 300,
+        "refs": [
+         "gen2"
+        ]
+       },
+       {
+        "shardId": "444f7cc86e94e1ffd76cf3b33be06e76d6a733e7a22390d0a25b9a23936f0103",
+        "size": 100,
+        "refs": [
+         "r"
+        ]
+       }
+      ],
+      "next": null
+     },
+     "used": 800,
+     "held": 3
+    }
+   ]
+  },
+  {
+   "name": "legacy",
+   "opts": {
+    "capacity": 5000
+   },
+   "ops": [
+    {
+     "op": "legacy",
+     "index": 9,
+     "data": "old",
+     "size": 50
+    },
+    {
+     "op": "list",
+     "writer": null
+    },
+    {
+     "op": "list"
+    },
+    {
+     "op": "unref",
+     "id": "567871a8e344a5e9dd6ded309c8f02df397606371d2aa15eb2350bada40a521f",
+     "writer": "anyone"
+    },
+    {
+     "op": "legacy",
+     "index": 9,
+     "data": "old",
+     "size": 50
+    },
+    {
+     "op": "store",
+     "index": 9,
+     "data": "old",
+     "size": 50,
+     "writer": "p",
+     "ref": "g"
+    },
+    {
+     "op": "list",
+     "writer": null
+    },
+    {
+     "op": "unref",
+     "id": "567871a8e344a5e9dd6ded309c8f02df397606371d2aa15eb2350bada40a521f",
+     "writer": "q"
+    },
+    {
+     "op": "unref",
+     "id": "567871a8e344a5e9dd6ded309c8f02df397606371d2aa15eb2350bada40a521f",
+     "writer": "p",
+     "ref": "g"
+    }
+   ],
+   "steps": [
+    {
+     "ok": "567871a8e344a5e9dd6ded309c8f02df397606371d2aa15eb2350bada40a521f",
+     "used": 50,
+     "held": 1
+    },
+    {
+     "ok": {
+      "shards": [
+       {
+        "shardId": "567871a8e344a5e9dd6ded309c8f02df397606371d2aa15eb2350bada40a521f",
+        "size": 50,
+        "refs": []
+       }
+      ],
+      "next": null
+     },
+     "used": 50,
+     "held": 1
+    },
+    {
+     "ok": {
+      "shards": [],
+      "next": null
+     },
+     "used": 50,
+     "held": 1
+    },
+    {
+     "ok": {
+      "shardId": "567871a8e344a5e9dd6ded309c8f02df397606371d2aa15eb2350bada40a521f",
+      "deleted": true,
+      "refs": 0
+     },
+     "used": 0,
+     "held": 0
+    },
+    {
+     "ok": "567871a8e344a5e9dd6ded309c8f02df397606371d2aa15eb2350bada40a521f",
+     "used": 50,
+     "held": 1
+    },
+    {
+     "ok": "567871a8e344a5e9dd6ded309c8f02df397606371d2aa15eb2350bada40a521f",
+     "used": 50,
+     "held": 1
+    },
+    {
+     "ok": {
+      "shards": [
+       {
+        "shardId": "567871a8e344a5e9dd6ded309c8f02df397606371d2aa15eb2350bada40a521f",
+        "size": 50,
+        "refs": [
+         "g"
+        ]
+       }
+      ],
+      "next": null
+     },
+     "used": 50,
+     "held": 1
+    },
+    {
+     "ok": {
+      "shardId": "567871a8e344a5e9dd6ded309c8f02df397606371d2aa15eb2350bada40a521f",
+      "deleted": false,
+      "refs": 1
+     },
+     "used": 50,
+     "held": 1
+    },
+    {
+     "ok": {
+      "shardId": "567871a8e344a5e9dd6ded309c8f02df397606371d2aa15eb2350bada40a521f",
+      "deleted": true,
+      "refs": 0
+     },
+     "used": 0,
+     "held": 0
+    }
+   ]
+  },
+  {
+   "name": "paging",
+   "opts": {
+    "capacity": 100000
+   },
+   "ops": [
+    {
+     "op": "store",
+     "index": 0,
+     "data": "m0",
+     "size": 10,
+     "writer": "v",
+     "ref": "even"
+    },
+    {
+     "op": "store",
+     "index": 1,
+     "data": "m1",
+     "size": 10,
+     "writer": "w",
+     "ref": "odd"
+    },
+    {
+     "op": "store",
+     "index": 2,
+     "data": "m2",
+     "size": 10,
+     "writer": "w",
+     "ref": "even"
+    },
+    {
+     "op": "store",
+     "index": 3,
+     "data": "m3",
+     "size": 10,
+     "writer": "v",
+     "ref": "odd"
+    },
+    {
+     "op": "store",
+     "index": 4,
+     "data": "m4",
+     "size": 10,
+     "writer": "w",
+     "ref": "even"
+    },
+    {
+     "op": "store",
+     "index": 5,
+     "data": "m5",
+     "size": 10,
+     "writer": "w",
+     "ref": "odd"
+    },
+    {
+     "op": "store",
+     "index": 6,
+     "data": "m6",
+     "size": 10,
+     "writer": "v",
+     "ref": "even"
+    },
+    {
+     "op": "store",
+     "index": 7,
+     "data": "m7",
+     "size": 10,
+     "writer": "w",
+     "ref": "odd"
+    },
+    {
+     "op": "store",
+     "index": 8,
+     "data": "m8",
+     "size": 10,
+     "writer": "w",
+     "ref": "even"
+    },
+    {
+     "op": "store",
+     "index": 9,
+     "data": "m9",
+     "size": 10,
+     "writer": "v",
+     "ref": "odd"
+    },
+    {
+     "op": "store",
+     "index": 10,
+     "data": "m10",
+     "size": 10,
+     "writer": "w",
+     "ref": "even"
+    },
+    {
+     "op": "store",
+     "index": 11,
+     "data": "m11",
+     "size": 10,
+     "writer": "w",
+     "ref": "odd"
+    },
+    {
+     "op": "list",
+     "writer": null,
+     "limit": 5
+    },
+    {
+     "op": "list",
+     "writer": "w",
+     "limit": 3
+    },
+    {
+     "op": "list",
+     "writer": "w",
+     "limit": 2.5
+    },
+    {
+     "op": "list",
+     "writer": null,
+     "limit": 0
+    },
+    {
+     "op": "list",
+     "writer": null,
+     "limit": -4
+    },
+    {
+     "op": "list",
+     "writer": null,
+     "limit": 0.3
+    },
+    {
+     "op": "list",
+     "writer": null,
+     "limit": "x"
+    },
+    {
+     "op": "list",
+     "writer": null,
+     "limit": "4"
+    },
+    {
+     "op": "list",
+     "writer": null,
+     "limit": 9999
+    },
+    {
+     "op": "list",
+     "writer": "w",
+     "ref": "odd",
+     "limit": 2
+    },
+    {
+     "op": "list",
+     "writer": null,
+     "after": ""
+    },
+    {
+     "op": "list",
+     "writer": null,
+     "after": "8",
+     "limit": 4
+    },
+    {
+     "op": "list",
+     "writer": null,
+     "after": "ffff"
+    },
+    {
+     "op": "list",
+     "writer": "v",
+     "after": "0",
+     "limit": 1
+    }
+   ],
+   "steps": [
+    {
+     "ok": "cca8c74791b6df4162704fcefdfebe9ed4280bacdabd5a56a9112a3586d9935a",
+     "used": 10,
+     "held": 1
+    },
+    {
+     "ok": "91bcd97d6070fd3cb6c81a2e00d4e7c6123cb4e96a20ee789bdf3cd3a109bc73",
+     "used": 20,
+     "held": 2
+    },
+    {
+     "ok": "8005bdc98fc674a9b2b7bd54a5288339786fb124673982b85b3f8675e8895b3a",
+     "used": 30,
+     "held": 3
+    },
+    {
+     "ok": "e048989cad2a9c97a36bc69ebba635f78a71217ca663208d80ba2741169c0a53",
+     "used": 40,
+     "held": 4
+    },
+    {
+     "ok": "14dc1852d6348d5c71b00f962678bc865ffe5821b820a45c999f37e0a5b80190",
+     "used": 50,
+     "held": 5
+    },
+    {
+     "ok": "862c51a4cd8f1fd4a246fb1585a720ce92e52762afb141aa860cf94226377190",
+     "used": 60,
+     "held": 6
+    },
+    {
+     "ok": "ae0f0914ec58c7a4b81a4eb18aec07c7309d26d7741ee046c79bd5ac2f211d4a",
+     "used": 70,
+     "held": 7
+    },
+    {
+     "ok": "a314ac715067b57e33407d5053f5dce12db4082061fc189faffbc6e8d06dce8d",
+     "used": 80,
+     "held": 8
+    },
+    {
+     "ok": "f856f7608060b159cf76ae1c7d34fc6422caa14a7582f9d95898d22272205b1a",
+     "used": 90,
+     "held": 9
+    },
+    {
+     "ok": "f8a68bf7135609c991543016e25d7c34409cd853f5ec109691f2698e0b469f35",
+     "used": 100,
+     "held": 10
+    },
+    {
+     "ok": "895fe46ad2321963289257e8a4fbdfbb6a9edaa51e7c8d72dc20c2b3464bb491",
+     "used": 110,
+     "held": 11
+    },
+    {
+     "ok": "4ba1a0ef1c3fe3bf14d8d5540106b1c26c011f4d36e1e0df2a5f3f517eafe49d",
+     "used": 120,
+     "held": 12
+    },
+    {
+     "ok": {
+      "shards": [
+       {
+        "shardId": "14dc1852d6348d5c71b00f962678bc865ffe5821b820a45c999f37e0a5b80190",
+        "size": 10,
+        "refs": [
+         "even"
+        ]
+       },
+       {
+        "shardId": "4ba1a0ef1c3fe3bf14d8d5540106b1c26c011f4d36e1e0df2a5f3f517eafe49d",
+        "size": 10,
+        "refs": [
+         "odd"
+        ]
+       },
+       {
+        "shardId": "8005bdc98fc674a9b2b7bd54a5288339786fb124673982b85b3f8675e8895b3a",
+        "size": 10,
+        "refs": [
+         "even"
+        ]
+       },
+       {
+        "shardId": "862c51a4cd8f1fd4a246fb1585a720ce92e52762afb141aa860cf94226377190",
+        "size": 10,
+        "refs": [
+         "odd"
+        ]
+       },
+       {
+        "shardId": "895fe46ad2321963289257e8a4fbdfbb6a9edaa51e7c8d72dc20c2b3464bb491",
+        "size": 10,
+        "refs": [
+         "even"
+        ]
+       }
+      ],
+      "next": "895fe46ad2321963289257e8a4fbdfbb6a9edaa51e7c8d72dc20c2b3464bb491"
+     },
+     "used": 120,
+     "held": 12
+    },
+    {
+     "ok": {
+      "shards": [
+       {
+        "shardId": "14dc1852d6348d5c71b00f962678bc865ffe5821b820a45c999f37e0a5b80190",
+        "size": 10,
+        "refs": [
+         "even"
+        ]
+       },
+       {
+        "shardId": "4ba1a0ef1c3fe3bf14d8d5540106b1c26c011f4d36e1e0df2a5f3f517eafe49d",
+        "size": 10,
+        "refs": [
+         "odd"
+        ]
+       },
+       {
+        "shardId": "8005bdc98fc674a9b2b7bd54a5288339786fb124673982b85b3f8675e8895b3a",
+        "size": 10,
+        "refs": [
+         "even"
+        ]
+       }
+      ],
+      "next": "8005bdc98fc674a9b2b7bd54a5288339786fb124673982b85b3f8675e8895b3a"
+     },
+     "used": 120,
+     "held": 12
+    },
+    {
+     "ok": {
+      "shards": [
+       {
+        "shardId": "14dc1852d6348d5c71b00f962678bc865ffe5821b820a45c999f37e0a5b80190",
+        "size": 10,
+        "refs": [
+         "even"
+        ]
+       },
+       {
+        "shardId": "4ba1a0ef1c3fe3bf14d8d5540106b1c26c011f4d36e1e0df2a5f3f517eafe49d",
+        "size": 10,
+        "refs": [
+         "odd"
+        ]
+       },
+       {
+        "shardId": "8005bdc98fc674a9b2b7bd54a5288339786fb124673982b85b3f8675e8895b3a",
+        "size": 10,
+        "refs": [
+         "even"
+        ]
+       }
+      ],
+      "next": "8005bdc98fc674a9b2b7bd54a5288339786fb124673982b85b3f8675e8895b3a"
+     },
+     "used": 120,
+     "held": 12
+    },
+    {
+     "ok": {
+      "shards": [
+       {
+        "shardId": "14dc1852d6348d5c71b00f962678bc865ffe5821b820a45c999f37e0a5b80190",
+        "size": 10,
+        "refs": [
+         "even"
+        ]
+       },
+       {
+        "shardId": "4ba1a0ef1c3fe3bf14d8d5540106b1c26c011f4d36e1e0df2a5f3f517eafe49d",
+        "size": 10,
+        "refs": [
+         "odd"
+        ]
+       },
+       {
+        "shardId": "8005bdc98fc674a9b2b7bd54a5288339786fb124673982b85b3f8675e8895b3a",
+        "size": 10,
+        "refs": [
+         "even"
+        ]
+       },
+       {
+        "shardId": "862c51a4cd8f1fd4a246fb1585a720ce92e52762afb141aa860cf94226377190",
+        "size": 10,
+        "refs": [
+         "odd"
+        ]
+       },
+       {
+        "shardId": "895fe46ad2321963289257e8a4fbdfbb6a9edaa51e7c8d72dc20c2b3464bb491",
+        "size": 10,
+        "refs": [
+         "even"
+        ]
+       },
+       {
+        "shardId": "91bcd97d6070fd3cb6c81a2e00d4e7c6123cb4e96a20ee789bdf3cd3a109bc73",
+        "size": 10,
+        "refs": [
+         "odd"
+        ]
+       },
+       {
+        "shardId": "a314ac715067b57e33407d5053f5dce12db4082061fc189faffbc6e8d06dce8d",
+        "size": 10,
+        "refs": [
+         "odd"
+        ]
+       },
+       {
+        "shardId": "ae0f0914ec58c7a4b81a4eb18aec07c7309d26d7741ee046c79bd5ac2f211d4a",
+        "size": 10,
+        "refs": [
+         "even"
+        ]
+       },
+       {
+        "shardId": "cca8c74791b6df4162704fcefdfebe9ed4280bacdabd5a56a9112a3586d9935a",
+        "size": 10,
+        "refs": [
+         "even"
+        ]
+       },
+       {
+        "shardId": "e048989cad2a9c97a36bc69ebba635f78a71217ca663208d80ba2741169c0a53",
+        "size": 10,
+        "refs": [
+         "odd"
+        ]
+       },
+       {
+        "shardId": "f856f7608060b159cf76ae1c7d34fc6422caa14a7582f9d95898d22272205b1a",
+        "size": 10,
+        "refs": [
+         "even"
+        ]
+       },
+       {
+        "shardId": "f8a68bf7135609c991543016e25d7c34409cd853f5ec109691f2698e0b469f35",
+        "size": 10,
+        "refs": [
+         "odd"
+        ]
+       }
+      ],
+      "next": null
+     },
+     "used": 120,
+     "held": 12
+    },
+    {
+     "ok": {
+      "shards": [
+       {
+        "shardId": "14dc1852d6348d5c71b00f962678bc865ffe5821b820a45c999f37e0a5b80190",
+        "size": 10,
+        "refs": [
+         "even"
+        ]
+       }
+      ],
+      "next": "14dc1852d6348d5c71b00f962678bc865ffe5821b820a45c999f37e0a5b80190"
+     },
+     "used": 120,
+     "held": 12
+    },
+    {
+     "ok": {
+      "shards": [
+       {
+        "shardId": "14dc1852d6348d5c71b00f962678bc865ffe5821b820a45c999f37e0a5b80190",
+        "size": 10,
+        "refs": [
+         "even"
+        ]
+       }
+      ],
+      "next": "14dc1852d6348d5c71b00f962678bc865ffe5821b820a45c999f37e0a5b80190"
+     },
+     "used": 120,
+     "held": 12
+    },
+    {
+     "ok": {
+      "shards": [
+       {
+        "shardId": "14dc1852d6348d5c71b00f962678bc865ffe5821b820a45c999f37e0a5b80190",
+        "size": 10,
+        "refs": [
+         "even"
+        ]
+       },
+       {
+        "shardId": "4ba1a0ef1c3fe3bf14d8d5540106b1c26c011f4d36e1e0df2a5f3f517eafe49d",
+        "size": 10,
+        "refs": [
+         "odd"
+        ]
+       },
+       {
+        "shardId": "8005bdc98fc674a9b2b7bd54a5288339786fb124673982b85b3f8675e8895b3a",
+        "size": 10,
+        "refs": [
+         "even"
+        ]
+       },
+       {
+        "shardId": "862c51a4cd8f1fd4a246fb1585a720ce92e52762afb141aa860cf94226377190",
+        "size": 10,
+        "refs": [
+         "odd"
+        ]
+       },
+       {
+        "shardId": "895fe46ad2321963289257e8a4fbdfbb6a9edaa51e7c8d72dc20c2b3464bb491",
+        "size": 10,
+        "refs": [
+         "even"
+        ]
+       },
+       {
+        "shardId": "91bcd97d6070fd3cb6c81a2e00d4e7c6123cb4e96a20ee789bdf3cd3a109bc73",
+        "size": 10,
+        "refs": [
+         "odd"
+        ]
+       },
+       {
+        "shardId": "a314ac715067b57e33407d5053f5dce12db4082061fc189faffbc6e8d06dce8d",
+        "size": 10,
+        "refs": [
+         "odd"
+        ]
+       },
+       {
+        "shardId": "ae0f0914ec58c7a4b81a4eb18aec07c7309d26d7741ee046c79bd5ac2f211d4a",
+        "size": 10,
+        "refs": [
+         "even"
+        ]
+       },
+       {
+        "shardId": "cca8c74791b6df4162704fcefdfebe9ed4280bacdabd5a56a9112a3586d9935a",
+        "size": 10,
+        "refs": [
+         "even"
+        ]
+       },
+       {
+        "shardId": "e048989cad2a9c97a36bc69ebba635f78a71217ca663208d80ba2741169c0a53",
+        "size": 10,
+        "refs": [
+         "odd"
+        ]
+       },
+       {
+        "shardId": "f856f7608060b159cf76ae1c7d34fc6422caa14a7582f9d95898d22272205b1a",
+        "size": 10,
+        "refs": [
+         "even"
+        ]
+       },
+       {
+        "shardId": "f8a68bf7135609c991543016e25d7c34409cd853f5ec109691f2698e0b469f35",
+        "size": 10,
+        "refs": [
+         "odd"
+        ]
+       }
+      ],
+      "next": null
+     },
+     "used": 120,
+     "held": 12
+    },
+    {
+     "ok": {
+      "shards": [
+       {
+        "shardId": "14dc1852d6348d5c71b00f962678bc865ffe5821b820a45c999f37e0a5b80190",
+        "size": 10,
+        "refs": [
+         "even"
+        ]
+       },
+       {
+        "shardId": "4ba1a0ef1c3fe3bf14d8d5540106b1c26c011f4d36e1e0df2a5f3f517eafe49d",
+        "size": 10,
+        "refs": [
+         "odd"
+        ]
+       },
+       {
+        "shardId": "8005bdc98fc674a9b2b7bd54a5288339786fb124673982b85b3f8675e8895b3a",
+        "size": 10,
+        "refs": [
+         "even"
+        ]
+       },
+       {
+        "shardId": "862c51a4cd8f1fd4a246fb1585a720ce92e52762afb141aa860cf94226377190",
+        "size": 10,
+        "refs": [
+         "odd"
+        ]
+       }
+      ],
+      "next": "862c51a4cd8f1fd4a246fb1585a720ce92e52762afb141aa860cf94226377190"
+     },
+     "used": 120,
+     "held": 12
+    },
+    {
+     "ok": {
+      "shards": [
+       {
+        "shardId": "14dc1852d6348d5c71b00f962678bc865ffe5821b820a45c999f37e0a5b80190",
+        "size": 10,
+        "refs": [
+         "even"
+        ]
+       },
+       {
+        "shardId": "4ba1a0ef1c3fe3bf14d8d5540106b1c26c011f4d36e1e0df2a5f3f517eafe49d",
+        "size": 10,
+        "refs": [
+         "odd"
+        ]
+       },
+       {
+        "shardId": "8005bdc98fc674a9b2b7bd54a5288339786fb124673982b85b3f8675e8895b3a",
+        "size": 10,
+        "refs": [
+         "even"
+        ]
+       },
+       {
+        "shardId": "862c51a4cd8f1fd4a246fb1585a720ce92e52762afb141aa860cf94226377190",
+        "size": 10,
+        "refs": [
+         "odd"
+        ]
+       },
+       {
+        "shardId": "895fe46ad2321963289257e8a4fbdfbb6a9edaa51e7c8d72dc20c2b3464bb491",
+        "size": 10,
+        "refs": [
+         "even"
+        ]
+       },
+       {
+        "shardId": "91bcd97d6070fd3cb6c81a2e00d4e7c6123cb4e96a20ee789bdf3cd3a109bc73",
+        "size": 10,
+        "refs": [
+         "odd"
+        ]
+       },
+       {
+        "shardId": "a314ac715067b57e33407d5053f5dce12db4082061fc189faffbc6e8d06dce8d",
+        "size": 10,
+        "refs": [
+         "odd"
+        ]
+       },
+       {
+        "shardId": "ae0f0914ec58c7a4b81a4eb18aec07c7309d26d7741ee046c79bd5ac2f211d4a",
+        "size": 10,
+        "refs": [
+         "even"
+        ]
+       },
+       {
+        "shardId": "cca8c74791b6df4162704fcefdfebe9ed4280bacdabd5a56a9112a3586d9935a",
+        "size": 10,
+        "refs": [
+         "even"
+        ]
+       },
+       {
+        "shardId": "e048989cad2a9c97a36bc69ebba635f78a71217ca663208d80ba2741169c0a53",
+        "size": 10,
+        "refs": [
+         "odd"
+        ]
+       },
+       {
+        "shardId": "f856f7608060b159cf76ae1c7d34fc6422caa14a7582f9d95898d22272205b1a",
+        "size": 10,
+        "refs": [
+         "even"
+        ]
+       },
+       {
+        "shardId": "f8a68bf7135609c991543016e25d7c34409cd853f5ec109691f2698e0b469f35",
+        "size": 10,
+        "refs": [
+         "odd"
+        ]
+       }
+      ],
+      "next": null
+     },
+     "used": 120,
+     "held": 12
+    },
+    {
+     "ok": {
+      "shards": [
+       {
+        "shardId": "4ba1a0ef1c3fe3bf14d8d5540106b1c26c011f4d36e1e0df2a5f3f517eafe49d",
+        "size": 10,
+        "refs": [
+         "odd"
+        ]
+       },
+       {
+        "shardId": "862c51a4cd8f1fd4a246fb1585a720ce92e52762afb141aa860cf94226377190",
+        "size": 10,
+        "refs": [
+         "odd"
+        ]
+       }
+      ],
+      "next": "862c51a4cd8f1fd4a246fb1585a720ce92e52762afb141aa860cf94226377190"
+     },
+     "used": 120,
+     "held": 12
+    },
+    {
+     "ok": {
+      "shards": [
+       {
+        "shardId": "14dc1852d6348d5c71b00f962678bc865ffe5821b820a45c999f37e0a5b80190",
+        "size": 10,
+        "refs": [
+         "even"
+        ]
+       },
+       {
+        "shardId": "4ba1a0ef1c3fe3bf14d8d5540106b1c26c011f4d36e1e0df2a5f3f517eafe49d",
+        "size": 10,
+        "refs": [
+         "odd"
+        ]
+       },
+       {
+        "shardId": "8005bdc98fc674a9b2b7bd54a5288339786fb124673982b85b3f8675e8895b3a",
+        "size": 10,
+        "refs": [
+         "even"
+        ]
+       },
+       {
+        "shardId": "862c51a4cd8f1fd4a246fb1585a720ce92e52762afb141aa860cf94226377190",
+        "size": 10,
+        "refs": [
+         "odd"
+        ]
+       },
+       {
+        "shardId": "895fe46ad2321963289257e8a4fbdfbb6a9edaa51e7c8d72dc20c2b3464bb491",
+        "size": 10,
+        "refs": [
+         "even"
+        ]
+       },
+       {
+        "shardId": "91bcd97d6070fd3cb6c81a2e00d4e7c6123cb4e96a20ee789bdf3cd3a109bc73",
+        "size": 10,
+        "refs": [
+         "odd"
+        ]
+       },
+       {
+        "shardId": "a314ac715067b57e33407d5053f5dce12db4082061fc189faffbc6e8d06dce8d",
+        "size": 10,
+        "refs": [
+         "odd"
+        ]
+       },
+       {
+        "shardId": "ae0f0914ec58c7a4b81a4eb18aec07c7309d26d7741ee046c79bd5ac2f211d4a",
+        "size": 10,
+        "refs": [
+         "even"
+        ]
+       },
+       {
+        "shardId": "cca8c74791b6df4162704fcefdfebe9ed4280bacdabd5a56a9112a3586d9935a",
+        "size": 10,
+        "refs": [
+         "even"
+        ]
+       },
+       {
+        "shardId": "e048989cad2a9c97a36bc69ebba635f78a71217ca663208d80ba2741169c0a53",
+        "size": 10,
+        "refs": [
+         "odd"
+        ]
+       },
+       {
+        "shardId": "f856f7608060b159cf76ae1c7d34fc6422caa14a7582f9d95898d22272205b1a",
+        "size": 10,
+        "refs": [
+         "even"
+        ]
+       },
+       {
+        "shardId": "f8a68bf7135609c991543016e25d7c34409cd853f5ec109691f2698e0b469f35",
+        "size": 10,
+        "refs": [
+         "odd"
+        ]
+       }
+      ],
+      "next": null
+     },
+     "used": 120,
+     "held": 12
+    },
+    {
+     "ok": {
+      "shards": [
+       {
+        "shardId": "8005bdc98fc674a9b2b7bd54a5288339786fb124673982b85b3f8675e8895b3a",
+        "size": 10,
+        "refs": [
+         "even"
+        ]
+       },
+       {
+        "shardId": "862c51a4cd8f1fd4a246fb1585a720ce92e52762afb141aa860cf94226377190",
+        "size": 10,
+        "refs": [
+         "odd"
+        ]
+       },
+       {
+        "shardId": "895fe46ad2321963289257e8a4fbdfbb6a9edaa51e7c8d72dc20c2b3464bb491",
+        "size": 10,
+        "refs": [
+         "even"
+        ]
+       },
+       {
+        "shardId": "91bcd97d6070fd3cb6c81a2e00d4e7c6123cb4e96a20ee789bdf3cd3a109bc73",
+        "size": 10,
+        "refs": [
+         "odd"
+        ]
+       }
+      ],
+      "next": "91bcd97d6070fd3cb6c81a2e00d4e7c6123cb4e96a20ee789bdf3cd3a109bc73"
+     },
+     "used": 120,
+     "held": 12
+    },
+    {
+     "ok": {
+      "shards": [],
+      "next": null
+     },
+     "used": 120,
+     "held": 12
+    },
+    {
+     "ok": {
+      "shards": [
+       {
+        "shardId": "ae0f0914ec58c7a4b81a4eb18aec07c7309d26d7741ee046c79bd5ac2f211d4a",
+        "size": 10,
+        "refs": [
+         "even"
+        ]
+       }
+      ],
+      "next": "ae0f0914ec58c7a4b81a4eb18aec07c7309d26d7741ee046c79bd5ac2f211d4a"
+     },
+     "used": 120,
+     "held": 12
+    }
+   ]
+  },
+  {
+   "name": "writers",
+   "opts": {
+    "acceptPeerPuts": true,
+    "writers": [
+     "a",
+     "b"
+    ]
+   },
+   "ops": [
+    {
+     "op": "assertWriter",
+     "peer": "a"
+    },
+    {
+     "op": "assertWriter",
+     "peer": "c"
+    },
+    {
+     "op": "setWriters",
+     "list": null
+    },
+    {
+     "op": "assertWriter",
+     "peer": "c"
+    },
+    {
+     "op": "setWriters",
+     "list": [
+      "c"
+     ]
+    },
+    {
+     "op": "assertWriter",
+     "peer": "a"
+    },
+    {
+     "op": "assertWriter",
+     "peer": "c"
+    }
+   ],
+   "steps": [
+    {
+     "ok": null,
+     "used": 0,
+     "held": 0
+    },
+    {
+     "err": "peer c is not an allowed writer on this node",
+     "used": 0,
+     "held": 0
+    },
+    {
+     "ok": null,
+     "used": 0,
+     "held": 0
+    },
+    {
+     "ok": null,
+     "used": 0,
+     "held": 0
+    },
+    {
+     "ok": null,
+     "used": 0,
+     "held": 0
+    },
+    {
+     "err": "peer a is not an allowed writer on this node",
+     "used": 0,
+     "held": 0
+    },
+    {
+     "ok": null,
+     "used": 0,
+     "held": 0
+    }
+   ]
+  },
+  {
+   "name": "closed",
+   "opts": {},
+   "ops": [
+    {
+     "op": "assertWriter",
+     "peer": "a"
+    }
+   ],
+   "steps": [
+    {
+     "err": "this node does not accept shards from peers (acceptPeerPuts is off)",
+     "used": 0,
+     "held": 0
+    }
+   ]
+  },
+  {
+   "name": "closed with list",
+   "opts": {
+    "acceptPeerPuts": false,
+    "writers": [
+     "a"
+    ]
+   },
+   "ops": [
+    {
+     "op": "assertWriter",
+     "peer": "a"
+    }
+   ],
+   "steps": [
+    {
+     "err": "this node does not accept shards from peers (acceptPeerPuts is off)",
+     "used": 0,
+     "held": 0
+    }
+   ]
+  }
+ ],
+ "breaker": {
+  "start": 1700000000000,
+  "downForMs": 2500,
+  "ops": [
+   {
+    "op": "call",
+    "peer": "p1"
+   },
+   {
+    "op": "call",
+    "peer": "p1",
+    "at": 1700000000001
+   },
+   {
+    "op": "down",
+    "peer": "p1"
+   },
+   {
+    "op": "downs"
+   },
+   {
+    "op": "call",
+    "peer": "p2",
+    "at": 1700000000100
+   },
+   {
+    "op": "downs"
+   },
+   {
+    "op": "call",
+    "peer": "p1",
+    "at": 1700000002500
+   },
+   {
+    "op": "down",
+    "peer": "p1"
+   },
+   {
+    "op": "downs"
+   },
+   {
+    "op": "call",
+    "peer": "p1"
+   },
+   {
+    "op": "downs"
+   },
+   {
+    "op": "up",
+    "peer": "p2"
+   },
+   {
+    "op": "downs"
+   },
+   {
+    "op": "abort",
+    "peer": "p3"
+   },
+   {
+    "op": "down",
+    "peer": "p3"
+   },
+   {
+    "op": "call",
+    "peer": "p3",
+    "at": 253402300798000
+   },
+   {
+    "op": "call",
+    "peer": "p3"
+   },
+   {
+    "op": "downs",
+    "at": 253402300799010
+   }
+  ],
+  "steps": [
+   {
+    "now": 1700000000000,
+    "err": "dial refused",
+    "code": null,
+    "peerDown": false,
+    "until": null
+   },
+   {
+    "now": 1700000000001,
+    "err": "peer p1 is down (a recent dial or deadline failed); retry after 2023-11-14T22:13:22.500Z",
+    "code": "PEER_DOWN",
+    "peerDown": true,
+    "until": 1700000002500
+   },
+   {
+    "now": 1700000000001,
+    "ok": {
+     "until": 1700000002500,
+     "error": "dial refused"
+    }
+   },
+   {
+    "now": 1700000000001,
+    "ok": [
+     {
+      "peer": "p1",
+      "until": 1700000002500,
+      "error": "dial refused"
+     }
+    ]
+   },
+   {
+    "now": 1700000000100,
+    "err": "dial refused",
+    "code": null,
+    "peerDown": false,
+    "until": null
+   },
+   {
+    "now": 1700000000100,
+    "ok": [
+     {
+      "peer": "p1",
+      "until": 1700000002500,
+      "error": "dial refused"
+     },
+     {
+      "peer": "p2",
+      "until": 1700000002600,
+      "error": "dial refused"
+     }
+    ]
+   },
+   {
+    "now": 1700000002500,
+    "err": "dial refused",
+    "code": null,
+    "peerDown": false,
+    "until": null
+   },
+   {
+    "now": 1700000002500,
+    "ok": {
+     "until": 1700000005000,
+     "error": "dial refused"
+    }
+   },
+   {
+    "now": 1700000002500,
+    "ok": [
+     {
+      "peer": "p2",
+      "until": 1700000002600,
+      "error": "dial refused"
+     },
+     {
+      "peer": "p1",
+      "until": 1700000005000,
+      "error": "dial refused"
+     }
+    ]
+   },
+   {
+    "now": 1700000002500,
+    "err": "peer p1 is down (a recent dial or deadline failed); retry after 2023-11-14T22:13:25.000Z",
+    "code": "PEER_DOWN",
+    "peerDown": true,
+    "until": 1700000005000
+   },
+   {
+    "now": 1700000002500,
+    "ok": [
+     {
+      "peer": "p2",
+      "until": 1700000002600,
+      "error": "dial refused"
+     },
+     {
+      "peer": "p1",
+      "until": 1700000005000,
+      "error": "dial refused"
+     }
+    ]
+   },
+   {
+    "now": 1700000002500,
+    "ok": null
+   },
+   {
+    "now": 1700000002500,
+    "ok": [
+     {
+      "peer": "p1",
+      "until": 1700000005000,
+      "error": "dial refused"
+     }
+    ]
+   },
+   {
+    "now": 1700000002500,
+    "err": "caller gave up",
+    "code": null,
+    "peerDown": false,
+    "until": null
+   },
+   {
+    "now": 1700000002500,
+    "ok": null
+   },
+   {
+    "now": 253402300798000,
+    "err": "dial refused",
+    "code": null,
+    "peerDown": false,
+    "until": null
+   },
+   {
+    "now": 253402300798000,
+    "err": "peer p3 is down (a recent dial or deadline failed); retry after +010000-01-01T00:00:00.500Z",
+    "code": "PEER_DOWN",
+    "peerDown": true,
+    "until": 253402300800500
+   },
+   {
+    "now": 253402300799010,
+    "ok": [
+     {
+      "peer": "p3",
+      "until": 253402300800500,
+      "error": "dial refused"
+     }
+    ]
+   }
+  ]
+ },
+ "iso": [
+  {
+   "ms": 0,
+   "iso": "1970-01-01T00:00:00.000Z"
+  },
+  {
+   "ms": 1,
+   "iso": "1970-01-01T00:00:00.001Z"
+  },
+  {
+   "ms": 999,
+   "iso": "1970-01-01T00:00:00.999Z"
+  },
+  {
+   "ms": 86399999,
+   "iso": "1970-01-01T23:59:59.999Z"
+  },
+  {
+   "ms": 951782400000,
+   "iso": "2000-02-29T00:00:00.000Z"
+  },
+  {
+   "ms": 1709164800123,
+   "iso": "2024-02-29T00:00:00.123Z"
+  },
+  {
+   "ms": 4102444800000,
+   "iso": "2100-01-01T00:00:00.000Z"
+  },
+  {
+   "ms": 253402300799999,
+   "iso": "9999-12-31T23:59:59.999Z"
+  },
+  {
+   "ms": 253402300800000,
+   "iso": "+010000-01-01T00:00:00.000Z"
+  },
+  {
+   "ms": 8640000000000000,
+   "iso": "+275760-09-13T00:00:00.000Z"
+  }
+ ]
+}

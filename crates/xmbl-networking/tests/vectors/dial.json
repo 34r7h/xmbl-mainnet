@@ -1,0 +1,1214 @@
+{
+ "cases": [
+  {
+   "options": {},
+   "env": {},
+   "out": null
+  },
+  {
+   "options": {},
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "20000"
+   },
+   "out": {
+    "dialTimeout": 20000
+   }
+  },
+  {
+   "options": {},
+   "env": {
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "25000"
+   },
+   "out": {
+    "addressDialTimeout": 25000
+   }
+  },
+  {
+   "options": {},
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "12000",
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "4000"
+   },
+   "out": {
+    "dialTimeout": 12000,
+    "addressDialTimeout": 4000
+   }
+  },
+  {
+   "options": {},
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "nope",
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "0"
+   },
+   "out": null
+  },
+  {
+   "options": {},
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "  700.7 "
+   },
+   "out": {
+    "dialTimeout": 700
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": 30000
+   },
+   "env": {},
+   "out": {
+    "dialTimeout": 30000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": 30000
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "20000"
+   },
+   "out": {
+    "dialTimeout": 30000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": 30000
+   },
+   "env": {
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "25000"
+   },
+   "out": {
+    "dialTimeout": 30000,
+    "addressDialTimeout": 25000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": 30000
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "12000",
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "4000"
+   },
+   "out": {
+    "dialTimeout": 30000,
+    "addressDialTimeout": 4000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": 30000
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "nope",
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "0"
+   },
+   "out": {
+    "dialTimeout": 30000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": 30000
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "  700.7 "
+   },
+   "out": {
+    "dialTimeout": 30000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": "45000"
+   },
+   "env": {},
+   "out": {
+    "dialTimeout": 45000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": "45000"
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "20000"
+   },
+   "out": {
+    "dialTimeout": 45000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": "45000"
+   },
+   "env": {
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "25000"
+   },
+   "out": {
+    "dialTimeout": 45000,
+    "addressDialTimeout": 25000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": "45000"
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "12000",
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "4000"
+   },
+   "out": {
+    "dialTimeout": 45000,
+    "addressDialTimeout": 4000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": "45000"
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "nope",
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "0"
+   },
+   "out": {
+    "dialTimeout": 45000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": "45000"
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "  700.7 "
+   },
+   "out": {
+    "dialTimeout": 45000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": 1500.9
+   },
+   "env": {},
+   "out": {
+    "dialTimeout": 1500
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": 1500.9
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "20000"
+   },
+   "out": {
+    "dialTimeout": 1500
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": 1500.9
+   },
+   "env": {
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "25000"
+   },
+   "out": {
+    "dialTimeout": 1500,
+    "addressDialTimeout": 1500
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": 1500.9
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "12000",
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "4000"
+   },
+   "out": {
+    "dialTimeout": 1500,
+    "addressDialTimeout": 1500
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": 1500.9
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "nope",
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "0"
+   },
+   "out": {
+    "dialTimeout": 1500
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": 1500.9
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "  700.7 "
+   },
+   "out": {
+    "dialTimeout": 1500
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": 0
+   },
+   "env": {},
+   "out": null
+  },
+  {
+   "options": {
+    "dialTimeoutMs": 0
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "20000"
+   },
+   "out": {
+    "dialTimeout": 20000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": 0
+   },
+   "env": {
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "25000"
+   },
+   "out": {
+    "addressDialTimeout": 25000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": 0
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "12000",
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "4000"
+   },
+   "out": {
+    "dialTimeout": 12000,
+    "addressDialTimeout": 4000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": 0
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "nope",
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "0"
+   },
+   "out": null
+  },
+  {
+   "options": {
+    "dialTimeoutMs": 0
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "  700.7 "
+   },
+   "out": {
+    "dialTimeout": 700
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": -5
+   },
+   "env": {},
+   "out": null
+  },
+  {
+   "options": {
+    "dialTimeoutMs": -5
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "20000"
+   },
+   "out": {
+    "dialTimeout": 20000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": -5
+   },
+   "env": {
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "25000"
+   },
+   "out": {
+    "addressDialTimeout": 25000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": -5
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "12000",
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "4000"
+   },
+   "out": {
+    "dialTimeout": 12000,
+    "addressDialTimeout": 4000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": -5
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "nope",
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "0"
+   },
+   "out": null
+  },
+  {
+   "options": {
+    "dialTimeoutMs": -5
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "  700.7 "
+   },
+   "out": {
+    "dialTimeout": 700
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": "x"
+   },
+   "env": {},
+   "out": null
+  },
+  {
+   "options": {
+    "dialTimeoutMs": "x"
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "20000"
+   },
+   "out": {
+    "dialTimeout": 20000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": "x"
+   },
+   "env": {
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "25000"
+   },
+   "out": {
+    "addressDialTimeout": 25000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": "x"
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "12000",
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "4000"
+   },
+   "out": {
+    "dialTimeout": 12000,
+    "addressDialTimeout": 4000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": "x"
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "nope",
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "0"
+   },
+   "out": null
+  },
+  {
+   "options": {
+    "dialTimeoutMs": "x"
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "  700.7 "
+   },
+   "out": {
+    "dialTimeout": 700
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": null
+   },
+   "env": {},
+   "out": null
+  },
+  {
+   "options": {
+    "dialTimeoutMs": null
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "20000"
+   },
+   "out": {
+    "dialTimeout": 20000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": null
+   },
+   "env": {
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "25000"
+   },
+   "out": {
+    "addressDialTimeout": 25000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": null
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "12000",
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "4000"
+   },
+   "out": {
+    "dialTimeout": 12000,
+    "addressDialTimeout": 4000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": null
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "nope",
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "0"
+   },
+   "out": null
+  },
+  {
+   "options": {
+    "dialTimeoutMs": null
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "  700.7 "
+   },
+   "out": {
+    "dialTimeout": 700
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": true
+   },
+   "env": {},
+   "out": {
+    "dialTimeout": 1
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": true
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "20000"
+   },
+   "out": {
+    "dialTimeout": 1
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": true
+   },
+   "env": {
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "25000"
+   },
+   "out": {
+    "dialTimeout": 1,
+    "addressDialTimeout": 1
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": true
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "12000",
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "4000"
+   },
+   "out": {
+    "dialTimeout": 1,
+    "addressDialTimeout": 1
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": true
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "nope",
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "0"
+   },
+   "out": {
+    "dialTimeout": 1
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": true
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "  700.7 "
+   },
+   "out": {
+    "dialTimeout": 1
+   }
+  },
+  {
+   "options": {
+    "addressDialTimeoutMs": 8000
+   },
+   "env": {},
+   "out": {
+    "addressDialTimeout": 8000
+   }
+  },
+  {
+   "options": {
+    "addressDialTimeoutMs": 8000
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "20000"
+   },
+   "out": {
+    "dialTimeout": 20000,
+    "addressDialTimeout": 8000
+   }
+  },
+  {
+   "options": {
+    "addressDialTimeoutMs": 8000
+   },
+   "env": {
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "25000"
+   },
+   "out": {
+    "addressDialTimeout": 8000
+   }
+  },
+  {
+   "options": {
+    "addressDialTimeoutMs": 8000
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "12000",
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "4000"
+   },
+   "out": {
+    "dialTimeout": 12000,
+    "addressDialTimeout": 8000
+   }
+  },
+  {
+   "options": {
+    "addressDialTimeoutMs": 8000
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "nope",
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "0"
+   },
+   "out": {
+    "addressDialTimeout": 8000
+   }
+  },
+  {
+   "options": {
+    "addressDialTimeoutMs": 8000
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "  700.7 "
+   },
+   "out": {
+    "dialTimeout": 700,
+    "addressDialTimeout": 700
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": 5000,
+    "addressDialTimeoutMs": 8000
+   },
+   "env": {},
+   "out": {
+    "dialTimeout": 5000,
+    "addressDialTimeout": 5000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": 5000,
+    "addressDialTimeoutMs": 8000
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "20000"
+   },
+   "out": {
+    "dialTimeout": 5000,
+    "addressDialTimeout": 5000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": 5000,
+    "addressDialTimeoutMs": 8000
+   },
+   "env": {
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "25000"
+   },
+   "out": {
+    "dialTimeout": 5000,
+    "addressDialTimeout": 5000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": 5000,
+    "addressDialTimeoutMs": 8000
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "12000",
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "4000"
+   },
+   "out": {
+    "dialTimeout": 5000,
+    "addressDialTimeout": 5000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": 5000,
+    "addressDialTimeoutMs": 8000
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "nope",
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "0"
+   },
+   "out": {
+    "dialTimeout": 5000,
+    "addressDialTimeout": 5000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": 5000,
+    "addressDialTimeoutMs": 8000
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "  700.7 "
+   },
+   "out": {
+    "dialTimeout": 5000,
+    "addressDialTimeout": 5000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": 9000,
+    "addressDialTimeoutMs": 3000
+   },
+   "env": {},
+   "out": {
+    "dialTimeout": 9000,
+    "addressDialTimeout": 3000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": 9000,
+    "addressDialTimeoutMs": 3000
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "20000"
+   },
+   "out": {
+    "dialTimeout": 9000,
+    "addressDialTimeout": 3000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": 9000,
+    "addressDialTimeoutMs": 3000
+   },
+   "env": {
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "25000"
+   },
+   "out": {
+    "dialTimeout": 9000,
+    "addressDialTimeout": 3000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": 9000,
+    "addressDialTimeoutMs": 3000
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "12000",
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "4000"
+   },
+   "out": {
+    "dialTimeout": 9000,
+    "addressDialTimeout": 3000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": 9000,
+    "addressDialTimeoutMs": 3000
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "nope",
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "0"
+   },
+   "out": {
+    "dialTimeout": 9000,
+    "addressDialTimeout": 3000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": 9000,
+    "addressDialTimeoutMs": 3000
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "  700.7 "
+   },
+   "out": {
+    "dialTimeout": 9000,
+    "addressDialTimeout": 3000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": " 0x10 "
+   },
+   "env": {},
+   "out": {
+    "dialTimeout": 16
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": " 0x10 "
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "20000"
+   },
+   "out": {
+    "dialTimeout": 16
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": " 0x10 "
+   },
+   "env": {
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "25000"
+   },
+   "out": {
+    "dialTimeout": 16,
+    "addressDialTimeout": 16
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": " 0x10 "
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "12000",
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "4000"
+   },
+   "out": {
+    "dialTimeout": 16,
+    "addressDialTimeout": 16
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": " 0x10 "
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "nope",
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "0"
+   },
+   "out": {
+    "dialTimeout": 16
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": " 0x10 "
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "  700.7 "
+   },
+   "out": {
+    "dialTimeout": 16
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": "1e4"
+   },
+   "env": {},
+   "out": {
+    "dialTimeout": 10000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": "1e4"
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "20000"
+   },
+   "out": {
+    "dialTimeout": 10000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": "1e4"
+   },
+   "env": {
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "25000"
+   },
+   "out": {
+    "dialTimeout": 10000,
+    "addressDialTimeout": 10000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": "1e4"
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "12000",
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "4000"
+   },
+   "out": {
+    "dialTimeout": 10000,
+    "addressDialTimeout": 4000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": "1e4"
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "nope",
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "0"
+   },
+   "out": {
+    "dialTimeout": 10000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": "1e4"
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "  700.7 "
+   },
+   "out": {
+    "dialTimeout": 10000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": ""
+   },
+   "env": {},
+   "out": null
+  },
+  {
+   "options": {
+    "dialTimeoutMs": ""
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "20000"
+   },
+   "out": {
+    "dialTimeout": 20000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": ""
+   },
+   "env": {
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "25000"
+   },
+   "out": {
+    "addressDialTimeout": 25000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": ""
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "12000",
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "4000"
+   },
+   "out": {
+    "dialTimeout": 12000,
+    "addressDialTimeout": 4000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": ""
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "nope",
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "0"
+   },
+   "out": null
+  },
+  {
+   "options": {
+    "dialTimeoutMs": ""
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "  700.7 "
+   },
+   "out": {
+    "dialTimeout": 700
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": [
+     7000
+    ]
+   },
+   "env": {},
+   "out": {
+    "dialTimeout": 7000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": [
+     7000
+    ]
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "20000"
+   },
+   "out": {
+    "dialTimeout": 7000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": [
+     7000
+    ]
+   },
+   "env": {
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "25000"
+   },
+   "out": {
+    "dialTimeout": 7000,
+    "addressDialTimeout": 7000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": [
+     7000
+    ]
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "12000",
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "4000"
+   },
+   "out": {
+    "dialTimeout": 7000,
+    "addressDialTimeout": 4000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": [
+     7000
+    ]
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "nope",
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "0"
+   },
+   "out": {
+    "dialTimeout": 7000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": [
+     7000
+    ]
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "  700.7 "
+   },
+   "out": {
+    "dialTimeout": 7000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": "Infinity"
+   },
+   "env": {},
+   "out": null
+  },
+  {
+   "options": {
+    "dialTimeoutMs": "Infinity"
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "20000"
+   },
+   "out": {
+    "dialTimeout": 20000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": "Infinity"
+   },
+   "env": {
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "25000"
+   },
+   "out": {
+    "addressDialTimeout": 25000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": "Infinity"
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "12000",
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "4000"
+   },
+   "out": {
+    "dialTimeout": 12000,
+    "addressDialTimeout": 4000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": "Infinity"
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "nope",
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "0"
+   },
+   "out": null
+  },
+  {
+   "options": {
+    "dialTimeoutMs": "Infinity"
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "  700.7 "
+   },
+   "out": {
+    "dialTimeout": 700
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": 1e+300
+   },
+   "env": {},
+   "out": {
+    "dialTimeout": 1e+300
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": 1e+300
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "20000"
+   },
+   "out": {
+    "dialTimeout": 1e+300
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": 1e+300
+   },
+   "env": {
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "25000"
+   },
+   "out": {
+    "dialTimeout": 1e+300,
+    "addressDialTimeout": 25000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": 1e+300
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "12000",
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "4000"
+   },
+   "out": {
+    "dialTimeout": 1e+300,
+    "addressDialTimeout": 4000
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": 1e+300
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "nope",
+    "XMBL_ADDRESS_DIAL_TIMEOUT_MS": "0"
+   },
+   "out": {
+    "dialTimeout": 1e+300
+   }
+  },
+  {
+   "options": {
+    "dialTimeoutMs": 1e+300
+   },
+   "env": {
+    "XMBL_DIAL_TIMEOUT_MS": "  700.7 "
+   },
+   "out": {
+    "dialTimeout": 1e+300
+   }
+  }
+ ]
+}

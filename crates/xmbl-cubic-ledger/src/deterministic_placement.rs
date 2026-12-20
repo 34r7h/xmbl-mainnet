@@ -73,13 +73,16 @@ pub fn normalize_timestamp(v: Option<&str>) -> Option<String> {
 
 /// A member's content key: 16-64 lowercase hex, else none.
 pub fn member_key(k: &str) -> Option<&str> {
-    let ok = (16..=64).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    let ok = (16..=64).contains(&k.len())
+        && k.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
     ok.then_some(k)
 }
 
 /// No averaged validator timestamp = never reached quorum = not placeable.
 pub fn is_placeable(b: &Block) -> bool {
-    member_key(&b.hash).is_some() && normalize_timestamp(b.validation_timestamp.as_deref()).is_some()
+    member_key(&b.hash).is_some()
+        && normalize_timestamp(b.validation_timestamp.as_deref()).is_some()
 }
 
 /// Content slot: the key's low 8 hex digits mod `modulus`.
@@ -87,7 +90,8 @@ pub fn slot_of(key: &str, modulus: u32) -> Result<usize, String> {
     if key.len() < 8 {
         return Err("deterministic-placement: bad key".into());
     }
-    let low = u32::from_str_radix(&key[key.len() - 8..], 16).map_err(|_| "deterministic-placement: bad key".to_string())?;
+    let low = u32::from_str_radix(&key[key.len() - 8..], 16)
+        .map_err(|_| "deterministic-placement: bad key".to_string())?;
     Ok((low % modulus) as usize)
 }
 
@@ -114,21 +118,30 @@ fn sorted(v: &[String]) -> Vec<String> {
 
 pub fn face_root_of(keys: &[String]) -> Result<String, String> {
     if keys.len() != FACE_SIZE {
-        return Err(format!("deterministic-placement: face needs {FACE_SIZE}, got {}", keys.len()));
+        return Err(format!(
+            "deterministic-placement: face needs {FACE_SIZE}, got {}",
+            keys.len()
+        ));
     }
     merkle_root(&sorted(keys))
 }
 
 pub fn cube_id_of(face_roots: &[String]) -> Result<String, String> {
     if face_roots.len() != CUBE_SLOTS {
-        return Err(format!("deterministic-placement: cube needs {CUBE_SLOTS}, got {}", face_roots.len()));
+        return Err(format!(
+            "deterministic-placement: cube needs {CUBE_SLOTS}, got {}",
+            face_roots.len()
+        ));
     }
     Ok(sha256_hex(sorted(face_roots).concat().as_bytes())[..16].to_string())
 }
 
 pub fn cube_root_of(face_roots: &[String]) -> Result<String, String> {
     if face_roots.len() != CUBE_SLOTS {
-        return Err(format!("deterministic-placement: cube needs {CUBE_SLOTS}, got {}", face_roots.len()));
+        return Err(format!(
+            "deterministic-placement: cube needs {CUBE_SLOTS}, got {}",
+            face_roots.len()
+        ));
     }
     merkle_root(&sorted(face_roots))
 }
@@ -139,7 +152,11 @@ fn place_keys(mut keys: Vec<String>, opts: &PlaceOpts, cube_level: u32) -> Place
     let faces: Vec<Face> = keys[..full]
         .chunks(FACE_SIZE)
         .enumerate()
-        .map(|(i, c)| Face { index: opts.start_face_index + i, merkle_root: face_root_of(c).expect("9 keys"), keys: c.to_vec() })
+        .map(|(i, c)| Face {
+            index: opts.start_face_index + i,
+            merkle_root: face_root_of(c).expect("9 keys"),
+            keys: c.to_vec(),
+        })
         .collect();
     let pending_members = keys[full..].to_vec();
 
@@ -171,16 +188,34 @@ fn place_keys(mut keys: Vec<String>, opts: &PlaceOpts, cube_level: u32) -> Place
                 placements,
             });
         } else {
-            pending_faces.push(row.iter().enumerate().filter_map(|(s, f)| f.map(|f| (s, f.merkle_root.clone()))).collect());
+            pending_faces.push(
+                row.iter()
+                    .enumerate()
+                    .filter_map(|(s, f)| f.map(|f| (s, f.merkle_root.clone())))
+                    .collect(),
+            );
         }
     }
-    Placement { faces, cubes, pending_members, pending_faces, unplaceable: Vec::new() }
+    Placement {
+        faces,
+        cubes,
+        pending_members,
+        pending_faces,
+        unplaceable: Vec::new(),
+    }
 }
 
 /// Blocks all the way to level-1 cubes (`place` in the JS).
 pub fn place(blocks: &[Block], opts: &PlaceOpts) -> Placement {
-    let (ok, bad): (Vec<_>, Vec<_>) = blocks.iter().enumerate().partition(|(_, b)| is_placeable(b));
-    let mut p = place_keys(ok.into_iter().map(|(_, b)| b.hash.clone()).collect(), opts, opts.level.max(1));
+    let (ok, bad): (Vec<_>, Vec<_>) = blocks
+        .iter()
+        .enumerate()
+        .partition(|(_, b)| is_placeable(b));
+    let mut p = place_keys(
+        ok.into_iter().map(|(_, b)| b.hash.clone()).collect(),
+        opts,
+        opts.level.max(1),
+    );
     p.unplaceable = bad.into_iter().map(|(i, _)| i).collect();
     p
 }
@@ -188,8 +223,15 @@ pub fn place(blocks: &[Block], opts: &PlaceOpts) -> Placement {
 /// One level up: level-N cube ids → faces → level N+1 cubes (`placeLevel` in the JS). Higher-level members are
 /// placeable whenever their key is valid.
 pub fn place_level(cube_ids: &[String], opts: &PlaceOpts) -> Placement {
-    let (ok, bad): (Vec<_>, Vec<_>) = cube_ids.iter().enumerate().partition(|(_, k)| member_key(k).is_some());
-    let mut p = place_keys(ok.into_iter().map(|(_, k)| k.clone()).collect(), opts, opts.level.max(1) + 1);
+    let (ok, bad): (Vec<_>, Vec<_>) = cube_ids
+        .iter()
+        .enumerate()
+        .partition(|(_, k)| member_key(k).is_some());
+    let mut p = place_keys(
+        ok.into_iter().map(|(_, k)| k.clone()).collect(),
+        opts,
+        opts.level.max(1) + 1,
+    );
     p.unplaceable = bad.into_iter().map(|(i, _)| i).collect();
     p
 }

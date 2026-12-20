@@ -8,7 +8,8 @@
 //! consensus, storage/compute (and, when wired, zero-knowledge) — into one supervised node.
 //! Rust port target of `packages/core`.
 //!
-//! PORTED against JS-emitted vectors (`tests/vectors/`): [`node_config`] (defaults, normalize, validate —
+//! PORTED against JS-emitted vectors (`tests/vectors/`): [`node_config`] (defaults, normalize, validate,
+//! `to_core_config` — the storage writer and compute slot settings a node hands its runtime —
 //! same error strings) and [`modules`] (the module manager: which xmbl modules a node enables, with the same
 //! refusals `xmbl-node modules enable|disable|check` gives). NOT ported: the daemon, control socket and
 //! the runtime that boots the other modules.

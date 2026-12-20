@@ -26,13 +26,17 @@ pub fn derive_chunk_key(object_key: &[u8], pt_hash_hex: &str) -> ([u8; 32], [u8;
 /// The key that encrypts an object's private manifest index.
 pub fn derive_index_key(object_key: &[u8]) -> [u8; 32] {
     let mut k = [0u8; 32];
-    Hkdf::<Sha256>::new(Some(&[]), object_key).expand(b"xmbl-index", &mut k).expect("32 bytes is valid");
+    Hkdf::<Sha256>::new(Some(&[]), object_key)
+        .expand(b"xmbl-index", &mut k)
+        .expect("32 bytes is valid");
     k
 }
 
 /// AES-256-GCM seal → `nonce ‖ ct ‖ tag`.
 pub fn gcm_seal(key: &[u8; 32], nonce: &[u8; 12], pt: &[u8], aad: &[u8]) -> Vec<u8> {
-    let ct = Aes256Gcm::new(key.into()).encrypt(Nonce::from_slice(nonce), Payload { msg: pt, aad }).expect("gcm encrypt");
+    let ct = Aes256Gcm::new(key.into())
+        .encrypt(nonce.into(), Payload { msg: pt, aad })
+        .expect("gcm encrypt");
     let mut out = Vec::with_capacity(12 + ct.len());
     out.extend_from_slice(nonce);
     out.extend_from_slice(&ct);
@@ -45,8 +49,17 @@ pub fn gcm_open(key: &[u8; 32], blob: &[u8], aad: &[u8]) -> Result<Vec<u8>, Stri
         return Err("decryption failed: blob too short".into());
     }
     Aes256Gcm::new(key.into())
-        .decrypt(Nonce::from_slice(&blob[..12]), Payload { msg: &blob[12..], aad })
-        .map_err(|_| "decryption failed: authentication tag mismatch (wrong objectKey or corrupted data)".into())
+        .decrypt(
+            &Nonce::from(<[u8; 12]>::try_from(&blob[..12]).expect("len checked")),
+            Payload {
+                msg: &blob[12..],
+                aad,
+            },
+        )
+        .map_err(|_| {
+            "decryption failed: authentication tag mismatch (wrong objectKey or corrupted data)"
+                .into()
+        })
 }
 
 /// Encrypt one chunk: returns `(chunk_id_hex, blob)`.
@@ -64,13 +77,22 @@ pub fn seal_chunk(object_key: &[u8], pt: &[u8]) -> (String, Vec<u8>) {
 /// key mixes astral-plane characters with U+E000..U+FFFF, which no manifest key does.
 pub fn canonical_json(v: &Value) -> String {
     match v {
-        Value::Array(a) => format!("[{}]", a.iter().map(canonical_json).collect::<Vec<_>>().join(",")),
+        Value::Array(a) => format!(
+            "[{}]",
+            a.iter().map(canonical_json).collect::<Vec<_>>().join(",")
+        ),
         Value::Object(o) => {
             let mut keys: Vec<&String> = o.keys().collect();
             keys.sort();
             let parts: Vec<String> = keys
                 .into_iter()
-                .map(|k| format!("{}:{}", serde_json::to_string(k).expect("string"), canonical_json(&o[k])))
+                .map(|k| {
+                    format!(
+                        "{}:{}",
+                        serde_json::to_string(k).expect("string"),
+                        canonical_json(&o[k])
+                    )
+                })
                 .collect();
             format!("{{{}}}", parts.join(","))
         }

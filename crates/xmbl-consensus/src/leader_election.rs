@@ -51,14 +51,26 @@ impl LeaderElection {
         };
         let timeout = self.timeout;
         match self.uptime.iter_mut().find(|(k, _)| k == ip) {
-            None => self.uptime.push((ip.to_string(), Uptime { timestamp: now, count: 1, avg_response_time: first })),
+            None => self.uptime.push((
+                ip.to_string(),
+                Uptime {
+                    timestamp: now,
+                    count: 1,
+                    avg_response_time: first,
+                },
+            )),
             Some((_, e)) => {
                 if now - e.timestamp > timeout {
-                    *e = Uptime { timestamp: now, count: 1, avg_response_time: first };
+                    *e = Uptime {
+                        timestamp: now,
+                        count: 1,
+                        avg_response_time: first,
+                    };
                 } else {
                     e.count += 1;
                     if let Some(r) = response_time {
-                        e.avg_response_time = (e.avg_response_time * (e.count - 1) as f64 + r) / e.count as f64;
+                        e.avg_response_time =
+                            (e.avg_response_time * (e.count - 1) as f64 + r) / e.count as f64;
                     }
                     e.timestamp = now;
                 }
@@ -73,7 +85,9 @@ impl LeaderElection {
 
     /// Re-elects only when the rotation interval has passed or there are no leaders.
     pub fn elect_leaders(&mut self, now: i64, count: usize) -> Vec<String> {
-        if now - self.last_election_time >= self.leader_rotation_interval || self.current_leaders.is_empty() {
+        if now - self.last_election_time >= self.leader_rotation_interval
+            || self.current_leaders.is_empty()
+        {
             self.current_leaders = self.perform_election(count);
             self.last_election_time = now;
         }
@@ -95,8 +109,16 @@ impl LeaderElection {
     }
 
     fn perform_election(&self, count: usize) -> Vec<String> {
-        let mut scored: Vec<(&str, f64)> = self.uptime.iter().map(|(ip, u)| (ip.as_str(), u.count as f64 / (u.avg_response_time + 1.0))).collect();
+        let mut scored: Vec<(&str, f64)> = self
+            .uptime
+            .iter()
+            .map(|(ip, u)| (ip.as_str(), u.count as f64 / (u.avg_response_time + 1.0)))
+            .collect();
         scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        scored.into_iter().take(count).map(|(ip, _)| ip.to_string()).collect()
+        scored
+            .into_iter()
+            .take(count)
+            .map(|(ip, _)| ip.to_string())
+            .collect()
     }
 }

@@ -17,18 +17,13 @@
 pub mod snp;
 
 /// Signature schemes an identity's keypair may belong to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Scheme {
     /// MAYO post-quantum signatures (default, live).
+    #[default]
     Mayo,
     /// Cube-curve MAYO variant (seam wired; distinct crypto pending).
     MayoCube,
-}
-
-impl Default for Scheme {
-    fn default() -> Self {
-        Scheme::Mayo
-    }
 }
 
 /// A public XMBL address, derived from a public key.
