@@ -20,3 +20,15 @@ aes-gcm = "0.10"
 hex = "0.4"
 xmbl-cubic-ledger = { version = "0.1.11", path = "../xmbl-cubic-ledger" }
 xmbl-identity = { version = "0.1.11", path = "../xmbl-identity" }
+xmbl-networking = { version = "0.1.11", path = "../xmbl-networking", optional = true }
+futures = { version = "0.3", optional = true }
+tokio = { version = "1", optional = true, features = ["rt", "sync", "time", "macros"] }
+
+[features]
+default = []
+# The shard and compute stream protocols over xmbl-networking's libp2p node: servers, clients, and placement over
+# the mesh. Needs a newer toolchain than the crate's default MSRV; see PORTING.md.
+net = ["dep:xmbl-networking", "xmbl-networking/net", "dep:futures", "dep:tokio"]
+
+[package.metadata.docs.rs]
+all-features = true

@@ -1,0 +1,379 @@
+//! The libp2p node: tcp + noise + yamux, identify and ping, and raw protocol streams. It speaks the same wire as the
+//! JS `XmblNetwork` (`packages/networking/src/node.js`) on those transports, so a Rust node and a JS node dial each
+//! other, and a protocol served on one is opened from the other.
+//!
+//! Its peer key is the JS node's: [`load_or_create_peer_key`] reads and writes `libp2p-peer.key` in libp2p's
+//! protobuf encoding (an Ed25519 key), so a node keeps its peer id whichever runtime starts it.
+//!
+//! The swarm runs on a tokio runtime of its own, on its own thread. [`NetNode`] is a handle to it: cheap to clone,
+//! callable from any thread and any executor. The node stops when the last handle is dropped or [`NetNode::shutdown`]
+//! is called.
+//!
+//! NOT here: websockets, circuit relay, dcutr, kad-dht, mdns and floodsub. A Rust node reaches a peer it has an address
+//! for (dialled, or learned through identify) and nothing else.
+use futures::StreamExt;
+use libp2p::swarm::dial_opts::DialOpts;
+use libp2p::swarm::{ConnectionId, NetworkBehaviour, SwarmEvent};
+use libp2p::{identify, noise, ping, tcp, yamux};
+pub use libp2p::{
+    identity::Keypair, multiaddr::Protocol, Multiaddr, PeerId, Stream, StreamProtocol,
+};
+pub use libp2p_stream::{Control, IncomingStreams};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot};
+
+/// Read the node's libp2p key from `path` (libp2p protobuf encoding), or make an Ed25519 key and write it there
+/// (mode 0600, never over an existing file). Returns the key and whether it was created.
+pub fn load_or_create_peer_key(path: &Path) -> Result<(Keypair, bool), String> {
+    let decode = |bytes: &[u8]| {
+        Keypair::from_protobuf_encoding(bytes)
+            .map_err(|e| format!("{}: not a libp2p private key: {e}", path.display()))
+    };
+    if let Ok(bytes) = std::fs::read(path) {
+        tighten(path);
+        return decode(&bytes).map(|k| (k, false));
+    }
+    let key = Keypair::generate_ed25519();
+    let bytes = key.to_protobuf_encoding().map_err(|e| e.to_string())?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    match opts.open(path) {
+        Ok(mut f) => {
+            use std::io::Write;
+            f.write_all(&bytes)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            tighten(path);
+            Ok((key, true))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            decode(&bytes).map(|k| (k, false))
+        }
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+fn tighten(_path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(_path, std::fs::Permissions::from_mode(0o600));
+    }
+}
+
+/// How to start a node.
+#[derive(Debug, Clone)]
+pub struct NodeOptions {
+    /// Addresses to listen on, e.g. `/ip4/0.0.0.0/tcp/4001`. Port 0 picks a free port.
+    pub listen: Vec<Multiaddr>,
+    /// The identify agent string.
+    pub agent: String,
+    /// How long a connection with no open stream is kept.
+    pub idle_timeout: Duration,
+}
+
+impl Default for NodeOptions {
+    fn default() -> Self {
+        NodeOptions {
+            listen: vec!["/ip4/0.0.0.0/tcp/0".parse().expect("static addr")],
+            agent: format!("xmbl-node-rs/{}", env!("CARGO_PKG_VERSION")),
+            idle_timeout: Duration::from_secs(3600),
+        }
+    }
+}
+
+#[derive(NetworkBehaviour)]
+struct Behaviour {
+    identify: identify::Behaviour,
+    ping: ping::Behaviour,
+    stream: libp2p_stream::Behaviour,
+}
+
+enum Cmd {
+    Dial(Multiaddr, oneshot::Sender<Result<PeerId, String>>),
+    Connect(PeerId, oneshot::Sender<Result<(), String>>),
+    Addrs(oneshot::Sender<Vec<Multiaddr>>),
+    Peers(oneshot::Sender<Vec<PeerId>>),
+    Shutdown,
+}
+
+/// A handle to a running node.
+#[derive(Clone)]
+pub struct NetNode {
+    peer_id: PeerId,
+    cmd: mpsc::UnboundedSender<Cmd>,
+    control: Control,
+    rt: tokio::runtime::Handle,
+}
+
+/// The peer id at the end of a multiaddr (`…/p2p/<id>`), if there is one.
+pub fn peer_of(addr: &Multiaddr) -> Option<PeerId> {
+    addr.iter().find_map(|p| match p {
+        Protocol::P2p(id) => Some(id),
+        _ => None,
+    })
+}
+
+impl NetNode {
+    /// Start a node with `key`: build the swarm on a runtime of its own and wait until every listen address is bound.
+    /// Blocks the calling thread for that long; from async code call it on a blocking thread.
+    pub fn start(key: Keypair, opts: NodeOptions) -> Result<NetNode, String> {
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("xmbl-net".into())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .thread_name("xmbl-net-rt")
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e.to_string()));
+                        return;
+                    }
+                };
+                let handle = rt.handle().clone();
+                rt.block_on(run(key, opts, handle, ready_tx));
+            })
+            .map_err(|e| e.to_string())?;
+        ready_rx
+            .recv()
+            .map_err(|_| "the network thread ended before it was ready".to_string())?
+    }
+
+    pub fn peer_id(&self) -> PeerId {
+        self.peer_id
+    }
+
+    /// The node's runtime: spawn work that needs tokio timers or IO here.
+    pub fn runtime(&self) -> &tokio::runtime::Handle {
+        &self.rt
+    }
+
+    /// A handle to the stream behaviour: `accept` a protocol, `open_stream` to a connected peer.
+    pub fn control(&self) -> Control {
+        self.control.clone()
+    }
+
+    async fn ask<T>(&self, f: impl FnOnce(oneshot::Sender<T>) -> Cmd) -> Result<T, String> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd
+            .send(f(tx))
+            .map_err(|_| "network node stopped".to_string())?;
+        rx.await.map_err(|_| "network node stopped".to_string())
+    }
+
+    /// Dial `addr` (it must end in `/p2p/<id>` or the peer id is learned from the handshake) and wait for the
+    /// connection. Returns the remote peer id.
+    pub async fn dial(&self, addr: Multiaddr) -> Result<PeerId, String> {
+        self.ask(|tx| Cmd::Dial(addr, tx)).await?
+    }
+
+    /// Make sure there is a connection to `peer`, dialling an address learned earlier if there is none.
+    pub async fn connect(&self, peer: PeerId) -> Result<(), String> {
+        self.ask(|tx| Cmd::Connect(peer, tx)).await?
+    }
+
+    /// The addresses the node listens on, each ending in `/p2p/<its id>`.
+    pub async fn addrs(&self) -> Result<Vec<Multiaddr>, String> {
+        let me = self.peer_id;
+        Ok(self
+            .ask(Cmd::Addrs)
+            .await?
+            .into_iter()
+            .map(|a| a.with(Protocol::P2p(me)))
+            .collect())
+    }
+
+    /// The peers with an open connection.
+    pub async fn peers(&self) -> Result<Vec<PeerId>, String> {
+        self.ask(Cmd::Peers).await
+    }
+
+    /// Open `protocol` to `target`: a peer id string (connected, or reachable at a learned address) or a multiaddr
+    /// ending in `/p2p/<id>` (dialled first). Returns the stream and the peer.
+    pub async fn open_stream(
+        &self,
+        target: &str,
+        protocol: &'static str,
+    ) -> Result<(Stream, PeerId), String> {
+        let peer = if target.starts_with('/') {
+            let addr: Multiaddr = target.parse().map_err(|e| format!("{target}: {e}"))?;
+            self.dial(addr).await?
+        } else {
+            let peer: PeerId = target
+                .parse()
+                .map_err(|e| format!("{target}: not a peer id: {e}"))?;
+            self.connect(peer).await?;
+            peer
+        };
+        let stream = self
+            .control
+            .clone()
+            .open_stream(peer, StreamProtocol::new(protocol))
+            .await
+            .map_err(|e| format!("{peer}: {protocol}: {e}"))?;
+        Ok((stream, peer))
+    }
+
+    /// Stop the node: close every connection and end its thread.
+    pub fn shutdown(&self) {
+        let _ = self.cmd.send(Cmd::Shutdown);
+    }
+}
+
+async fn run(
+    key: Keypair,
+    opts: NodeOptions,
+    rt: tokio::runtime::Handle,
+    ready: std::sync::mpsc::Sender<Result<NetNode, String>>,
+) {
+    let fail = |e: String| {
+        let _ = ready.send(Err(e));
+    };
+    let swarm = libp2p::SwarmBuilder::with_existing_identity(key)
+        .with_tokio()
+        .with_tcp(
+            tcp::Config::default().nodelay(true),
+            noise::Config::new,
+            yamux::Config::default,
+        );
+    let swarm = match swarm {
+        Ok(s) => s,
+        Err(e) => return fail(e.to_string()),
+    };
+    let agent = opts.agent.clone();
+    let swarm = swarm.with_behaviour(|k| Behaviour {
+        identify: identify::Behaviour::new(
+            identify::Config::new("ipfs/0.1.0".into(), k.public()).with_agent_version(agent),
+        ),
+        ping: ping::Behaviour::default(),
+        stream: libp2p_stream::Behaviour::new(),
+    });
+    let mut swarm = match swarm {
+        Ok(s) => s
+            .with_swarm_config(|c| c.with_idle_connection_timeout(opts.idle_timeout))
+            .build(),
+        Err(e) => return fail(e.to_string()),
+    };
+    let mut pending_listen = std::collections::HashSet::new();
+    for addr in &opts.listen {
+        match swarm.listen_on(addr.clone()) {
+            Ok(id) => {
+                pending_listen.insert(id);
+            }
+            Err(e) => return fail(format!("listen {addr}: {e}")),
+        }
+    }
+    // Bind every listener before handing out the node, so `addrs()` is complete from the first call.
+    while !pending_listen.is_empty() {
+        match swarm.select_next_some().await {
+            SwarmEvent::NewListenAddr { listener_id, .. } => {
+                pending_listen.remove(&listener_id);
+            }
+            SwarmEvent::ListenerError { error, .. } => return fail(format!("listen: {error}")),
+            SwarmEvent::ListenerClosed { reason: Err(e), .. } => {
+                return fail(format!("listen: {e}"))
+            }
+            _ => {}
+        }
+    }
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let node = NetNode {
+        peer_id: *swarm.local_peer_id(),
+        cmd: tx,
+        control: swarm.behaviour().stream.new_control(),
+        rt,
+    };
+    if ready.send(Ok(node)).is_err() {
+        return;
+    }
+
+    let mut book: HashMap<PeerId, BTreeSet<Multiaddr>> = HashMap::new();
+    let mut dials: HashMap<ConnectionId, oneshot::Sender<Result<PeerId, String>>> = HashMap::new();
+    let mut connects: BTreeMap<PeerId, Vec<oneshot::Sender<Result<(), String>>>> = BTreeMap::new();
+    loop {
+        tokio::select! {
+            cmd = rx.recv() => match cmd {
+                None | Some(Cmd::Shutdown) => break,
+                Some(Cmd::Dial(addr, tx)) => {
+                    let peer = peer_of(&addr);
+                    if let Some(p) = peer {
+                        if swarm.is_connected(&p) {
+                            let _ = tx.send(Ok(p));
+                            continue;
+                        }
+                        book.entry(p).or_default().insert(addr.clone());
+                    }
+                    let opts = DialOpts::unknown_peer_id().address(addr.clone()).build();
+                    let id = opts.connection_id();
+                    match swarm.dial(opts) {
+                        Ok(()) => { dials.insert(id, tx); }
+                        Err(e) => { let _ = tx.send(Err(format!("dial {addr}: {e}"))); }
+                    }
+                }
+                Some(Cmd::Connect(peer, tx)) => {
+                    if swarm.is_connected(&peer) {
+                        let _ = tx.send(Ok(()));
+                        continue;
+                    }
+                    let addrs: Vec<Multiaddr> = book.get(&peer).map(|s| s.iter().cloned().collect()).unwrap_or_default();
+                    if addrs.is_empty() {
+                        let _ = tx.send(Err(format!("{peer}: not connected and no address known")));
+                        continue;
+                    }
+                    let first = !connects.contains_key(&peer);
+                    connects.entry(peer).or_default().push(tx);
+                    if first {
+                        if let Err(e) = swarm.dial(DialOpts::peer_id(peer).addresses(addrs).build()) {
+                            for tx in connects.remove(&peer).unwrap_or_default() {
+                                let _ = tx.send(Err(format!("dial {peer}: {e}")));
+                            }
+                        }
+                    }
+                }
+                Some(Cmd::Addrs(tx)) => { let _ = tx.send(swarm.listeners().cloned().collect()); }
+                Some(Cmd::Peers(tx)) => { let _ = tx.send(swarm.connected_peers().cloned().collect()); }
+            },
+            ev = swarm.select_next_some() => match ev {
+                SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, .. } => {
+                    if endpoint.is_dialer() {
+                        let a = endpoint.get_remote_address().clone();
+                        let a = if peer_of(&a).is_some() { a } else { a.with(Protocol::P2p(peer_id)) };
+                        book.entry(peer_id).or_default().insert(a);
+                    }
+                    if let Some(tx) = dials.remove(&connection_id) { let _ = tx.send(Ok(peer_id)); }
+                    for tx in connects.remove(&peer_id).unwrap_or_default() { let _ = tx.send(Ok(())); }
+                }
+                SwarmEvent::OutgoingConnectionError { connection_id, peer_id, error } => {
+                    let msg = error.to_string();
+                    if let Some(tx) = dials.remove(&connection_id) { let _ = tx.send(Err(format!("dial: {msg}"))); }
+                    if let Some(p) = peer_id {
+                        if !swarm.is_connected(&p) {
+                            for tx in connects.remove(&p).unwrap_or_default() { let _ = tx.send(Err(format!("dial {p}: {msg}"))); }
+                        }
+                    }
+                }
+                SwarmEvent::Behaviour(BehaviourEvent::Identify(identify::Event::Received { peer_id, info, .. })) => {
+                    let set = book.entry(peer_id).or_default();
+                    for a in info.listen_addrs.into_iter().take(16) {
+                        set.insert(if peer_of(&a).is_some() { a } else { a.with(Protocol::P2p(peer_id)) });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}

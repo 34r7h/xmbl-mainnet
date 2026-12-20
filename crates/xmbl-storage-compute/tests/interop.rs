@@ -1,0 +1,651 @@
+//! The Rust shard and compute protocols against the JS ones, both ways, counted on both sides; and placement across
+//! Rust and JS peers. Needs node and the monorepo's packages (tests/js_peer.mjs); without them the JS halves are
+//! skipped, unless XMBL_INTEROP_REQUIRED=1, which makes a missing JS side a failure.
+#![cfg(feature = "net")]
+
+use futures::executor::block_on;
+use serde_json::{json, Map, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use xmbl_networking::net::{Keypair, NetNode, NodeOptions};
+use xmbl_storage_compute::cdc::CdcOptions;
+use xmbl_storage_compute::compute_slots::{ComputeSlots, SlotConfig};
+use xmbl_storage_compute::host_memory::HostProbe;
+use xmbl_storage_compute::net::{
+    now_ms, serve_compute, serve_shards, BlockingPlacement, ComputeClient, Placement,
+    PlacementOptions, ShardClient,
+};
+use xmbl_storage_compute::object_store::{ManifestSigner, ObjectStore};
+use xmbl_storage_compute::shard_index::shard_id;
+use xmbl_storage_compute::shard_store::{ShardStore, StoreOptions};
+
+struct Sig(String);
+impl ManifestSigner for Sig {
+    fn public_key(&self) -> String {
+        self.0.clone()
+    }
+    fn sign(&self, m: &[u8]) -> Result<String, String> {
+        Ok(sig_of(m))
+    }
+}
+fn sig_of(m: &[u8]) -> String {
+    xmbl_storage_compute::probe_proof(b"sig|", m)
+}
+fn verify(m: &[u8], sig: &str, _pk: &str) -> bool {
+    sig == sig_of(m)
+}
+
+const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+struct FakeHost;
+impl HostProbe for FakeHost {
+    fn totalmem(&mut self) -> f64 {
+        8.0 * GB
+    }
+    fn freemem(&mut self) -> f64 {
+        8.0 * GB
+    }
+    fn cpus(&mut self) -> f64 {
+        4.0
+    }
+}
+
+struct RustPeer {
+    node: NetNode,
+    store: Arc<Mutex<ShardStore>>,
+    slots: Arc<Mutex<ComputeSlots<FakeHost>>>,
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!(
+        "xsc-interop-{}-{name}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    let _ = std::fs::remove_dir_all(&d);
+    d
+}
+
+fn rust_peer(domain: Option<&str>) -> RustPeer {
+    rust_peer_in(domain, None)
+}
+
+/// A peer whose store is durable in `dir` (placement only uses durable peers), or in memory.
+fn rust_peer_in(domain: Option<&str>, dir: Option<PathBuf>) -> RustPeer {
+    let opts = NodeOptions {
+        listen: vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
+        ..NodeOptions::default()
+    };
+    let node = NetNode::start(Keypair::generate_ed25519(), opts).expect("start node");
+    let store = Arc::new(Mutex::new(ShardStore::open(StoreOptions {
+        capacity: 512 * 1024 * 1024,
+        accept_peer_puts: true,
+        failure_domain: domain.map(String::from),
+        dir,
+        ..StoreOptions::default()
+    })));
+    let cfg = SlotConfig {
+        slot_mem_mb: 1024.0,
+        reserve_mem_mb: 0.0,
+        ..SlotConfig::default()
+    };
+    let slots = Arc::new(Mutex::new(
+        ComputeSlots::new(cfg, FakeHost, now_ms()).expect("slots"),
+    ));
+    serve_shards(&node, store.clone()).expect("serve shards");
+    serve_compute(&node, slots.clone()).expect("serve compute");
+    RustPeer { node, store, slots }
+}
+
+impl RustPeer {
+    fn id(&self) -> String {
+        self.node.peer_id().to_string()
+    }
+    fn addr(&self) -> String {
+        block_on(self.node.addrs()).unwrap()[0].to_string()
+    }
+    fn count(&self) -> usize {
+        self.store.lock().unwrap().index.len()
+    }
+}
+
+struct JsPeer {
+    child: Child,
+    stdin: ChildStdin,
+    out: BufReader<ChildStdout>,
+    id: String,
+    addr: String,
+    seq: u64,
+}
+
+fn js_available() -> Option<PathBuf> {
+    let here = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = here.join("tests/js_peer.mjs");
+    let root = here.join("../..");
+    let ok = root
+        .join("packages/storage-compute/src/storage-node.js")
+        .exists()
+        && root.join("node_modules/libp2p").exists()
+        && Command::new("node")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+    if ok {
+        return Some(script);
+    }
+    if std::env::var("XMBL_INTEROP_REQUIRED").as_deref() == Ok("1") {
+        panic!("XMBL_INTEROP_REQUIRED=1 but node or the monorepo packages are missing");
+    }
+    eprintln!("skipping the JS half: node or the monorepo packages are missing");
+    None
+}
+
+impl JsPeer {
+    fn start(script: &PathBuf, domain: Option<&str>) -> JsPeer {
+        Self::start_in(script, domain, None)
+    }
+
+    fn start_in(script: &PathBuf, domain: Option<&str>, db: Option<&PathBuf>) -> JsPeer {
+        let mut cmd = Command::new("node");
+        if let Some(d) = db {
+            cmd.env("JS_DB", d);
+        }
+        cmd.arg(script)
+            .env("XMBL_MDNS", "0")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        if let Some(d) = domain {
+            cmd.env("JS_DOMAIN", d);
+        }
+        let mut child = cmd.spawn().expect("spawn node");
+        let stdin = child.stdin.take().unwrap();
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        let ready = loop {
+            let mut line = String::new();
+            assert!(
+                out.read_line(&mut line).unwrap() > 0,
+                "js peer exited before ready"
+            );
+            if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                if v.get("ready") == Some(&json!(true)) {
+                    break v;
+                }
+            }
+        };
+        JsPeer {
+            child,
+            stdin,
+            out,
+            id: ready["peer"].as_str().unwrap().into(),
+            addr: ready["addrs"][0].as_str().unwrap().into(),
+            seq: 0,
+        }
+    }
+
+    /// Run a command; `Ok(result)` or `Err((error, code))`.
+    fn call(&mut self, mut req: Value) -> Result<Value, (String, Value)> {
+        self.seq += 1;
+        req["seq"] = json!(self.seq);
+        writeln!(self.stdin, "{req}").unwrap();
+        loop {
+            let mut line = String::new();
+            assert!(self.out.read_line(&mut line).unwrap() > 0, "js peer exited");
+            let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if v["seq"] != json!(self.seq) {
+                continue;
+            }
+            return if v["ok"] == json!(true) {
+                Ok(v["result"].clone())
+            } else {
+                Err((v["error"].as_str().unwrap_or("").into(), v["code"].clone()))
+            };
+        }
+    }
+
+    fn ok(&mut self, req: Value) -> Value {
+        let what = req.to_string();
+        self.call(req)
+            .unwrap_or_else(|e| panic!("js {what}: {e:?}"))
+    }
+}
+
+impl Drop for JsPeer {
+    fn drop(&mut self) {
+        let _ = writeln!(self.stdin, "{}", json!({ "seq": 0, "cmd": "quit" }));
+        std::thread::sleep(Duration::from_millis(100));
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn b64(b: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::new();
+    for c in b.chunks(3) {
+        let n = (c[0] as u32) << 16
+            | (*c.get(1).unwrap_or(&0) as u32) << 8
+            | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            if i <= c.len() {
+                s.push(T[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                s.push('=');
+            }
+        }
+    }
+    s
+}
+
+fn unb64(s: &str) -> Vec<u8> {
+    let val = |c: u8| match c {
+        b'A'..=b'Z' => c - b'A',
+        b'a'..=b'z' => c - b'a' + 26,
+        b'0'..=b'9' => c - b'0' + 52,
+        b'+' => 62,
+        _ => 63,
+    };
+    let mut out = Vec::new();
+    for c in s.as_bytes().chunks(4) {
+        let n = c.iter().enumerate().fold(0u32, |n, (i, &x)| {
+            if x == b'=' {
+                n
+            } else {
+                n | (val(x) as u32) << (18 - 6 * i)
+            }
+        });
+        let pad = c.iter().filter(|&&x| x == b'=').count();
+        out.extend_from_slice(&n.to_be_bytes()[1..4 - pad]);
+    }
+    out
+}
+
+fn bytes(seed: u8, n: usize) -> Vec<u8> {
+    let mut x = (seed as u32).wrapping_mul(2654435761) | 1;
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as u8
+        })
+        .collect()
+}
+
+#[test]
+fn shards_rust_to_js_and_back() {
+    let Some(script) = js_available() else { return };
+    let r = rust_peer(None);
+    let mut j = JsPeer::start(&script, None);
+    block_on(r.node.dial(j.addr.parse().unwrap())).expect("rust dials js");
+    let c = ShardClient::new(r.node.clone()).with_timeout(Duration::from_secs(20));
+
+    // Rust calls a JS node.
+    let stat = block_on(c.peer_stat(&j.id)).expect("stat");
+    assert_eq!(stat["acceptPeerPuts"], json!(true));
+    assert_eq!(stat["capacity"], json!(512 * 1024 * 1024));
+    let shards: Vec<(u64, Vec<u8>)> = (0..3)
+        .map(|i| (i, bytes(i as u8 + 1, 100_000 + i as usize * 7)))
+        .collect();
+    let mut ids = Vec::new();
+    for (i, d) in &shards {
+        let meta: Map<String, Value> = [("objectId".to_string(), json!("obj-r"))]
+            .into_iter()
+            .collect();
+        let id = block_on(c.push_shard(&j.id, json!(i), d.clone(), meta, Some("obj-r")))
+            .expect("push to js");
+        assert_eq!(id, shard_id(i, d));
+        ids.push(id);
+    }
+    assert_eq!(
+        j.ok(json!({ "cmd": "count" })),
+        json!(3),
+        "JS holds the 3 shards Rust pushed"
+    );
+    let listed = block_on(c.list_peer_shards(&j.id, Some("obj-r"), None, None)).unwrap();
+    assert_eq!(listed["shards"].as_array().unwrap().len(), 3);
+    for ((i, d), id) in shards.iter().zip(&ids) {
+        let (index, got) = block_on(c.fetch_shard(&j.id, id)).expect("fetch from js");
+        assert_eq!((index, &got), (json!(i), d));
+        assert!(block_on(c.peer_has_shard(&j.id, id)).unwrap());
+        assert!(block_on(c.probe_peer(&j.id, id, d)).unwrap());
+    }
+    let missing = block_on(c.fetch_shard(&j.id, &"f".repeat(64))).unwrap_err();
+    assert_eq!(missing.code, "PEER_REFUSED");
+    assert!(missing.message.contains("not found"), "{}", missing.message);
+    for id in &ids {
+        let u = block_on(c.unref_shard(&j.id, id, Some("obj-r"))).expect("unref on js");
+        assert_eq!(u["deleted"], json!(true));
+    }
+    assert_eq!(
+        j.ok(json!({ "cmd": "count" })),
+        json!(0),
+        "JS dropped every shard once Rust unref'd"
+    );
+
+    // A JS node calls Rust.
+    let rid = r.id();
+    let st = j.ok(json!({ "cmd": "stat", "peer": rid }));
+    assert_eq!(st["free"], json!(512 * 1024 * 1024));
+    assert_eq!(st["failureDomain"], Value::Null);
+    let mut jids = Vec::new();
+    for (i, d) in &shards {
+        let id = j.ok(json!({ "cmd": "push", "peer": rid, "index": i, "data": b64(d), "ref": "obj-j", "meta": { "objectId": "obj-j" } }));
+        assert_eq!(id, json!(shard_id(i, d)));
+        jids.push(id.as_str().unwrap().to_string());
+    }
+    assert_eq!(r.count(), 3, "Rust holds the 3 shards JS pushed");
+    let l = j.ok(json!({ "cmd": "list", "peer": rid, "ref": "obj-j" }));
+    assert_eq!(l["shards"].as_array().unwrap().len(), 3);
+    for ((i, d), id) in shards.iter().zip(&jids) {
+        let f = j.ok(json!({ "cmd": "fetch", "peer": rid, "id": id }));
+        assert_eq!(f["index"], json!(i));
+        assert_eq!(unb64(f["data"].as_str().unwrap()), *d);
+        assert_eq!(
+            j.ok(json!({ "cmd": "has", "peer": rid, "id": id })),
+            json!(true)
+        );
+        assert_eq!(
+            j.ok(json!({ "cmd": "probe", "peer": rid, "id": id, "data": b64(d) })),
+            json!(true)
+        );
+    }
+    let (e, _) = j
+        .call(json!({ "cmd": "fetch", "peer": rid, "id": "f".repeat(64) }))
+        .unwrap_err();
+    assert!(e.contains("not found"), "{e}");
+    for id in &jids {
+        let u = j.ok(json!({ "cmd": "unref", "peer": rid, "id": id, "ref": "obj-j" }));
+        assert_eq!(u["deleted"], json!(true));
+    }
+    assert_eq!(r.count(), 0, "Rust dropped every shard once JS unref'd");
+    r.node.shutdown();
+}
+
+#[test]
+fn compute_rust_to_js_and_back() {
+    let Some(script) = js_available() else { return };
+    let r = rust_peer(None);
+    let mut j = JsPeer::start(&script, None);
+    block_on(r.node.dial(j.addr.parse().unwrap())).expect("rust dials js");
+    let c = ComputeClient::new(r.node.clone());
+
+    let cap = block_on(c.peer_capacity(&j.id)).expect("cap");
+    assert_eq!(
+        (
+            cap["totalSlots"].clone(),
+            cap["freeSlots"].clone(),
+            cap["lessee"].clone()
+        ),
+        (json!(4), json!(4), json!(true))
+    );
+    let lease =
+        block_on(c.lease_on(&j.id, 2, Some(30_000), json!({ "vm": "a" }))).expect("lease on js");
+    assert_eq!(
+        (lease["slots"].clone(), lease["peer"].clone()),
+        (json!(2), json!(j.id))
+    );
+    assert_eq!(
+        j.ok(json!({ "cmd": "leases" })).as_array().unwrap().len(),
+        1
+    );
+    let renewed = block_on(c.renew_on(&j.id, &lease, Some(60_000))).expect("renew on js");
+    assert!(renewed["expiresAt"].as_f64() > lease["expiresAt"].as_f64());
+    let found = block_on(c.find_capacity(&[j.id.clone()], 2));
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0]["freeSlots"], json!(2));
+    assert!(block_on(c.find_capacity(&[j.id.clone()], 3)).is_empty());
+    let rel = block_on(c.release_on(&j.id, &renewed)).expect("release on js");
+    assert_eq!(rel["released"], json!(true));
+    assert_eq!(
+        j.ok(json!({ "cmd": "leases" })).as_array().unwrap().len(),
+        0
+    );
+    let again = block_on(c.release_on(&j.id, &renewed)).unwrap_err();
+    assert_eq!(again.code, "NO_LEASE", "a refusal carries the peer's code");
+
+    let rid = r.id();
+    let cap = j.ok(json!({ "cmd": "cap", "peer": rid }));
+    assert_eq!(
+        (cap["totalSlots"].clone(), cap["lessee"].clone()),
+        (json!(4), json!(true))
+    );
+    let lease = j.ok(json!({ "cmd": "lease", "peer": rid, "slots": 3, "ttlMs": 30_000 }));
+    assert_eq!(lease["slots"], json!(3));
+    assert_eq!(
+        r.slots.lock().unwrap().leases(now_ms()).len(),
+        1,
+        "Rust holds the lease JS took"
+    );
+    let (e, code) = j
+        .call(json!({ "cmd": "lease", "peer": rid, "slots": 2 }))
+        .unwrap_err();
+    assert!(!e.is_empty() && code.is_string(), "{e} {code}");
+    let renewed = j.ok(json!({ "cmd": "renew", "peer": rid, "lease": lease, "ttlMs": 60_000 }));
+    assert!(renewed["expiresAt"].as_f64() > lease["expiresAt"].as_f64());
+    let found = j.ok(json!({ "cmd": "find", "peers": [rid], "slots": 1 }));
+    assert_eq!(found[0]["freeSlots"], json!(1));
+    let rel = j.ok(json!({ "cmd": "release", "peer": rid, "lease": renewed }));
+    assert_eq!(rel["released"], json!(true));
+    assert_eq!(
+        r.slots.lock().unwrap().leases(now_ms()).len(),
+        0,
+        "Rust dropped the lease JS released"
+    );
+    r.node.shutdown();
+}
+
+/// k = 2, m = 1 over three Rust peers and one JS peer, each its own failure domain; an object stored through
+/// ObjectStore comes back; a lost shard is repaired onto the peer that held none.
+#[test]
+fn placement_put_get_repair_across_rust_and_js() {
+    let script = js_available();
+    let root = scratch("placement");
+    let me = rust_peer(None);
+    let mut peers: Vec<RustPeer> = (0..3)
+        .map(|i| rust_peer_in(Some(&format!("rack-{i}")), Some(root.join(format!("r{i}")))))
+        .collect();
+    let jsdb = root.join("js");
+    let mut js = script
+        .as_ref()
+        .map(|s| JsPeer::start_in(s, Some("rack-js"), Some(&jsdb)));
+    if js.is_none() {
+        peers.push(rust_peer_in(Some("rack-3"), Some(root.join("r3"))));
+    }
+    let mut ids: Vec<String> = peers.iter().map(RustPeer::id).collect();
+    for p in &peers {
+        block_on(me.node.dial(p.addr().parse().unwrap())).unwrap();
+    }
+    if let Some(j) = &js {
+        block_on(me.node.dial(j.addr.parse().unwrap())).unwrap();
+        ids.push(j.id.clone());
+    }
+    let opts = PlacementOptions {
+        k: 2,
+        m: 1,
+        peers: Some(ids.clone()),
+        ..PlacementOptions::default()
+    };
+    let p = Placement::new(
+        ShardClient::new(me.node.clone()).with_timeout(Duration::from_secs(20)),
+        opts,
+    )
+    .unwrap();
+
+    let data = bytes(9, 300_001);
+    let mut rec = block_on(p.put("obj-1", &data, None)).expect("put");
+    let shards = rec["shards"].as_array().unwrap().clone();
+    assert_eq!(shards.len(), 3);
+    let held: std::collections::HashSet<&str> =
+        shards.iter().map(|s| s["peer"].as_str().unwrap()).collect();
+    assert_eq!(held.len(), 3, "three distinct peers");
+    let count_on = |id: &str, js: &mut Option<JsPeer>| -> usize {
+        if let Some(r) = peers.iter().find(|r| r.id() == id) {
+            return r.count();
+        }
+        js.as_mut()
+            .unwrap()
+            .ok(json!({ "cmd": "count" }))
+            .as_u64()
+            .unwrap() as usize
+    };
+    let total: usize = ids.iter().map(|id| count_on(id, &mut js)).sum();
+    assert_eq!(total, 3, "3 shards stored across the peers");
+    assert_eq!(block_on(p.get(&rec)).unwrap(), data);
+
+    // Lose shard 0: its holder drops it.
+    let lost = shards[0].clone();
+    let lost_peer = lost["peer"].as_str().unwrap().to_string();
+    let lost_id = lost["shardId"].as_str().unwrap().to_string();
+    match peers.iter().find(|r| r.id() == lost_peer) {
+        Some(r) => r.store.lock().unwrap().delete_shard(&lost_id),
+        None => {
+            // A JS holder: drop it through the protocol, as this node is the writer.
+            block_on(p.shards.unref_shard(&lost_peer, &lost_id, None)).unwrap();
+        }
+    }
+    assert_eq!(
+        block_on(p.get(&rec)).unwrap(),
+        data,
+        "any 2 of 3 still read"
+    );
+    let report = block_on(p.repair(&mut rec, Some(0))).expect("repair");
+    assert_eq!(report["repaired"].as_array().unwrap().len(), 1, "{report}");
+    assert_eq!(rec["epoch"], json!(2));
+    let to = report["repaired"][0]["to"].as_str().unwrap().to_string();
+    assert!(
+        !held.contains(to.as_str()),
+        "moved to the peer that held none"
+    );
+    assert_eq!(
+        count_on(&to, &mut js),
+        1,
+        "the fresh peer holds the rebuilt shard"
+    );
+    assert_eq!(block_on(p.get(&rec)).unwrap(), data);
+
+    let del = block_on(p.delete(&rec, None));
+    assert_eq!(del["failed"], json!([]));
+    let total: usize = ids.iter().map(|id| count_on(id, &mut js)).sum();
+    assert_eq!(total, 0, "every shard gone after delete");
+
+    // The same placement under an ObjectStore: a 700 kB object, chunked, sealed and placed; read back; one chunk's
+    // shard lost and repaired through the object's own placements; then dropped.
+    let backend = BlockingPlacement::new(p);
+    let place = backend.0.clone();
+    let mut os = ObjectStore::new(backend, CdcOptions::default());
+    let signer = Sig("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=".into());
+    let body = bytes(42, 700_000);
+    let mut obj = os
+        .put_stream(&signer, &body[..], None, Some("vm-disk"))
+        .expect("put_stream");
+    assert!(
+        obj.placements.len() >= 3,
+        "several chunks placed: {}",
+        obj.placements.len()
+    );
+    let shards_now: usize = ids.iter().map(|id| count_on(id, &mut js)).sum();
+    assert_eq!(
+        shards_now,
+        obj.placements.len() * 3,
+        "3 shards a chunk on the peers"
+    );
+    assert_eq!(os.get_object(&obj, &verify).unwrap(), body);
+    let streamed: Vec<u8> = os
+        .get_stream(&obj, &verify)
+        .unwrap()
+        .flat_map(|c| c.unwrap())
+        .collect();
+    assert_eq!(streamed, body);
+    let (cid, crec) = obj
+        .placements
+        .iter()
+        .next()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .unwrap();
+    let s0 = &crec["shards"][0];
+    block_on(place.shards.unref_shard(
+        s0["peer"].as_str().unwrap(),
+        s0["shardId"].as_str().unwrap(),
+        None,
+    ))
+    .unwrap();
+    let reports = block_on(place.repair_object(&mut obj, Some(0)));
+    let moved: usize = reports
+        .iter()
+        .map(|r| r["repaired"].as_array().map_or(0, Vec::len))
+        .sum();
+    assert_eq!(moved, 1, "{reports:?}");
+    assert_eq!(obj.placements[&cid]["epoch"], json!(2));
+    assert_eq!(os.get_object(&obj, &verify).unwrap(), body);
+    os.drop_object(&obj, &[], None).expect("drop");
+    let left: usize = ids.iter().map(|id| count_on(id, &mut js)).sum();
+    assert_eq!(left, 0, "every shard gone after drop_object");
+    me.node.shutdown();
+    drop(js);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The peer id of the libp2p key file at `path` as the JS node computes it (loading, or creating, the file).
+fn js_peer_id_of(path: &std::path::Path) -> Result<String, String> {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+    let script = r#"
+        const { loadOrCreatePeerKey } = await import(process.env.XMBL_ROOT + '/packages/networking/src/peer-identity.js');
+        const { peerIdFromPrivateKey } = await import('@libp2p/peer-id');
+        const { privateKey } = await loadOrCreatePeerKey(process.env.KEY);
+        console.log(peerIdFromPrivateKey(privateKey).toString());
+    "#;
+    let out = Command::new("node")
+        .args(["--input-type=module", "-e", script])
+        .current_dir(&root)
+        .env("XMBL_ROOT", &root)
+        .env("KEY", path)
+        .output()
+        .unwrap();
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).to_string())
+    }
+}
+
+/// A Rust node started on a JS node's data keeps its peer id, and the other way round; a corrupt key file is an
+/// error and is left as it was, never replaced by a new key.
+#[test]
+fn peer_key_file_is_shared_with_js() {
+    if js_available().is_none() {
+        return;
+    }
+    use xmbl_networking::net::load_or_create_peer_key;
+    let dir = scratch("peerkey");
+
+    let js_made = dir.join("js/libp2p-peer.key");
+    let js_id = js_peer_id_of(&js_made).expect("js creates a key");
+    let (key, created) = load_or_create_peer_key(&js_made).unwrap();
+    assert!(!created);
+    assert_eq!(key.public().to_peer_id().to_string(), js_id);
+
+    let rust_made = dir.join("rust/libp2p-peer.key");
+    let (key, created) = load_or_create_peer_key(&rust_made).unwrap();
+    assert!(created);
+    assert_eq!(
+        js_peer_id_of(&rust_made).expect("js loads a rust key"),
+        key.public().to_peer_id().to_string()
+    );
+
+    let bad = dir.join("bad/libp2p-peer.key");
+    std::fs::create_dir_all(bad.parent().unwrap()).unwrap();
+    std::fs::write(&bad, b"not a key").unwrap();
+    assert!(load_or_create_peer_key(&bad).is_err());
+    assert_eq!(std::fs::read(&bad).unwrap(), b"not a key");
+    let _ = std::fs::remove_dir_all(&dir);
+}

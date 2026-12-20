@@ -63,8 +63,17 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      # The storage-compute interop test runs a JS peer (packages/networking, storage-node, compute-slots) against
+      # the Rust protocols. REQUIRED here: a missing node or node_modules fails the test instead of skipping it.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --no-audit --no-fund
       - run: cargo build --workspace --all-features
       - run: cargo test --workspace --all-features
+        env:
+          XMBL_INTEROP_REQUIRED: "1"
       - run: cargo fmt --all -- --check
         continue-on-error: true
       - run: cargo clippy --workspace -- -D warnings
