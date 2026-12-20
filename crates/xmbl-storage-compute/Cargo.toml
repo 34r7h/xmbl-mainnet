@@ -20,7 +20,7 @@ aes-gcm = "0.10"
 hex = "0.4"
 xmbl-cubic-ledger = { version = "0.1.11", path = "../xmbl-cubic-ledger" }
 xmbl-identity = { version = "0.1.11", path = "../xmbl-identity" }
-xmbl-networking = { version = "0.1.37", path = "../xmbl-networking", optional = true }
+xmbl-networking = { version = "0.1.38", path = "../xmbl-networking", optional = true }
 futures = { version = "0.3", optional = true }
 tokio = { version = "1", optional = true, features = ["rt", "sync", "time", "macros"] }
 

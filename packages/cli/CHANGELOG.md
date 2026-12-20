@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.38
+
+### Patch Changes
+
+- Updated dependencies [886bb5b]
+  - @xmbl/cubic-ledger@0.1.38
+  - @xmbl/consensus@0.1.38
+  - @xmbl/identity@0.1.38
+  - @xmbl/networking@0.1.38
+  - @xmbl/simulator@0.1.38
+  - @xmbl/state-machine@0.1.38
+  - @xmbl/storage-compute@0.1.38
+
 ## 0.1.37
 
 ### Patch Changes
