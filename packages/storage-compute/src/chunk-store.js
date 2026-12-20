@@ -67,6 +67,37 @@ export function chunkCDC(buf, { min = 16 * 1024, avg = 64 * 1024, max = 256 * 10
   return out;
 }
 
+/**
+ * chunkCDC over a stream: yields the SAME chunks chunkCDC yields for the concatenated input (a cut only looks `max`
+ * bytes ahead, so it is taken once `max` bytes are buffered or the input ended). Holds at most max + one input piece.
+ * @param {AsyncIterable<Buffer|Uint8Array>|Iterable<Buffer|Uint8Array>} source
+ * @returns {AsyncGenerator<Buffer>}
+ */
+export async function* chunkCDCStream(source, { min = 16 * 1024, avg = 64 * 1024, max = 256 * 1024 } = {}) {
+  if (!(min > 0 && min <= avg && avg <= max)) throw new Error('chunkCDC: require 0 < min <= avg <= max');
+  const bits = Math.round(Math.log2(avg));
+  const maskS = topMask(Math.min(32, bits + 1));
+  const maskL = topMask(Math.max(1, bits - 1));
+  let buf = Buffer.alloc(0);
+  for await (const part of source) {
+    if (!part || part.length === 0) continue;
+    const b = Buffer.isBuffer(part) ? part : Buffer.from(part.buffer ?? part, part.byteOffset ?? 0, part.byteLength ?? part.length);
+    buf = buf.length ? Buffer.concat([buf, b]) : b;
+    let off = 0;
+    while (buf.length - off >= max) {
+      const len = cutPoint(buf, off, buf.length, min, avg, max, maskS, maskL);
+      yield Buffer.from(buf.subarray(off, off + len)); // a copy: the caller may keep it past the next refill
+      off += len;
+    }
+    buf = off ? buf.subarray(off) : buf;
+  }
+  for (let off = 0; off < buf.length;) {
+    const len = cutPoint(buf, off, buf.length, min, avg, max, maskS, maskL);
+    yield Buffer.from(buf.subarray(off, off + len));
+    off += len;
+  }
+}
+
 // ── CRYPTO ──
 function deriveChunkKey(objectKey, ptHashHex) {
   const okm = Buffer.from(hkdfSync('sha256', objectKey, Buffer.alloc(0), Buffer.from('xmbl-chunk|' + ptHashHex), 44));
@@ -186,10 +217,23 @@ export class EncryptedChunkStore {
    * @returns {Promise<{manifest:object, signature:string, publicKey:string, objectKey:Buffer, placements:object, stats:object}>}
    */
   async putObject(plaintext, { base = null, ref } = {}) {
+    const pt = Buffer.isBuffer(plaintext) ? plaintext : Buffer.from(plaintext);
+    return this.putStream([pt], { base, ref });
+  }
+
+  /**
+   * putObject over a stream, for objects that do not fit in memory (a multi-GB snapshot): `source` is any async
+   * iterable of Buffers (a Node Readable, a file stream, an async generator). Chunks are cut, encrypted and uploaded
+   * as they arrive with at most `concurrency` uploads in flight, so memory stays bounded by
+   * concurrency × (one chunk + its shards) + `cdc.max`, whatever the object's size. Same chunks, ids, `base`
+   * reuse, `ref`, result and stats as putObject (putObject is putStream over one Buffer). A chunk whose upload
+   * fails `tries` times stops the read and rejects with that error.
+   * @returns {Promise<{manifest:object, signature:string, publicKey:string, objectKey:Buffer, placements:object, stats:object}>}
+   */
+  async putStream(source, { base = null, ref } = {}) {
     if (!this.signer || typeof this.signer.sign !== 'function' || !this.signer.publicKey) {
       throw new Error('EncryptedChunkStore.putObject: a signer with sign() and publicKey is required');
     }
-    const pt = Buffer.isBuffer(plaintext) ? plaintext : Buffer.from(plaintext);
     let objectKey = randomBytes(32);
     const reusable = new Map(); // chunk id -> placement (or true) carried from the base
     if (base) {
@@ -202,36 +246,49 @@ export class EncryptedChunkStore {
     const objectId = randomBytes(16).toString('hex');
     const chunks = [];
     const ptHashes = [];
-    const toUpload = new Map(); // id -> blob
+    const seen = new Set();
     const placements = {};
-    let reused = 0;
-    for (const piece of chunkCDC(pt, this.cdc)) {
+    let reused = 0, uploaded = 0, bytesUploaded = 0, size = 0;
+    const inflight = new Set();
+    let failed = null;
+    const upload = async (id, blob) => {
+      for (let t = 1; ; t++) {
+        try {
+          const res = await this.backend.put(id, blob, ref !== undefined ? { ref } : {});
+          if (res !== undefined && res !== id) placements[id] = res;
+          uploaded++; bytesUploaded += blob.length;
+          return;
+        } catch (err) {
+          if (t >= this.tries) throw err;
+          await new Promise((r) => setTimeout(r, this.backoffMs * 2 ** (t - 1)));
+        }
+      }
+    };
+    for await (const piece of chunkCDCStream(source, this.cdc)) {
+      if (failed) break;
+      size += piece.length;
       const h = sha256hex(piece);
       const { key, nonce } = deriveChunkKey(objectKey, h);
       const blob = gcmSeal(key, nonce, piece);
       const id = sha256hex(blob);
-      if (!(id in placements) && !toUpload.has(id)) {
-        if (reusable.has(id)) { const pl = reusable.get(id); if (pl !== true) placements[id] = pl; else placements[id] = undefined; reused++; }
-        else toUpload.set(id, blob);
-      }
       chunks.push({ id, size_ct: blob.length });
       ptHashes.push(h);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      if (reusable.has(id)) { const pl = reusable.get(id); if (pl !== true) placements[id] = pl; reused++; continue; }
+      const p = upload(id, blob).catch((err) => { failed ??= err; }).finally(() => inflight.delete(p));
+      inflight.add(p);
+      if (inflight.size >= Math.max(1, this.concurrency)) await Promise.race(inflight);
     }
-    const uploads = [...toUpload.entries()];
-    let bytesUploaded = 0;
-    await mapLimit(uploads, this.concurrency, async ([id, blob]) => {
-      const res = await this.backend.put(id, blob, ref !== undefined ? { ref } : {});
-      if (res !== undefined && res !== id) placements[id] = res;
-      bytesUploaded += blob.length;
-    }, { tries: this.tries, backoffMs: this.backoffMs });
-    for (const id of Object.keys(placements)) if (placements[id] === undefined) delete placements[id];
-    const stats = { chunks: chunks.length, unique: uploads.length + reused, uploaded: uploads.length, reused, bytesUploaded };
+    await Promise.all(inflight);
+    if (failed) throw failed;
+    const stats = { chunks: chunks.length, unique: uploaded + reused, uploaded, reused, bytesUploaded };
     const encryptedIndex = gcmSeal(deriveIndexKey(objectKey), randomBytes(12),
       Buffer.from(JSON.stringify(ptHashes)), Buffer.from(objectId)).toString('base64');
     const manifest = {
       v: 1,
       objectId,
-      size: pt.length,
+      size,
       chunks,
       encryptedIndex,
       created: Date.now(),
@@ -287,6 +344,63 @@ export class EncryptedChunkStore {
     const out = Buffer.concat(parts);
     if (out.length !== manifest.size) throw new Error('integrity: reassembled size does not match manifest');
     return out;
+  }
+
+  /**
+   * getObject as a stream: yields the plaintext chunk by chunk, in order, fetching up to `concurrency` chunks ahead,
+   * so a multi-GB object restores with memory bounded by the window, not the object. Every chunk is integrity-checked
+   * as in getObject; a chunk that repeats within the last `cacheChunks` (default 256) positions is not fetched
+   * again. The total length is checked against the manifest after the last chunk; on any failure the generator
+   * throws, so a consumer writing to disk must treat a throw as a partial file.
+   * @returns {AsyncGenerator<Buffer>}
+   */
+  async *getStream({ manifest, signature, objectKey, publicKey, placements }, { cacheChunks = 256 } = {}) {
+    await verifyManifest({ manifest, signature, publicKey }, this._verify);
+    const key = Buffer.isBuffer(objectKey) ? objectKey : Buffer.from(objectKey || [], typeof objectKey === 'string' ? 'base64' : undefined);
+    if (key.length !== 32) throw new Error('decryption failed: objectKey must be 32 bytes');
+    const ptHashes = JSON.parse(gcmOpen(deriveIndexKey(key), Buffer.from(manifest.encryptedIndex, 'base64'),
+      Buffer.from(manifest.objectId)).toString('utf8'));
+    if (!Array.isArray(ptHashes) || ptHashes.length !== manifest.chunks.length) {
+      throw new Error('integrity: encrypted index does not match the manifest chunk list');
+    }
+    const fetchOne = async (id) => {
+      for (let t = 1; ; t++) {
+        try {
+          const raw = await this.backend.get(id, placements?.[id]);
+          if (!raw) throw new Error(`integrity: chunk ${id} missing from backend`);
+          const blob = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+          if (sha256hex(blob) !== id) throw new Error(`integrity: chunk ${id} does not hash to its id`);
+          return blob;
+        } catch (err) {
+          if (t >= this.tries) throw err;
+          await new Promise((r) => setTimeout(r, this.backoffMs * 2 ** (t - 1)));
+        }
+      }
+    };
+    const recent = new Map(); // id -> Promise<blob>, insertion-ordered: the oldest is evicted first
+    const want = (i) => {
+      const { id } = manifest.chunks[i];
+      let p = recent.get(id);
+      if (p) { recent.delete(id); recent.set(id, p); return p; }
+      p = fetchOne(id);
+      p.catch(() => {}); // observed when its turn comes; never an unhandled rejection meanwhile
+      recent.set(id, p);
+      while (recent.size > Math.max(cacheChunks, this.concurrency + 1)) recent.delete(recent.keys().next().value);
+      return p;
+    };
+    const window = [];
+    const n = manifest.chunks.length;
+    let ahead = 0;
+    let total = 0;
+    for (let i = 0; i < n; i++) {
+      while (ahead < n && ahead < i + Math.max(1, this.concurrency)) window.push(want(ahead++));
+      const blob = await window.shift();
+      const piece = gcmOpen(deriveChunkKey(key, ptHashes[i]).key, blob);
+      if (sha256hex(piece) !== ptHashes[i]) throw new Error(`integrity: chunk ${manifest.chunks[i].id} plaintext hash mismatch`);
+      total += piece.length;
+      yield piece;
+    }
+    if (total !== manifest.size) throw new Error('integrity: reassembled size does not match manifest');
   }
 }
 

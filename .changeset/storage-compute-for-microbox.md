@@ -21,3 +21,9 @@ It schedules capacity; it runs no workload.
 ComputeSlots counts memory the host can hand a new workload (host-memory.js), not `os.freemem()`: on darwin
 free + inactive + purgeable + speculative pages from `vm_stat`, on linux `MemAvailable` capped by the cgroup v2 headroom.
 Measured on an 18 GB Mac: `os.freemem()` 80 MB offered 0 slots of 2 GB; the probe reads 5.7 GB and offers 2.
+
+`EncryptedChunkStore.putStream(asyncIterable, {base, ref})` and `getStream(obj)` (an async generator) move objects
+that do not fit in memory: chunks are cut (`chunkCDCStream`, the same cuts as `chunkCDC`), encrypted and uploaded or
+fetched with at most `concurrency` in flight. Measured, 1 GiB through 3 storage peers (k=2 m=1), client and peers in one
+process: put 8.0 s, RSS +55 MB; get 3.7 s, RSS +143 MB; sha256 identical. `putObject` is `putStream` over one Buffer
+(a 256 MB `putObject` held +498 MB).
