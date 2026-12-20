@@ -12,7 +12,15 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '../../..');
 const { XNNode } = await import(join(root, 'packages/networking/index.js'));
 const { ConsensusGossip, everyLivePeerHas } = await import(join(root, 'packages/consensus/src/gossip.js'));
 
-class Libp2pOnlyGossip extends ConsensusGossip { async _initSwarm() {} }
+// Every presence message as it arrived, by address, so the test can read fields JS core does not keep.
+const rawPresence = new Map();
+class Libp2pOnlyGossip extends ConsensusGossip {
+  async _initSwarm() {}
+  _handleMessage(message) {
+    if (message && message.type === 'presence' && message.address) rawPresence.set(message.address, message);
+    return super._handleMessage(message);
+  }
+}
 
 const self = process.env.JS_ADDRESS || 'xmbjs0000000000000000000000000000000000000';
 const roles = { validate: true, lead: true, storage: false, compute: false, relay: false };
@@ -24,7 +32,9 @@ gossip.on('presence:received', ({ address, publicKey, roles, caps, version, seen
   if (!address || address === self) return;
   peerRegistry.set(address, { publicKey, roles: roles || {}, caps: caps || [], version: version || null, seen: seen || null, lastSeen: Date.now() });
 });
-const announce = () => gossip.broadcastPresence({ address: self, publicKey: 'SlMtUEs=', roles, version: '0.1.31' }).catch(() => {});
+// Extra presence fields the test sets (a JS node states no peerId or multiaddrs; this one can, to lie with them).
+let extra = {};
+const announce = () => gossip.broadcastPresence({ address: self, publicKey: 'SlMtUEs=', roles, version: '0.1.31', ...extra }).catch(() => {});
 xn.on('peer:connected', () => announce());
 const timer = setInterval(announce, 4000);
 
@@ -45,6 +55,8 @@ const cmds = {
   },
   connect: async ({ addr }) => { await xn.connect(addr); return true; },
   registry: async () => Object.fromEntries(peerRegistry),
+  raw_presence: async ({ address }) => rawPresence.get(address) || null,
+  set_extra: async ({ fields }) => { extra = fields || {}; announce(); return true; },
   can_batch: async () => everyLivePeerHas(peerRegistry, self, 'batch', 20000),
   quit: async () => { setTimeout(async () => { clearInterval(timer); clearInterval(impostor); await xn.stop?.(); process.exit(0); }, 10); return true; },
 };

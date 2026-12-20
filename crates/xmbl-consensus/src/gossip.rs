@@ -32,8 +32,38 @@ pub fn presence_version(v: &Value) -> Option<String> {
     ok.then(|| s.to_string())
 }
 
-/// A node's presence: who it is, what it runs, and what it reads.
-#[derive(Debug, Clone, PartialEq)]
+/// The most multiaddrs a presence carries, or a registry entry keeps.
+pub const MAX_PRESENCE_ADDRS: usize = 16;
+
+/// A libp2p peer id as a presence states it: 1–128 base58 characters, and nothing else.
+pub fn presence_peer_id(v: &Value) -> Option<String> {
+    let s = v.as_str()?;
+    let ok = !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'O' | b'I' | b'l'));
+    ok.then(|| s.to_string())
+}
+
+/// The multiaddrs a presence states: strings that start with `/`, of at most 256 bytes, the first
+/// [`MAX_PRESENCE_ADDRS`] of them, each once. Anything else is dropped. They are untrusted: a receiver keeps only
+/// those it checked are for the peer id that signed the message.
+pub fn presence_addrs(v: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for a in v.as_array().into_iter().flatten().filter_map(Value::as_str) {
+        if a.starts_with('/') && a.len() <= 256 && !out.iter().any(|o| o == a) {
+            out.push(a.to_string());
+            if out.len() == MAX_PRESENCE_ADDRS {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// A node's presence: who it is, what it runs, and what it reads. `peer_id` and `multiaddrs` are where it can be
+/// dialled (a Rust node states them; a JS node does not, and a JS receiver ignores them).
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Presence {
     pub address: String,
     pub public_key: Option<String>,
@@ -41,6 +71,8 @@ pub struct Presence {
     pub caps: Vec<String>,
     pub version: Option<String>,
     pub seen: Option<String>,
+    pub peer_id: Option<String>,
+    pub multiaddrs: Vec<String>,
 }
 
 /// One gossip message as a receiver handles it (a `batch` is already expanded).
@@ -115,6 +147,8 @@ fn handle(m: &Value, out: &mut Vec<Gossip>, top: bool) {
                     .unwrap_or_default(),
                 version: presence_version(&m["version"]),
                 seen: presence_version(&m["seen"]),
+                peer_id: presence_peer_id(&m["peerId"]),
+                multiaddrs: presence_addrs(&m["multiaddrs"]),
             }))
         }
         "batch" if top => {
@@ -152,7 +186,8 @@ fn handle(m: &Value, out: &mut Vec<Gossip>, top: bool) {
 
 /// The presence message this node publishes, as `broadcastPresence` builds it: the presence fields, `caps`, `ts`,
 /// and any `extra` fields (a JS receiver ignores fields it does not read). `version` and `seen` are left out when
-/// `None` — a JS node hands a newer version it hears to its OTA loop.
+/// `None` — a JS node hands a newer version it hears to its OTA loop. `peerId` is left out when `None`, and
+/// `multiaddrs` when empty.
 pub fn encode_presence(p: &Presence, ts_ms: u64, extra: Option<&Map<String, Value>>) -> Vec<u8> {
     let mut m = Map::new();
     m.insert("type".into(), json!("presence"));
@@ -167,6 +202,12 @@ pub fn encode_presence(p: &Presence, ts_ms: u64, extra: Option<&Map<String, Valu
     if let Some(v) = &p.seen {
         m.insert("seen".into(), json!(v));
     }
+    if let Some(v) = &p.peer_id {
+        m.insert("peerId".into(), json!(v));
+    }
+    if !p.multiaddrs.is_empty() {
+        m.insert("multiaddrs".into(), json!(p.multiaddrs));
+    }
     if let Some(e) = extra {
         for (k, v) in e {
             m.entry(k.clone()).or_insert_with(|| v.clone());
@@ -177,7 +218,9 @@ pub fn encode_presence(p: &Presence, ts_ms: u64, extra: Option<&Map<String, Valu
     serde_json::to_vec(&Value::Object(m)).unwrap_or_default()
 }
 
-/// What a node knows of one peer from its presence.
+/// What a node knows of one peer from its presence. `peer_id` and `multiaddrs` are the presence's own: a caller
+/// that knows who signed the message sets them first (the Rust daemon puts the signer's peer id there, and only
+/// addresses for that peer id).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PeerEntry {
     pub public_key: Option<String>,
@@ -185,6 +228,8 @@ pub struct PeerEntry {
     pub caps: Vec<String>,
     pub version: Option<String>,
     pub last_seen: u64,
+    pub peer_id: Option<String>,
+    pub multiaddrs: Vec<String>,
 }
 
 /// The address → peer registry presence gossip fills (core/index.js `peerRegistry`).
@@ -215,6 +260,8 @@ impl PeerRegistry {
                 caps: p.caps.clone(),
                 version: p.version.clone(),
                 last_seen: now_ms,
+                peer_id: p.peer_id.clone(),
+                multiaddrs: p.multiaddrs.clone(),
             },
         );
         true
@@ -232,14 +279,15 @@ impl PeerRegistry {
         every_live_peer_has(self, cap, ttl_ms, now_ms)
     }
 
-    /// The registry as JSON, live peers only, keyed by address.
+    /// The registry as JSON, live peers only, keyed by address. `peerId` is null and `multiaddrs` empty for a peer
+    /// whose presence did not say.
     pub fn to_json(&self, ttl_ms: u64, now_ms: u64) -> Value {
         let mut m = Map::new();
         for (a, e) in self.live(ttl_ms, now_ms) {
             m.insert(
                 a.clone(),
                 json!({ "publicKey": e.public_key, "roles": e.roles, "caps": e.caps, "version": e.version,
-                        "lastSeen": e.last_seen }),
+                        "lastSeen": e.last_seen, "peerId": e.peer_id, "multiaddrs": e.multiaddrs }),
             );
         }
         Value::Object(m)
@@ -289,6 +337,72 @@ mod tests {
         assert_eq!(p.version.as_deref(), Some("0.1.31"));
         assert_eq!(p.seen, None);
         assert_eq!(decode(&encode_presence(p, 1, None)), got);
+        assert_eq!((p.peer_id.clone(), p.multiaddrs.len()), (None, 0));
+        let wire: Value = serde_json::from_slice(&encode_presence(p, 1, None)).unwrap();
+        assert!(wire.get("peerId").is_none() && wire.get("multiaddrs").is_none());
+    }
+
+    #[test]
+    fn presence_states_a_peer_id_and_multiaddrs_and_drops_bad_ones() {
+        let id = "12D3KooWGzXmPsKkSQa7gbdbxYJyBd3cnRZ7zdwR5Ueq8wDFa1aB";
+        let mut addrs: Vec<Value> = vec![
+            json!(format!("/ip4/10.0.0.1/tcp/4001/p2p/{id}")),
+            json!("/ip4/10.0.0.1/tcp/4001"),
+            json!("/ip4/10.0.0.1/tcp/4001"),
+            json!("ip4/no-slash"),
+            json!(7),
+            json!(format!("/{}", "a".repeat(256))),
+        ];
+        addrs.extend((0..20).map(|i| json!(format!("/ip4/10.0.1.{i}/tcp/1"))));
+        let raw =
+            json!({ "type": "presence", "address": "xmbabc", "peerId": id, "multiaddrs": addrs });
+        let got = decode(raw.to_string().as_bytes());
+        let Gossip::Presence(p) = &got[0] else {
+            panic!("{got:?}")
+        };
+        assert_eq!(p.peer_id.as_deref(), Some(id));
+        assert_eq!(p.multiaddrs.len(), MAX_PRESENCE_ADDRS);
+        assert_eq!(p.multiaddrs[0], format!("/ip4/10.0.0.1/tcp/4001/p2p/{id}"));
+        assert_eq!(p.multiaddrs[1], "/ip4/10.0.0.1/tcp/4001");
+        assert_eq!(p.multiaddrs[2], "/ip4/10.0.1.0/tcp/1");
+        assert_eq!(decode(&encode_presence(p, 1, None)), got);
+        for bad in [
+            json!(""),
+            json!("0Oo"),
+            json!("a/b"),
+            json!(5),
+            json!("x".repeat(129)),
+        ] {
+            let raw = json!({ "type": "presence", "address": "xmbabc", "peerId": bad });
+            let got = decode(raw.to_string().as_bytes());
+            assert!(
+                matches!(&got[0], Gossip::Presence(p) if p.peer_id.is_none()),
+                "{raw}"
+            );
+        }
+        let mut r = PeerRegistry::new(None);
+        assert!(r.observe(p, 5));
+        let j = r.to_json(10, 5);
+        assert_eq!(j["xmbabc"]["peerId"], json!(id));
+        assert_eq!(
+            j["xmbabc"]["multiaddrs"].as_array().unwrap().len(),
+            MAX_PRESENCE_ADDRS
+        );
+        r.observe(
+            &Presence {
+                address: "xmbdef".into(),
+                ..Presence::default()
+            },
+            5,
+        );
+        let j = r.to_json(10, 5);
+        assert_eq!(
+            (
+                j["xmbdef"]["peerId"].clone(),
+                j["xmbdef"]["multiaddrs"].clone()
+            ),
+            (Value::Null, json!([]))
+        );
     }
 
     #[test]
@@ -329,8 +443,7 @@ mod tests {
             public_key: None,
             roles: Map::new(),
             caps: caps.iter().map(|c| c.to_string()).collect(),
-            version: None,
-            seen: None,
+            ..Presence::default()
         };
         assert!(!r.every_live_peer_has("batch", 100, 0));
         assert!(!r.observe(&p("me", &["batch"]), 0));

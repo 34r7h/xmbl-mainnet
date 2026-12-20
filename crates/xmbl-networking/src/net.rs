@@ -123,6 +123,7 @@ enum Cmd {
     Connect(PeerId, oneshot::Sender<Result<(), String>>),
     Addrs(oneshot::Sender<Vec<Multiaddr>>),
     Peers(oneshot::Sender<Vec<PeerId>>),
+    KnownAddrs(PeerId, oneshot::Sender<Vec<Multiaddr>>),
     Subscribe(String, oneshot::Sender<Result<(), String>>),
     Unsubscribe(String, oneshot::Sender<()>),
     Publish(String, Vec<u8>, oneshot::Sender<Result<(), String>>),
@@ -219,6 +220,12 @@ impl NetNode {
             .into_iter()
             .map(|a| a.with(Protocol::P2p(me)))
             .collect())
+    }
+
+    /// The addresses this node knows for `peer`, each ending in `/p2p/<peer>`: those it dialled it on and those the
+    /// peer's identify listed (at most 16 of them per identify). Empty for a peer it never met.
+    pub async fn known_addrs(&self, peer: PeerId) -> Result<Vec<Multiaddr>, String> {
+        self.ask(|tx| Cmd::KnownAddrs(peer, tx)).await
     }
 
     /// The peers with an open connection.
@@ -412,6 +419,9 @@ async fn run(
                     }
                 }
                 Some(Cmd::Addrs(tx)) => { let _ = tx.send(swarm.listeners().cloned().collect()); }
+                Some(Cmd::KnownAddrs(peer, tx)) => {
+                    let _ = tx.send(book.get(&peer).map(|s| s.iter().cloned().collect()).unwrap_or_default());
+                }
                 Some(Cmd::Peers(tx)) => { let _ = tx.send(swarm.connected_peers().cloned().collect()); }
                 Some(Cmd::Subscribe(topic, tx)) => {
                     let r = swarm.behaviour_mut().pubsub.subscribe(&gossipsub::IdentTopic::new(topic.clone()));
