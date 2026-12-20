@@ -11,12 +11,12 @@
   },
   "dependencies": {
     "vue": "^3.4.0",
-    "@xmbl/identity": "^0.1.38",
-    "@xmbl/networking": "^0.1.38",
-    "@xmbl/cubic-ledger": "^0.1.38",
-    "@xmbl/state-machine": "^0.1.38",
-    "@xmbl/consensus": "^0.1.38",
-    "@xmbl/storage-compute": "^0.1.38",
+    "@xmbl/identity": "^0.1.39",
+    "@xmbl/networking": "^0.1.39",
+    "@xmbl/cubic-ledger": "^0.1.39",
+    "@xmbl/state-machine": "^0.1.39",
+    "@xmbl/consensus": "^0.1.39",
+    "@xmbl/storage-compute": "^0.1.39",
     "level": "^8.0.0"
   },
   "devDependencies": {
