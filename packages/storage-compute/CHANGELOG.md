@@ -1,5 +1,11 @@
 # @xmbl/storage-compute
 
+## 0.1.38
+
+### Patch Changes
+
+- @xmbl/identity@0.1.38
+
 ## 0.1.37
 
 ### Patch Changes

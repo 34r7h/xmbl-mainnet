@@ -1,6 +1,6 @@
 {
   "name": "@xmbl/contracts",
-  "version": "0.1.37",
+  "version": "0.1.38",
   "type": "module",
   "main": "index.js",
   "exports": {
@@ -22,11 +22,11 @@
   "description": "XCL — the XMBL Contract Layer. Binds contracts compiled by @xmbl/lng to cubic-ledger coordinates and Verkle state, executing them in the @xmbl/storage-compute sandbox.",
   "dependencies": {},
   "peerDependencies": {
-    "@xmbl/lng": "^0.1.37",
-    "@xmbl/storage-compute": "^0.1.37",
-    "@xmbl/state-machine": "^0.1.37",
-    "@xmbl/identity": "^0.1.37",
-    "@xmbl/zero-knowledge": "^0.1.37"
+    "@xmbl/lng": "^0.1.38",
+    "@xmbl/storage-compute": "^0.1.38",
+    "@xmbl/state-machine": "^0.1.38",
+    "@xmbl/identity": "^0.1.38",
+    "@xmbl/zero-knowledge": "^0.1.38"
   },
   "peerDependenciesMeta": {
     "@xmbl/lng": {

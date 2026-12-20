@@ -1,5 +1,12 @@
 # @xmbl/state-machine
 
+## 0.1.38
+
+### Patch Changes
+
+- Updated dependencies [886bb5b]
+  - @xmbl/cubic-ledger@0.1.38
+
 ## 0.1.37
 
 ### Patch Changes
