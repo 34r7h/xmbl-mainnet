@@ -1,0 +1,19 @@
+---
+"@xmbl/storage-compute": patch
+---
+
+Shard calls carry a deadline and a per-peer breaker: `callTimeoutMs` (default 30 s) bounds every `/xmbl/shard/1.0.0`
+call and a peer that never answered is refused with `PEER_DOWN` for `downForMs` (default 10 s); a peer that answers
+`ok:false` is not marked down. Measured: a hung holder fails in 1504 ms against a 1500 ms deadline, the next call in 1.2 ms.
+
+Shards are reference-counted per writer: `put` is idempotent per shardId and records `{writer: [ref]}`; new ops `unref`
+(`unrefShard`) and `list` (`listPeerShards`, paged); `writers` / `setWriters()` is an allowlist for put, unref and list.
+Refs survive a restart. `PlacementService` gains a stat cache (`statCacheMs`), `prefer` (rank peers first),
+`putRetries` onto spare peers, `delete(record, {ref})`, and a partial `repair` that reports `failed`.
+`EncryptedChunkStore.putObject(data, {base, ref})` uploads only chunks the base lacks (measured 1 of 70 on a one-chunk
+edit), in parallel (`concurrency`, `tries`, `backoffMs`), returns `placements` and `stats`; `dropObject(obj, {keep})`
+deletes only chunks no kept object uses (measured 426 → 420 → 0 shards, 0 bytes). `mapLimit` is exported.
+
+`ComputeSlots` (`/xmbl/compute/1.0.0`) leases slots of a node's memory and CPU with a TTL and a fencing epoch:
+`lease`, `renew`, `release`, `capacity`, `findCapacity`; `NO_CAPACITY`, `STALE_EPOCH`, `NOT_LESSEE`, `NO_LEASE`.
+It schedules capacity; it runs no workload.

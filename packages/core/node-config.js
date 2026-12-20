@@ -50,6 +50,31 @@ export const NODE_CONFIG_SCHEMA = {
   // Empty (the default) = the node is its own domain. Read only by the storage module (roles.storage).
   failure_domain: { type: 'string', default: '' },
 
+  // Peer ids allowed to put shards on (and drop their own refs from) this node when roles.storage is on. Empty (the
+  // default) = any peer. The id checked is the one the libp2p connection authenticated.
+  storage_writers: { type: 'string[]', default: [] },
+
+  // libp2p dial budget in ms for a whole dial; 0 (the default) keeps the library's 10 s. Raise it for lossy or
+  // relayed links. The per-address budget follows it (capped at this value).
+  dial_timeout_ms: { type: 'number', default: 0 },
+
+  // Leasable compute slots this node offers on /xmbl/compute/1.0.0 when roles.compute is on. slot_mem_mb 0 (the
+  // default) offers none. Free slots are computed from the host's live memory and CPUs less the reserve.
+  compute_slots: {
+    type: 'object',
+    fields: {
+      slot_mem_mb: { type: 'number', default: 0 },
+      slot_cpus: { type: 'number', default: 1 },
+      reserve_mem_mb: { type: 'number', default: 1024 },
+      reserve_cpus: { type: 'number', default: 0 },
+      max_slots: { type: 'number', default: 0 }, // 0 = no ceiling beyond memory and CPUs
+      max_ttl_ms: { type: 'number', default: 600000 },
+    },
+  },
+
+  // Peer ids allowed to lease compute slots here. Empty (the default) = any peer.
+  compute_lessees: { type: 'string[]', default: [] },
+
   // Which roles this node performs. ALL default false — a node opts in explicitly.
   roles: {
     type: 'object',
@@ -188,7 +213,7 @@ export function validateConfig(config) {
 export function normalizeConfig(partial = {}) {
   const base = defaultConfig();
   const out = { ...base, ...partial };
-  for (const key of ['roles', 'resource_caps']) {
+  for (const key of ['roles', 'resource_caps', 'compute_slots']) {
     out[key] = { ...base[key], ...(isPlainObject(partial[key]) ? partial[key] : {}) };
   }
   return out;
