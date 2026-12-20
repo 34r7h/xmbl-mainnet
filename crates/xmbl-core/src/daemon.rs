@@ -19,7 +19,10 @@
 //!
 //! It speaks consensus gossip on `consensus:raw_tx` (floodsub-compatible, see xmbl-networking): it announces its
 //! presence every 4 s and on each new connection — the address its `public_key` derives (as the JS `Identity` derives
-//! it, whatever `address` the record stores) and the `public_key` of the keystore record at `identity_path`, its `roles`, and `caps: ["batch"]` — and keeps the registry of every peer's presence. Its presence
+//! it, whatever `address` the record stores) and the `public_key` of the keystore record at `identity_path`, its `roles`, `caps: ["batch"]`, its libp2p `peerId` and the `multiaddrs` it listens on — and keeps the registry of
+//! every peer's presence. Each entry's `peerId` is the peer id that signed that presence (never the one it states), and
+//! its `multiaddrs` are the stated ones for that peer id plus those identify listed for it ([`peer_addrs`]), so a
+//! `presence` reply says where to dial every live peer, a JS one included. Its presence
 //! carries no `version` (a JS node hands a newer version it hears to its OTA loop, and this is not a JS release); it
 //! names itself in `implementation` and `implementation_version` instead. Without a keystore record it listens but
 //! does not announce. It listens through one presence round before its first announce, and does not announce while
@@ -39,12 +42,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use xmbl_consensus::gossip::{
-    decode, encode_presence, Gossip, PeerRegistry, Presence, CAPS, PRESENCE_INTERVAL_MS,
-    PRESENCE_TTL_MS, TOPIC,
+    decode, encode_presence, Gossip, PeerRegistry, Presence, CAPS, MAX_PRESENCE_ADDRS,
+    PRESENCE_INTERVAL_MS, PRESENCE_TTL_MS, TOPIC,
 };
 use xmbl_identity::keystore::{load_master_key, Record};
 use xmbl_identity::mayo;
-use xmbl_networking::net::{load_or_create_peer_key, Multiaddr, NetNode, NodeOptions, Protocol};
+use xmbl_networking::net::{
+    load_or_create_peer_key, peer_of, Multiaddr, NetNode, NodeOptions, PeerId, Protocol,
+};
 use xmbl_storage_compute::compute_slots::{ComputeSlots, SlotConfig};
 use xmbl_storage_compute::host_memory::LiveHost;
 use xmbl_storage_compute::net::{now_ms, serve_compute, serve_shards, ShardClient};
@@ -276,6 +281,28 @@ fn f(v: &Value, d: f64) -> f64 {
     v.as_f64().unwrap_or(d)
 }
 
+/// The addresses a presence signed by `peer` leaves this node to dial it on: each `announced` one that parses and is
+/// for `peer` (one with no `/p2p/` gets `/p2p/<peer>`; one for another peer id is dropped), then each it already
+/// `known` for `peer` (dialled, or listed by the peer's identify), each once, at most [`MAX_PRESENCE_ADDRS`].
+pub fn peer_addrs(announced: &[String], peer: PeerId, known: &[Multiaddr]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let stated = announced.iter().filter_map(|a| {
+        let a: Multiaddr = a.parse().ok()?;
+        match peer_of(&a) {
+            None => Some(a.with(Protocol::P2p(peer))),
+            Some(p) if p == peer => Some(a),
+            Some(_) => None,
+        }
+    });
+    for a in stated.chain(known.iter().filter(|a| peer_of(a) == Some(peer)).cloned()) {
+        let a = a.to_string();
+        if out.len() < MAX_PRESENCE_ADDRS && !out.contains(&a) {
+            out.push(a);
+        }
+    }
+    out
+}
+
 /// The TCP addresses of `addrs` this node can listen on, and those it cannot (no WebSocket or relay transport).
 pub fn split_listen(addrs: &[String]) -> (Vec<Multiaddr>, Vec<String>) {
     let (mut ok, mut skipped) = (Vec::new(), Vec::new());
@@ -398,6 +425,8 @@ impl Daemon {
                 caps: CAPS.iter().map(|c| c.to_string()).collect(),
                 version: None,
                 seen: None,
+                peer_id: Some(node.peer_id().to_string()),
+                multiaddrs: Vec::new(),
             }),
             Err(e) => {
                 eprintln!("xmbl-node: no presence announced ({e}); listening to gossip only");
@@ -449,6 +478,7 @@ impl Daemon {
         let reg = self.registry.clone();
         let conflict = self.address_conflict.clone();
         let me_addr = self.presence.as_ref().map(|p| p.address.clone());
+        let net = self.node.clone();
         std::thread::Builder::new()
             .name("xmbl-gossip-in".into())
             .spawn(move || loop {
@@ -456,7 +486,7 @@ impl Daemon {
                 match futures::executor::block_on(rx.recv()) {
                     Ok(m) if m.topic == TOPIC => {
                         for g in decode(&m.data) {
-                            let Gossip::Presence(p) = g else { continue };
+                            let Gossip::Presence(mut p) = g else { continue };
                             // The node never hears its own messages back, so its address from anyone is another
                             // node on the same keystore.
                             if me_addr.as_deref() == Some(p.address.as_str()) {
@@ -470,6 +500,17 @@ impl Daemon {
                                 }
                                 continue;
                             }
+                            // The peer id is the one that signed the message, whatever the presence says, and an
+                            // address is kept only for that peer id.
+                            p.peer_id = m.from.map(|f| f.to_string());
+                            p.multiaddrs = match m.from {
+                                Some(f) => {
+                                    let known = futures::executor::block_on(net.known_addrs(f))
+                                        .unwrap_or_default();
+                                    peer_addrs(&p.multiaddrs, f, &known)
+                                }
+                                None => Vec::new(),
+                            };
                             reg.lock()
                                 .unwrap_or_else(|p| p.into_inner())
                                 .observe(&p, now_ms());
@@ -480,7 +521,7 @@ impl Daemon {
                 }
             })
             .map_err(|e| e.to_string())?;
-        let Some(me) = self.presence.clone() else {
+        let Some(mut me) = self.presence.clone() else {
             return Ok(());
         };
         let node = self.node.clone();
@@ -521,6 +562,12 @@ impl Daemon {
                     if greeted || now.saturating_sub(last) >= PRESENCE_INTERVAL_MS {
                         // No subscribed peer yet (a new link whose subscriptions have not arrived) is not worth a
                         // line: try again next tick rather than in 4 s.
+                        me.multiaddrs = futures::executor::block_on(node.addrs())
+                            .unwrap_or_default()
+                            .iter()
+                            .take(MAX_PRESENCE_ADDRS)
+                            .map(|a| a.to_string())
+                            .collect();
                         let sent = futures::executor::block_on(
                             node.publish(TOPIC, encode_presence(&me, now, Some(&extra))),
                         );
@@ -942,6 +989,38 @@ mod tests {
         let s = iso_now();
         assert_eq!(s.len(), 24, "{s}");
         assert!(s.starts_with("20") && s.ends_with('Z'), "{s}");
+    }
+
+    #[test]
+    fn keeps_only_addresses_for_the_signing_peer() {
+        let me = PeerId::random();
+        let other = PeerId::random();
+        let known: Vec<Multiaddr> = vec![
+            format!("/ip4/10.0.0.9/tcp/9/p2p/{me}").parse().unwrap(),
+            format!("/ip4/10.0.0.8/tcp/8/p2p/{other}").parse().unwrap(),
+            format!("/ip4/10.0.0.1/tcp/1/p2p/{me}").parse().unwrap(),
+        ];
+        let got = peer_addrs(
+            &[
+                "/ip4/10.0.0.1/tcp/1".into(),
+                format!("/ip4/10.0.0.2/tcp/2/p2p/{me}"),
+                format!("/ip4/10.0.0.3/tcp/3/p2p/{other}"),
+                "/not-a-protocol/x".into(),
+            ],
+            me,
+            &known,
+        );
+        assert_eq!(
+            got,
+            vec![
+                format!("/ip4/10.0.0.1/tcp/1/p2p/{me}"),
+                format!("/ip4/10.0.0.2/tcp/2/p2p/{me}"),
+                format!("/ip4/10.0.0.9/tcp/9/p2p/{me}"),
+            ]
+        );
+        let many: Vec<String> = (0..40).map(|i| format!("/ip4/10.1.0.{i}/tcp/1")).collect();
+        assert_eq!(peer_addrs(&many, me, &known).len(), MAX_PRESENCE_ADDRS);
+        assert!(peer_addrs(&[], me, &[]).is_empty());
     }
 
     #[test]

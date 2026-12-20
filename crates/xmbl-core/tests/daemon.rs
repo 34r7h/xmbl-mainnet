@@ -576,6 +576,37 @@ fn daemon_and_a_js_node_hear_each_others_presence() {
         (p["live"].clone(), p["batch_ok"].clone()),
         (json!(1), json!(true))
     );
+    // Where to dial it: the peer id that signed its presence, and the addresses identify listed for that peer id (a
+    // JS presence states neither).
+    let js_peer = js.ready["peer"].as_str().unwrap().to_string();
+    let js_addrs: Vec<String> = js.ready["addrs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| {
+            let a = a.as_str().unwrap();
+            if a.contains("/p2p/") {
+                a.to_string()
+            } else {
+                format!("{a}/p2p/{js_peer}")
+            }
+        })
+        .collect();
+    assert!(!js_addrs.is_empty());
+    let has_all = |p: &Value| {
+        let got = p["peers"][&js_addr]["multiaddrs"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        js_addrs.iter().all(|a| got.contains(&json!(a)))
+    };
+    let until = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < until && !has_all(&p) {
+        std::thread::sleep(Duration::from_millis(200));
+        p = ok(&sock, json!({ "op": "presence" }));
+    }
+    assert_eq!(p["peers"][&js_addr]["peerId"], json!(js_peer), "{p}");
+    assert!(has_all(&p), "{js_addrs:?} in {p}");
 
     // JS hears Rust, through the real ConsensusGossip: the Rust node's roles, its key, caps ["batch"] (so JS peers
     // keep batching), and no version (a JS node would take a newer one for an @xmbl/core release to fetch).
@@ -600,9 +631,47 @@ fn daemon_and_a_js_node_hear_each_others_presence() {
         (Value::Null, Value::Null)
     );
     assert_eq!(reg.as_object().unwrap().len(), 1);
+    // The Rust presence on the wire states its peer id and the addresses it listens on.
+    let rust_peer = ok(&sock, json!({ "op": "status" }))["peer_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let raw = js.call(json!({ "cmd": "raw_presence", "address": rust_addr }));
+    assert_eq!(raw["peerId"], json!(rust_peer), "{raw}");
+    assert!(
+        raw["multiaddrs"].as_array().unwrap().contains(&json!(addr)),
+        "{addr} in {raw}"
+    );
     assert_eq!(js.call(json!({ "cmd": "can_batch" })), json!(true));
     // JS core's validation-leader selection over that registry: the Rust node (lead false) is never a leader.
     assert_eq!(js.call(json!({ "cmd": "live_leads" })), json!([js_addr]));
+
+    // A presence that lies about where it is: the stated peer id is ignored (the signer's stands), an address for
+    // another peer id is dropped, and one with no peer id is kept as the signer's.
+    js.call(json!({ "cmd": "set_extra", "fields": { "peerId": rust_peer,
+        "multiaddrs": ["/ip4/10.9.9.9/tcp/9", format!("/ip4/10.8.8.8/tcp/8/p2p/{rust_peer}")] } }));
+    let stated = json!(format!("/ip4/10.9.9.9/tcp/9/p2p/{js_peer}"));
+    let until = Instant::now() + Duration::from_secs(10);
+    let mut p = json!({});
+    while Instant::now() < until {
+        p = ok(&sock, json!({ "op": "presence" }));
+        if p["peers"][&js_addr]["multiaddrs"]
+            .as_array()
+            .is_some_and(|a| a.contains(&stated))
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let e = &p["peers"][&js_addr];
+    assert!(e["multiaddrs"].as_array().unwrap().contains(&stated), "{p}");
+    assert_eq!(
+        e["multiaddrs"][0], stated,
+        "stated addresses come first: {p}"
+    );
+    assert_eq!(e["peerId"], json!(js_peer));
+    assert!(!e["multiaddrs"].to_string().contains("10.8.8.8"), "{p}");
+    assert!(has_all(&p), "identify's addresses stay: {p}");
 
     // Another node announcing the Rust node's address: the Rust node stops announcing, names the peer, and JS stops
     // hearing it (that entry's lastSeen no longer moves; JS does not hear its own impostor broadcasts).
