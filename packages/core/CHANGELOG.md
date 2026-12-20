@@ -1,5 +1,19 @@
 # @xmbl/core
 
+## 0.1.35
+
+### Patch Changes
+
+- Updated dependencies [03616f7]
+  - @xmbl/consensus@0.1.35
+  - @xmbl/contracts@0.1.35
+  - @xmbl/cubic-ledger@0.1.35
+  - @xmbl/identity@0.1.35
+  - @xmbl/networking@0.1.35
+  - @xmbl/state-machine@0.1.35
+  - @xmbl/storage-compute@0.1.35
+  - @xmbl/zero-knowledge@0.1.35
+
 ## 0.1.34
 
 ### Patch Changes
