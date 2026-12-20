@@ -32,6 +32,8 @@ release-artifacts/
 .DS_Store
 coverage/
 *.log
+# a LevelDB store the JS node wrote, opened by the Rust state-machine tests
+!crates/xmbl-state-machine/tests/fixtures/js_store/*.log
 .npmrc
 
 # V8 coverage output — the raw input to scripts/coverage-report.mjs, regenerated on every measured run

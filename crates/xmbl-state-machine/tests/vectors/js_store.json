@@ -1,0 +1,18 @@
+{
+ "files": [
+  "000004.log",
+  "000005.ldb",
+  "CURRENT",
+  "MANIFEST-000002"
+ ],
+ "root": "520b7f1c468dada7f2a7b05e79c54e511983c1cc12c37ff4533b29988b03a9ad",
+ "canon": 50,
+ "legacy": 2,
+ "diffs": {
+  "sha256": "1047882e2ea33cf41551c4ced186fecf39c5eb7b8d62c36e01056806cdb9aeca"
+ },
+ "rows": {
+  "sha256": "e4c85d13e6561af222ee84cf1ce6a0f40c0119b757fc74d314c227c1d9baf09e"
+ },
+ "count": 199
+}

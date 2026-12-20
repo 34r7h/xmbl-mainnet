@@ -23,3 +23,5 @@ indexmap = "2"
 xmbl-identity = { version = "0.1.41", path = "../xmbl-identity" }
 # state_diff_writes (what a state_diff may write) and js_string (template-literal coercion of block fields)
 xmbl-cubic-ledger = { version = "0.1.41", path = "../xmbl-cubic-ledger" }
+# persistence: the `state:`, `diff:`, `canon:` and `transactionLog` rows, in the store the JS node keeps
+rusty-leveldb.workspace = true

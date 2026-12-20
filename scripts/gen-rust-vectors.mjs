@@ -11,7 +11,7 @@
 // snp vectors are rewritten only when absent or when --snp is passed, and --check skips them.
 import { createHash, createPrivateKey, createPublicKey, sign as csign, generateKeyPairSync } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, readFileSync, rmSync, existsSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, rmSync, existsSync, mkdirSync, readdirSync, copyFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1133,8 +1133,8 @@ const put = (crate, name, obj) => {
 
 // ── state-machine: the state machine (block -> state changes, diffs, canonical rebuild/append, forget, cube commit) ──
 // `changes`: _stateChangesFor over blocks of every type with fields mutated across JS's value kinds (truthiness,
-// `??`, template-literal coercion). `scenarios`: scripts of ops on one StateMachine (a temp LevelDB; persistence is
-// not ported, only the in-memory result is compared). Date.now is stubbed to each op's `now`: the Rust API takes it
+// `??`, template-literal coercion). `scenarios`: scripts of ops on one StateMachine (a temp LevelDB; the in-memory
+// result is compared here, the store in `state_persist` below). Date.now is stubbed to each op's `now`: the Rust API takes it
 // explicitly. Every input is JSON wire text, so -0 and undefined are what the wire can carry.
 {
   const H = (o) => createHash('sha256').update(JSON.stringify(o)).digest('hex');
@@ -1185,9 +1185,11 @@ const put = (crate, name, obj) => {
 
   const realNow = Date.now; let clock = 0; Date.now = () => clock;
   const scenarios = [];
+  const defs = [];
   try {
     const view = (sm) => sm.diffs.map((d) => ({ id: d.identity(), txId: d.txId, ts: d.timestamp, changes: d.changes }));
     const run = async (name, ops) => {
+      defs.push({ name, ops });
       const dir = mkdtempSync(join(tmpdir(), 'xvsm-vec-'));
       const sm = new StateMachine({ dbPath: dir });
       await sm.ready();
@@ -1313,6 +1315,226 @@ const put = (crate, name, obj) => {
     }
   } finally { Date.now = realNow; }
   put('xmbl-state-machine', 'state_machine', { changes, scenarios });
+
+  // ── persistence: the scripts above again, against the store, with restarts between ops; then stores seeded
+  // with rows (legacy keys, an empty `state:` keyspace, corrupt rows, canonical counts, the legacy log, keyspace
+  // bounds). After each op: the root, the diffs and every row of the store, so the Rust store must hold what the
+  // JS store holds, byte for byte. `seed` closes the store, writes the rows (null deletes) and boots again.
+  const persist = [];
+  Date.now = () => clock;
+  try {
+    const view = (sm) => sm.diffs.map((d) => ({ id: d.identity(), txId: d.txId, ts: d.timestamp, changes: d.changes }));
+    const rowsOf = async (db) => { const out = []; for await (const [k, v] of db.iterator()) out.push([k, v]); return out; };
+    const prun = async (name, ops) => {
+      const dir = mkdtempSync(join(tmpdir(), 'xvsm-pvec-'));
+      let sm; const committed = [];
+      const boot = async () => {
+        sm = new StateMachine({ dbPath: dir });
+        await sm.ready();
+        sm.on('state:committed', (e) => committed.push(e));
+        return { canon: sm._canonKeys ? sm._canonKeys.size : null, legacy: sm.transactionLog.length };
+      };
+      await boot();
+      const out = [];
+      for (const o of ops) {
+        clock = o.now;
+        const r = { ...o };
+        const arg = o.arg === undefined ? undefined : JSON.parse(o.arg);
+        switch (o.op) {
+          case 'apply': await sm._handleLedgerBlock(arg); break;
+          case 'backfill': {
+            const db = { async *iterator() { for (const row of arg) yield [Buffer.from('block:x'), Buffer.from(row)]; } };
+            r.expect = await sm.backfillFromLedger(db);
+            break;
+          }
+          case 'rebuild': r.expect = await sm.rebuildFromCanonical(arg); break;
+          case 'append': r.expect = await sm.appendCanonical(arg); break;
+          case 'forget': r.expect = await sm.forget(arg); break;
+          case 'cube': { committed.length = 0; const root = sm._handleCubeComplete(arg); r.expect = { root, committed: [...committed] }; break; }
+          case 'state': r.expect = pin(sm.getState(o.key, o.at)); break;
+          case 'proof': try { r.expect = { ok: pin(sm.generateProof(o.key)) }; } catch (e) { r.expect = { error: e.message }; } break;
+          case 'stats': r.expect = sm.getStatistics(); break;
+          case 'restart': await sm.db.close(); r.expect = await boot(); break;
+          case 'seed': {
+            const Level = sm.db.constructor;
+            await sm.db.close();
+            const db = new Level(dir);
+            await db.open();
+            for (const [k, v] of arg) { if (v === null) await db.del(k); else await db.put(k, v); }
+            await db.close();
+            r.expect = await boot();
+            break;
+          }
+          default: throw new Error(`unknown op ${o.op}`);
+        }
+        r.root = sm.getStateRoot();
+        r.diffs = pin(view(sm));
+        r.rows = pin(await rowsOf(sm.db));
+        out.push(r);
+      }
+      await sm.db.close();
+      rmSync(dir, { recursive: true, force: true });
+      persist.push({ name, ops: out });
+    };
+    const A = (o) => JSON.stringify(o);
+    const anchors = (n, tag, at = 0) => Array.from({ length: n }, (_, i) => ({ event: 'task.created', hash: hx(`${tag}-${i}`), ts: at + i }));
+    const D = (txId, timestamp, changes) => JSON.stringify({ txId, timestamp, changes });
+
+    for (const { name, ops } of defs) {
+      const p = [];
+      ops.forEach((o, i) => { p.push(o); if (i % 20 === 19) p.push({ op: 'restart', now: o.now }); });
+      p.push({ op: 'restart', now: ops.at(-1).now });
+      await prun(name, p);
+    }
+    // legacy rows keyed by block id move under their content identity and collapse; the one `state:` row is the
+    // tree, so nothing is replayed
+    await prun('seed-rekey', [
+      { op: 'seed', now: 1, arg: A([
+        ['state:anchor:e:a', A({ ts: 1 })],
+        ['diff:blk-1', D('blk-1', 5, { 'anchor:e:a': { ts: 1 } })],
+        ['diff:blk-2', D('blk-2', 6, { 'anchor:e:a': { ts: 1 } })],
+        ['diff:blk-3', D('blk-3', 7, { 'anchor:e:b': { ts: 2 }, 'anchor:e:c': { ts: 3 } })],
+        ['diff:anchor:e:d', D('blk-4', 8, { 'anchor:e:d': { ts: 4 } })],
+        ['diff:7', D(7, 9, { 'anchor:e:f': { ts: 5 } })],
+        ['diff:x', D('x', 10, {})],
+      ]) },
+      { op: 'stats', now: 2 },
+      { op: 'state', now: 2, key: 'x' },
+      { op: 'apply', now: 3, arg: A({ id: 'blk-9', tx: { type: 'anchor', event: 'e', hash: 'a', ts: 1 } }) },
+      { op: 'forget', now: 4, arg: A(['anchor:e:d', 'anchor:e:f']) },
+      { op: 'restart', now: 5 },
+    ]);
+    // an empty `state:` keyspace: the diffs are replayed oldest first (ties by txId), a null change deletes
+    await prun('seed-replay', [
+      { op: 'seed', now: 1, arg: A([
+        ['diff:k1', D('t-b', 5, { k1: { v: 1 } })],
+        ['diff:k2', D('t-a', 5, { k2: { v: 2 } })],
+        ['diff:k3', D('t-c', 3, { k1: { v: 0 }, k3: [1, 2] })],
+        ['diff:k4', D('t-d', 9, { k2: null })],
+        ['diff:legacy', D('t-e', 4, { k5: 'str' })],
+        ['diff:k6', D('t-f', 2, { k6: null })],
+      ]) },
+      { op: 'stats', now: 2 },
+      { op: 'restart', now: 3 },
+      { op: 'rebuild', now: 4, arg: A(anchors(3, 'rp')) },
+      { op: 'restart', now: 5 },
+    ]);
+    // a row that is not JSON, or is JSON null, stops the sweep where it is and skips the replay; a `state:` row
+    // that is not JSON stops the tree's load
+    await prun('seed-corrupt', [
+      { op: 'seed', now: 1, arg: A([
+        ['diff:a1', D('t1', 1, { a9: 1 })],
+        ['diff:b', 'not json'],
+        ['diff:c', D('t3', 3, { c: 3 })],
+      ]) },
+      { op: 'stats', now: 2 },
+      { op: 'seed', now: 3, arg: A([['diff:b', 'null']]) },
+      { op: 'seed', now: 4, arg: A([['diff:b', null], ['state:a', '1'], ['state:m', 'not json'], ['state:z', '2']]) },
+      { op: 'stats', now: 5 },
+      { op: 'apply', now: 6, arg: A({ id: 'b7', tx: { type: 'anchor', event: 'e', hash: 'q', ts: 1 } }) },
+      { op: 'restart', now: 7 },
+    ]);
+    // the canonical set comes back only when its rows match Number(canon:n)
+    await prun('seed-canon', [
+      { op: 'rebuild', now: 1, arg: A(anchors(4, 'cn')) },
+      { op: 'restart', now: 2 },
+      { op: 'append', now: 3, arg: A(anchors(2, 'cn2', 10)) },
+      { op: 'seed', now: 4, arg: A([['canon:n', '99']]) },
+      { op: 'append', now: 5, arg: A(anchors(1, 'cn3')) },
+      { op: 'seed', now: 6, arg: A([['canon:n', ' 0x6 ']]) },
+      { op: 'append', now: 7, arg: A(anchors(1, 'cn4')) },
+      { op: 'seed', now: 8, arg: A([['canon:n', '']]) },
+      { op: 'seed', now: 9, arg: A([['canon:n', '7.5']]) },
+      { op: 'seed', now: 10, arg: A([['canon:n', '-0']]) },
+      { op: 'seed', now: 11, arg: A([['canon:n', '7e0']]) },
+      { op: 'append', now: 12, arg: A(anchors(1, 'cn5')) },
+      { op: 'seed', now: 13, arg: A([['canon:n', null]]) },
+      { op: 'append', now: 14, arg: A(anchors(1, 'cn6')) },
+      { op: 'seed', now: 15, arg: A([['canon:n', '0'], ...['cn', 'cn2', 'cn4', 'cn5'].flatMap((t) => [0, 1, 2, 3].map((i) => [`canon:k:anchor:task.created:${hx(`${t}-${i}`)}`, null]))]) },
+      { op: 'append', now: 16, arg: A(anchors(2, 'cn7')) },
+      { op: 'restart', now: 17 },
+    ]);
+    // the legacy transaction log is read, never written
+    await prun('seed-txlog', [
+      { op: 'seed', now: 1, arg: A([['transactionLog', '[1,{"a":2},null]']]) },
+      { op: 'stats', now: 1 },
+      { op: 'seed', now: 2, arg: A([['transactionLog', '"é𝄞x"']]) },
+      { op: 'stats', now: 2 },
+      { op: 'seed', now: 3, arg: A([['transactionLog', 'not json']]) },
+      { op: 'stats', now: 3 },
+      { op: 'seed', now: 4, arg: A([['transactionLog', '']]) },
+      { op: 'stats', now: 4 },
+    ]);
+    // the keyspaces end at U+00FF (UTF-8 C3 BF): a row at or past it, or at the bare prefix, never loads
+    await prun('seed-bounds', [
+      { op: 'seed', now: 1, arg: A([
+        ['state:', '0'], ['state:þ', '1'], ['state:ÿ', '2'], ['state:ÿz', '3'], ['state:ā', '4'], ['state:𝄞', '5'], ['state:~', '6'],
+        ['diff:', D('e', 1, { e: 1 })], ['diff:ÿ', D('y', 1, { y: 1 })], ['diff:þ', D('p', 1, { 'þ': 1 })], ['state', '7'], ['statf', '8'],
+      ]) },
+      { op: 'stats', now: 2 },
+      { op: 'forget', now: 3, arg: A(['þ', 'ÿ', 'ā']) },
+      { op: 'restart', now: 4 },
+      { op: 'seed', now: 5, arg: A([['state:þ', null], ['state:~', null]]) },
+      { op: 'stats', now: 6 },
+    ]);
+  } finally { Date.now = realNow; }
+  put('xmbl-state-machine', 'state_persist', { scenarios: persist });
+
+  // ── a store the JS wrote, as classic-level leaves it on disk: a compacted table (snappy blocks) plus a log of
+  // later writes. Committed under tests/fixtures/js_store and rebuilt only when absent or with --store (LevelDB's
+  // files are not byte-reproducible); `js_store.json` is what JS reads back from a copy of it, so Rust opening the
+  // same files must read back the same.
+  {
+    const fx = join(ROOT, 'crates', 'xmbl-state-machine', 'tests', 'fixtures', 'js_store');
+    const view = (sm) => sm.diffs.map((d) => ({ id: d.identity(), txId: d.txId, ts: d.timestamp, changes: d.changes }));
+    const copyStore = (from) => {
+      const to = mkdtempSync(join(tmpdir(), 'xvsm-fx-'));
+      for (const f of readdirSync(from)) copyFileSync(join(from, f), join(to, f));
+      return to;
+    };
+    const readStore = async (from) => {
+      const dir = copyStore(from);
+      const sm = new StateMachine({ dbPath: dir });
+      await sm.ready();
+      const rows = []; for await (const [k, v] of sm.db.iterator()) rows.push([k, v]);
+      const out = { files: readdirSync(from).sort(), root: sm.getStateRoot(), canon: sm._canonKeys ? sm._canonKeys.size : null,
+        legacy: sm.transactionLog.length, diffs: pin(view(sm)), rows: pin(rows), count: rows.length };
+      await sm.db.close();
+      rmSync(dir, { recursive: true, force: true });
+      return out;
+    };
+    if (!existsSync(fx) || process.argv.includes('--store')) {
+      if (CHECK) { drift++; console.log('DRIFT xmbl-state-machine/fixtures/js_store (absent)'); }
+      else {
+        const realNow2 = Date.now; let t = 5000; Date.now = () => t;
+        const dir = mkdtempSync(join(tmpdir(), 'xvsm-fxw-'));
+        try {
+          let sm = new StateMachine({ dbPath: dir });
+          await sm.ready();
+          for (let i = 0; i < 300; i++) {
+            t = 5000 + i;
+            const tx = i % 3 === 0 ? { type: 'tx', xid: hx(`fx-x${i}`), chain: 'xmbl', from: 'xmbA', to: 'xmbB', asset: 'XMB', amount: String(i), unspent: true }
+              : { type: 'anchor', event: 'task.created', hash: hx(`fx-a${i % 200}`), ts: i };
+            await sm._handleLedgerBlock({ id: `fx-${i}`, tx });
+          }
+          t = 6000;
+          await sm.rebuildFromCanonical(Array.from({ length: 40 }, (_, i) => ({ event: 'task.created', hash: hx(`fx-a${i}`), ts: i })));
+          await sm.appendCanonical(Array.from({ length: 10 }, (_, i) => ({ event: 'task.created', hash: hx(`fx-c${i}`), ts: 100 + i })));
+          await sm.db.put('transactionLog', JSON.stringify([{ legacy: 1 }, { legacy: 2 }]));
+          await sm.db.put(`diff:fx-legacy`, JSON.stringify({ txId: 'fx-legacy', timestamp: 1, changes: { 'anchor:task.created:legacy': { ts: 1 } } }));
+          await sm.db.compactRange('\x00', '\xC3\xBF\xC3\xBF');
+          for (let i = 0; i < 25; i++) { t = 7000 + i; await sm._handleLedgerBlock({ id: `fx-late-${i}`, tx: { type: 'anchor', event: 'late', hash: hx(`fx-l${i}`), ts: i } }); }
+          await sm.forget([`anchor:late:${hx('fx-l3')}`, `anchor:task.created:${hx('fx-a1')}`]);
+          await sm.db.close();
+          rmSync(fx, { recursive: true, force: true });
+          mkdirSync(fx, { recursive: true });
+          for (const f of readdirSync(dir)) if (!/^(LOG|LOG\.old|LOCK)$/.test(f)) copyFileSync(join(dir, f), join(fx, f));
+          console.log(`wrote xmbl-state-machine/fixtures/js_store (${readdirSync(fx).join(' ')})`);
+        } finally { Date.now = realNow2; rmSync(dir, { recursive: true, force: true }); }
+      }
+    }
+    if (existsSync(fx)) put('xmbl-state-machine', 'js_store', await readStore(fx));
+  }
 }
 
 // ── consensus: seal agreement (pure policy) ──
