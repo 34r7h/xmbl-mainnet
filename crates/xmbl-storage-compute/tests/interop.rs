@@ -649,3 +649,70 @@ fn peer_key_file_is_shared_with_js() {
     assert_eq!(std::fs::read(&bad).unwrap(), b"not a key");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// k = 2, m = 1 over exactly three Rust peers: no fresh peer exists, so a shard its holder lost goes back onto that
+/// holder under the same shard id; when the holder does not answer at all, repair refuses rather than guess.
+#[test]
+fn repair_heals_in_place_when_no_fresh_peer_qualifies() {
+    let root = scratch("in-place");
+    let me = rust_peer(None);
+    let peers: Vec<RustPeer> = (0..3)
+        .map(|i| rust_peer_in(Some(&format!("rack-{i}")), Some(root.join(format!("r{i}")))))
+        .collect();
+    let ids: Vec<String> = peers.iter().map(RustPeer::id).collect();
+    for p in &peers {
+        block_on(me.node.dial(p.addr().parse().unwrap())).unwrap();
+    }
+    let p = Placement::new(
+        ShardClient::new(me.node.clone()).with_timeout(Duration::from_secs(5)),
+        PlacementOptions {
+            k: 2,
+            m: 1,
+            peers: Some(ids.clone()),
+            stat_cache_ms: 0,
+            ..PlacementOptions::default()
+        },
+    )
+    .unwrap();
+    let data = bytes(7, 200_003);
+    let mut rec = block_on(p.put("obj-ip", &data, None)).expect("put");
+    let total = |peers: &[RustPeer]| peers.iter().map(RustPeer::count).sum::<usize>();
+    assert_eq!(total(&peers), 3);
+
+    // The holder of shard 0 loses it (a wiped store) but stays up.
+    let lost = rec["shards"][0].clone();
+    let holder = peers.iter().find(|r| r.id() == lost["peer"]).unwrap();
+    holder
+        .store
+        .lock()
+        .unwrap()
+        .delete_shard(lost["shardId"].as_str().unwrap());
+    assert_eq!(holder.count(), 0);
+    let report = block_on(p.repair(&mut rec, Some(0))).expect("repair");
+    assert_eq!(report["failed"], json!([]), "{report}");
+    assert_eq!(report["repaired"].as_array().unwrap().len(), 1, "{report}");
+    assert_eq!(report["repaired"][0]["inPlace"], json!(true), "{report}");
+    assert_eq!(report["repaired"][0]["to"], lost["peer"]);
+    assert_eq!(
+        rec["shards"][0]["shardId"], lost["shardId"],
+        "same shard id"
+    );
+    assert_eq!(rec["epoch"], json!(2));
+    assert_eq!(holder.count(), 1, "the holder holds its shard again");
+    assert_eq!(total(&peers), 3);
+    assert_eq!(block_on(p.get(&rec)).unwrap(), data);
+
+    // A holder that is gone: nowhere distinct to put its shard, so repair fails and the record keeps it missing.
+    let gone = rec["shards"][1]["peer"].as_str().unwrap().to_string();
+    peers
+        .iter()
+        .find(|r| r.id() == gone)
+        .unwrap()
+        .node
+        .shutdown();
+    let err = block_on(p.repair(&mut rec, Some(0))).expect_err("no peer to repair onto");
+    assert!(err.contains("distinct peers"), "{err}");
+    assert!(!rec["shards"][1]["missingSince"].is_null());
+    assert_eq!(block_on(p.get(&rec)).unwrap(), data, "2 of 3 still read");
+    let _ = std::fs::remove_dir_all(&root);
+}
