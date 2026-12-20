@@ -1,4 +1,4 @@
-//! ⚠ NON-PRODUCTION (pre-mainnet) — only [`verkle_tree`] has reached parity with its JS reference
+//! ⚠ NON-PRODUCTION (pre-mainnet stub) — only [`verkle_tree`] has reached parity with its JS reference
 //! (`packages/state-machine/src/verkle-tree.js`, checked against JS vectors in `tests/js_parity.rs`). The
 //! `StateMachine` (apply, diffs, sharding, assembly, persistence) is not ported yet. Tracked in
 //! MAINNET-GATES.md (Cross-cutting: "eight Rust crates"). Version `0.x` until parity or an external audit.
