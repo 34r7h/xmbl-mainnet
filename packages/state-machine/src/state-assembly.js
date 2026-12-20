@@ -7,7 +7,8 @@ export class StateAssembler {
 
   assemble(diffs) {
     // Sort diffs by timestamp
-    const sortedDiffs = diffs.sort((a, b) => a.timestamp - b.timestamp);
+    // A COPY: getState hands in StateMachine.diffs itself, whose positions _diffIndex holds (get-state-index.test).
+    const sortedDiffs = [...diffs].sort((a, b) => a.timestamp - b.timestamp);
     
     // Apply diffs in order
     let state = { ...this.baseState };

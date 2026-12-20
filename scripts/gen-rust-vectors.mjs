@@ -32,6 +32,7 @@ import { candidatePrefix, setHash, decideRound } from '../packages/consensus/src
 import { SealRoundManager } from '../packages/consensus/src/seal-round.js';
 import { LeaderElection } from '../packages/consensus/src/leader-election.js';
 import { VerkleStateTree } from '../packages/state-machine/src/verkle-tree.js';
+import { StateMachine } from '../packages/state-machine/src/state-machine.js';
 import { dialTimeouts } from '../packages/networking/src/node.js';
 import { ComputeSlots } from '../packages/storage-compute/src/compute-slots.js';
 import { StorageNode, PeerDownError } from '../packages/storage-compute/src/storage-node.js';
@@ -962,6 +963,190 @@ const put = (crate, name, obj) => {
       oddProofs: '29c3f8bbc63a35c188a075cf6909ac4513f28e9c83b64e304a896208b8ca6fbc', replaced: '66013a247584ea58f9f0766274a17502e2f8f053551f1f01cf3ec1582f18624d' },
     scenarios,
   });
+}
+
+// ── state-machine: the state machine (block -> state changes, diffs, canonical rebuild/append, forget, cube commit) ──
+// `changes`: _stateChangesFor over blocks of every type with fields mutated across JS's value kinds (truthiness,
+// `??`, template-literal coercion). `scenarios`: scripts of ops on one StateMachine (a temp LevelDB; persistence is
+// not ported, only the in-memory result is compared). Date.now is stubbed to each op's `now`: the Rust API takes it
+// explicitly. Every input is JSON wire text, so -0 and undefined are what the wire can carry.
+{
+  const H = (o) => createHash('sha256').update(JSON.stringify(o)).digest('hex');
+  const pin = (o) => (JSON.stringify(o).length > 1500 ? { sha256: H(o) } : o);
+  const wire = (o) => JSON.parse(JSON.stringify(o));
+  const rnd = stream('state-machine', 1 << 16); let ri = 0;
+  const r = (m) => ((rnd[ri++ % rnd.length] << 8) | rnd[ri++ % rnd.length]) % m;
+  const pick = (a) => a[r(a.length)];
+  const ODD = ['', 0, 1, 1.5, 1e21, -7, true, false, null, [], [1, 'a', null], [[2, [3]], null], {}, { a: 1 }, 'x:y', 'é𝄞', undefined];
+  const field = (good) => (r(10) < 6 ? good : pick(ODD));
+  const hx = (t) => createHash('sha256').update(t).digest('hex');
+  const datums = [
+    datumWrite({ text: 'hello xmbl', at: '2026-10-09T00:00:00.000Z' }, 0),
+    datumWrite({ type: 'div', props: { class: 'card' } }, 2),
+    datumWrite({ n: 1 }, 1),
+    datumWrite({ n: 2 }, 3),
+  ];
+  const txOf = (i) => {
+    const ty = r(14);
+    switch (ty) {
+      case 0: case 1: return { type: 'anchor', event: field('task.created'), hash: field(hx(`a${i % 37}`)), ts: field(1_700_000_000_000 + i) };
+      case 2: return { type: 'tx', xid: field(hx(`x${i % 23}`)), chain: field('xmbl'), from: field('xmbA'), to: field('xmbB'), asset: field('XMB'), amount: field('10'), unspent: field(true) };
+      case 3: return { type: 'utxo', from: field('xmbA'), to: field('xmbB'), amount: field(5) };
+      case 4: return { type: 'identity', publicKey: field('cGs='), from: field(`xmb${i % 11}`) };
+      case 5: return { type: 'token_creation', tokenId: field(`tok${i % 9}`), creator: field('xmbA') };
+      case 6: return { type: 'contract', contractHash: field(hx(`c${i % 13}`)), abi: field(['f']) };
+      case 7: { const n = 1 + r(3); const args = {}; for (let k = 0; k < n; k++) Object.assign(args, pick(datums)); return { type: 'state_diff', function: 'put', args }; }
+      case 8: return { type: 'state_diff', contractAddress: 'c1', function: pick(['call', 'settlement_seal']), args: pick([{ params: [1], writes: { k: 1 } }, { chain: 'xmbl', address: 'a', authorization: 'z' }, { 2: 'two', 1: 'one', params: 0 }]) };
+      case 9: return { type: 'state_diff', function: 'put', args: pick([{ 'utxo:forged': { to: 'me' } }, {}, [], 'x']) };
+      case 10: return { type: pick(['unknown', ['anchor'], 7, null, undefined]), event: 'e', hash: 'h' };
+      case 11: return pick([null, 'anchor', ['anchor'], 3]);
+      default: return { type: 'anchor', event: pick(['task.created', 'x', 0, '']), hash: hx(`b${i % 5}`), ts: pick([1, null, undefined, '2']) };
+    }
+  };
+  const blockOf = (i) => {
+    const k = r(20);
+    if (k === 0) return pick([null, 'block', [], 5]);
+    const b = { id: r(4) ? `blk-${i % 41}` : pick(ODD), tx: txOf(i) };
+    if (b.id === undefined) delete b.id;
+    return b;
+  };
+
+  const changes = [];
+  for (let i = 0; i < 700; i++) {
+    const block = wire(blockOf(i) ?? null);
+    changes.push({ block: JSON.stringify(block), expect: StateMachine.prototype._stateChangesFor.call(null, block) });
+  }
+
+  const realNow = Date.now; let clock = 0; Date.now = () => clock;
+  const scenarios = [];
+  try {
+    const view = (sm) => sm.diffs.map((d) => ({ id: d.identity(), txId: d.txId, ts: d.timestamp, changes: d.changes }));
+    const run = async (name, ops) => {
+      const dir = mkdtempSync(join(tmpdir(), 'xvsm-vec-'));
+      const sm = new StateMachine({ dbPath: dir });
+      await sm.ready();
+      const committed = [];
+      sm.on('state:committed', (e) => committed.push(e));
+      const out = [];
+      for (const o of ops) {
+        clock = o.now;
+        const r = { ...o };
+        const arg = o.arg === undefined ? undefined : JSON.parse(o.arg);
+        switch (o.op) {
+          case 'apply': await sm._handleLedgerBlock(arg); break;
+          case 'backfill': {
+            const rows = arg;
+            const db = { async *iterator() { for (const row of rows) yield [Buffer.from('block:x'), Buffer.from(row)]; } };
+            r.expect = await sm.backfillFromLedger(db);
+            break;
+          }
+          case 'rebuild': r.expect = await sm.rebuildFromCanonical(arg); break;
+          case 'append': r.expect = await sm.appendCanonical(arg); break;
+          case 'forget': r.expect = await sm.forget(arg); break;
+          case 'cube': { committed.length = 0; const root = sm._handleCubeComplete(arg); r.expect = { root, evt: JSON.stringify(arg) ?? null, committed: [...committed] }; break; }
+          case 'state': r.expect = pin(sm.getState(o.key, o.at)); break;
+          case 'proof': try { r.expect = { ok: pin(sm.generateProof(o.key)) }; } catch (e) { r.expect = { error: e.message }; } break;
+          case 'stats': r.expect = sm.getStatistics(); break;
+          default: throw new Error(`unknown op ${o.op}`);
+        }
+        r.root = sm.getStateRoot();
+        r.diffs = pin(view(sm));
+        out.push(r);
+      }
+      await sm.db.close();
+      rmSync(dir, { recursive: true, force: true });
+      scenarios.push({ name, ops: out });
+    };
+    const A = (o) => JSON.stringify(o);
+    const anchors = (n, tag, at = 0) => Array.from({ length: n }, (_, i) => ({ event: 'task.created', hash: hx(`${tag}-${i}`), ts: at + i }));
+
+    // 1. live applies of the mapped blocks, with the clock running backwards and repeating
+    {
+      const ops = [];
+      for (let i = 0; i < 260; i++) {
+        const now = 1000 + ((i * 7919) % 97);
+        ops.push({ op: 'apply', now, arg: A(wire(blockOf(i) ?? null)) });
+        if (i % 40 === 39) ops.push({ op: 'stats', now }, { op: 'state', now, key: 'x' }, { op: 'state', now, key: 'x', at: 1040 });
+      }
+      ops.push({ op: 'state', now: 0, key: 'x', at: 0 }, { op: 'state', now: 0, key: 'x', at: 1096 });
+      await run('apply', ops);
+    }
+    // 2. getState sorts a COPY: a diff applied out of clock order is still the one forget() removes
+    await run('state-then-forget', [
+      { op: 'apply', now: 30, arg: A({ id: 'b1', tx: { type: 'anchor', event: 'e', hash: 'a', ts: 1 } }) },
+      { op: 'apply', now: 10, arg: A({ id: 'b2', tx: { type: 'anchor', event: 'e', hash: 'b', ts: 1 } }) },
+      { op: 'apply', now: 20, arg: A({ id: 'b3', tx: { type: 'anchor', event: 'e', hash: 'c', ts: 1 } }) },
+      { op: 'state', now: 40, key: 'anchor:e:a' },
+      { op: 'forget', now: 40, arg: A(['anchor:e:a']) },
+      { op: 'apply', now: 50, arg: A({ id: 'b4', tx: { type: 'anchor', event: 'e', hash: 'b', ts: 2 } }) },
+      { op: 'state', now: 60, key: 'x' },
+      { op: 'stats', now: 60 },
+    ]);
+    // 3. canonical rebuild, append (strays forgotten, refused before a rebuild), forget, proofs, cube commits
+    {
+      const live = anchors(30, 'live', 5);
+      const ops = [
+        { op: 'append', now: 1, arg: A(anchors(2, 'early')) },
+        { op: 'apply', now: 2, arg: A({ id: 'stray-1', tx: { type: 'tx', xid: hx('s1'), amount: '1' } }) },
+        { op: 'rebuild', now: 3, arg: A([...live.slice(0, 20), null, 7, { event: '', hash: 'h' }, { event: 'e' }, { event: 0, hash: 'z' }, { event: [1, 2], hash: { a: 1 }, ts: 'later' }, live[3]]) },
+        { op: 'stats', now: 3 },
+        { op: 'apply', now: 4, arg: A({ id: 'stray-2', tx: { type: 'token_creation', tokenId: 'T', creator: 'xmbA' } }) },
+        { op: 'apply', now: 4, arg: A({ id: 'multi', tx: { type: 'state_diff', function: 'put', args: { ...datums[0], ...datums[1] } } }) },
+        { op: 'append', now: 5, arg: A([...live.slice(18, 30), live[0], 'junk', { event: 'e', hash: '' }]) },
+        { op: 'append', now: 6, arg: A([]) },
+        { op: 'append', now: 6, arg: A({ not: 'a list' }) },
+        { op: 'proof', now: 6, key: `anchor:task.created:${live[4].hash}` },
+        { op: 'proof', now: 6, key: 'token:T' },
+        { op: 'forget', now: 7, arg: A([`anchor:task.created:${live[1].hash}`, 'token:T', '', 5, null, `anchor:task.created:${live[1].hash}`]) },
+        { op: 'forget', now: 7, arg: A('anchor:1,2:[object Object]') },
+        { op: 'forget', now: 7, arg: A(7) },
+        { op: 'cube', now: 8, arg: A({ cube: { id: 'c1', faces: [] }, cubeId: 'c1', validatorAverageTimestamp: 1, level: 1 }) },
+        { op: 'cube', now: 8, arg: A({ id: 'c2' }) },
+        { op: 'cube', now: 8, arg: A({ cube: null, cubeId: 'c3' }) },
+        { op: 'cube', now: 8, arg: A({ cube: { id: null }, cubeId: 'c4' }) },
+        { op: 'cube', now: 8, arg: A({ cube: [1], cubeId: 'c5' }) },
+        { op: 'cube', now: 8, arg: A([]) },
+        { op: 'cube', now: 8, arg: A('c6') },
+        { op: 'cube', now: 8, arg: A(null) },
+        { op: 'apply', now: 9, arg: A({ id: 'late', tx: { type: 'anchor', event: 'task.created', hash: live[2].hash, ts: 99 } }) },
+        { op: 'append', now: 10, arg: A(anchors(3, 'next', 40)) },
+        { op: 'rebuild', now: 11, arg: A(anchors(5, 'fresh')) },
+        { op: 'state', now: 12, key: 'x' },
+        { op: 'stats', now: 12 },
+      ];
+      await run('canonical', ops);
+    }
+    // 4. backfill from ledger rows: JSON, not JSON, every block kind; twice, to show it is an upsert
+    {
+      const rows = [];
+      for (let i = 0; i < 120; i++) rows.push(JSON.stringify(wire(blockOf(1000 + i) ?? null)));
+      rows.push('not json', '{"id":"x","tx":{"type":"anchor","event":"e","hash":"h"}', '', '"str"');
+      await run('backfill', [
+        { op: 'backfill', now: 100, arg: A(rows) },
+        { op: 'stats', now: 100 },
+        { op: 'backfill', now: 200, arg: A(rows.slice(0, 60)) },
+        { op: 'state', now: 200, key: 'x', at: 150 },
+        { op: 'rebuild', now: 300, arg: A(anchors(4, 'after-backfill')) },
+        { op: 'append', now: 301, arg: A(anchors(2, 'after-backfill-2')) },
+      ]);
+    }
+    // 5. diff identity: a multi-key diff is known by its block id, and _diffIndex is a Map — an object or array id
+    // never matches another (reference identity), 1 and '1' are two ids, a missing id is one shared `undefined`
+    {
+      const multi = (id, n) => {
+        const b = { tx: { type: 'state_diff', function: 'put', args: { ...datums[0], ...datums[1] }, n } };
+        if (id !== undefined) b.id = id;
+        return A(b);
+      };
+      const ops = [];
+      [{ a: 1 }, { a: 1 }, [1], [1], 1, '1', 1, null, 'null', null, undefined, undefined, true, 'true', 0, -0, '', ''].forEach((id, i) => {
+        ops.push({ op: 'apply', now: 500 + i, arg: multi(id, i) });
+      });
+      ops.push({ op: 'stats', now: 600 }, { op: 'state', now: 600, key: 'x' });
+      await run('identity', ops);
+    }
+  } finally { Date.now = realNow; }
+  put('xmbl-state-machine', 'state_machine', { changes, scenarios });
 }
 
 // ── consensus: seal agreement (pure policy) ──

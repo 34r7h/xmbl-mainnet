@@ -1,7 +1,9 @@
-//! ⚠ NON-PRODUCTION (pre-mainnet stub) — only [`verkle_tree`] has reached parity with its JS reference
-//! (`packages/state-machine/src/verkle-tree.js`, checked against JS vectors in `tests/js_parity.rs`). The
-//! `StateMachine` (apply, diffs, sharding, assembly, persistence) is not ported yet. Tracked in
-//! MAINNET-GATES.md (Cross-cutting: "eight Rust crates"). Version `0.x` until parity or an external audit.
+//! ⚠ NON-PRODUCTION (pre-mainnet stub) — [`verkle_tree`] and the in-memory [`state_machine`] core
+//! (`StateMachine`: block → changes, diffs and their identity index, canonical rebuild / append, forget, cube
+//! commit, assembly, sharding) have reached parity with their JS reference (`packages/state-machine/src`, checked
+//! against JS vectors in `tests/js_parity.rs` and `tests/state_machine.rs`). LevelDB persistence (the `state:` and
+//! `diff:` keyspaces, rehydration) and the ledger event wiring are not ported. Tracked in MAINNET-GATES.md
+//! (Cross-cutting: "eight Rust crates"). Version `0.x` until parity or an external audit.
 //!
 //! XMBL virtual state machine.
 //!
@@ -9,6 +11,7 @@
 //! state. A moving `state_root` is a chain applying transactions — health, not drift.
 //! Rust port target of `packages/state-machine`.
 
+pub mod state_machine;
 pub mod verkle_tree;
 
 /// A state root: hex digest committing the current Verkle state.
