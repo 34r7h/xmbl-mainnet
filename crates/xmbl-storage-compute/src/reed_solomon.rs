@@ -204,10 +204,10 @@ impl ReedSolomon {
                 s
             })
             .collect();
-        for i in 0..m {
+        for row in self.parity.iter().take(m) {
             let mut p = vec![0u8; shard_size];
-            for (j, s) in shards.iter().take(k).enumerate() {
-                mul_add(&mut p, s, self.parity[i][j]);
+            for (s, &c) in shards.iter().take(k).zip(row) {
+                mul_add(&mut p, s, c);
             }
             shards.push(p);
         }
@@ -310,8 +310,8 @@ impl ReedSolomon {
                 continue;
             }
             let mut p = vec![0u8; shard_size];
-            for (j, d) in data.iter().take(self.k).enumerate() {
-                mul_add(&mut p, d, self.parity[i][j]);
+            for (d, &c) in data.iter().take(self.k).zip(&self.parity[i]) {
+                mul_add(&mut p, d, c);
             }
             out.push(p);
         }
