@@ -8,10 +8,14 @@
 //! The JS reference (`packages/networking`) runs on libp2p; the Rust port targets rust-libp2p.
 //! This crate is the API-surface stub for that port.
 //!
-//! PORTED against vectors the JS emits (`tests/vectors/`): [`dial::dial_timeouts`]. NOT ported: the libp2p node
-//! itself (join, relay election, discovery, streams) — there is no rust-libp2p runtime here yet.
+//! PORTED against vectors the JS emits (`tests/vectors/`): [`dial::dial_timeouts`]. With feature `net` (Rust
+//! 1.88+): [`net::NetNode`], a rust-libp2p node (TCP, noise, yamux, identify, ping) that dials, accepts and opens
+//! protocol streams, interoperable with the JS nodes, and the JS node's peer-key file format. NOT ported: relay
+//! election, random walk, mDNS / WAN discovery, the peer cache and gossip.
 
 pub mod dial;
+#[cfg(feature = "net")]
+pub mod net;
 pub use dial::{dial_timeouts, DialTimeouts};
 
 /// A libp2p peer id (base58btc multihash string in the JS reference).

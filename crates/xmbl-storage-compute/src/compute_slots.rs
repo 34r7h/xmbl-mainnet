@@ -6,7 +6,8 @@
 //! named peers for a bounded time. Every lease gets a fresh, strictly larger FENCING EPOCH; renew and release must
 //! present it, and an expired lease is gone — a lessee that went quiet past its ttl can never act on slots since
 //! leased to someone else. The host software that runs workloads drains [`ComputeSlots::take_events`] and starts or
-//! stops its own work. The `/xmbl/compute/1.0.0` wire protocol is the JS package's; it is not in this crate.
+//! stops its own work. [`ComputeSlots::serve`] answers one `/xmbl/compute/1.0.0` request as the JS server does; the
+//! stream itself is `net::serve_compute` (feature `net`).
 use crate::host_memory::{HostProbe, LiveHost};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -299,7 +300,8 @@ impl<H: HostProbe> ComputeSlots<H> {
         }
     }
 
-    fn assert_lessee(&self, lessee: &str) -> Result<(), SlotError> {
+    /// Refuse a peer the lessee allowlist does not admit, in the JS words.
+    pub fn assert_lessee(&self, lessee: &str) -> Result<(), SlotError> {
         if self.admits(lessee) {
             Ok(())
         } else {
@@ -441,6 +443,61 @@ impl<H: HostProbe> ComputeSlots<H> {
         let v = self.view(&l);
         self.events.push(SlotEvent::Release(v));
         Ok((l.lease_id, l.epoch))
+    }
+
+    /// Answer one `/xmbl/compute/1.0.0` request from `peer`, as the JS `_serve` does: `cap`, `lease`, `renew`,
+    /// `release`; a refusal is `{ ok: false, error, code? }` (no `code` when the JS throws none).
+    pub fn serve(&mut self, peer: &str, req: &Value, now: u64) -> Value {
+        let r = self.answer(peer, req, now);
+        match r {
+            Ok(Value::Object(mut o)) => {
+                let mut out = serde_json::Map::new();
+                out.insert("ok".into(), json!(true));
+                out.append(&mut o);
+                Value::Object(out)
+            }
+            Ok(v) => json!({ "ok": true, "value": v }),
+            Err(e) => {
+                let mut v = json!({ "ok": false, "error": e.message });
+                if let Some(c) = e.code.js() {
+                    v["code"] = json!(c);
+                }
+                v
+            }
+        }
+    }
+
+    fn answer(&mut self, peer: &str, req: &Value, now: u64) -> Result<Value, SlotError> {
+        use crate::js;
+        let op = js::string(req.get("op"));
+        let lease_id = js::string(req.get("leaseId"));
+        let epoch = js::number(req.get("epoch"));
+        let ttl = Some(js::number(req.get("ttlMs")));
+        Ok(match op.as_str() {
+            "cap" => {
+                let mut v = self.capacity(now).to_json();
+                v["lessee"] = json!(self.admits(peer));
+                v
+            }
+            "lease" => {
+                let slots = match req.get("slots") {
+                    None => 1.0,
+                    v => js::number(v),
+                };
+                let meta = req.get("meta").cloned().unwrap_or(Value::Null);
+                json!({ "lease": self.lease(Some(peer), slots, ttl, meta, now)?.to_json() })
+            }
+            "renew" => {
+                self.assert_lessee(peer)?;
+                json!({ "lease": self.renew(&lease_id, epoch, Some(peer), ttl, now)?.to_json() })
+            }
+            "release" => {
+                self.assert_lessee(peer)?;
+                let (_, epoch) = self.release(&lease_id, epoch, Some(peer), now)?;
+                json!({ "released": true, "leaseId": req.get("leaseId"), "epoch": epoch })
+            }
+            other => return Err(err(SlotErrorCode::Refused, format!("unknown op {other}"))),
+        })
     }
 
     /// Every live lease, oldest first.

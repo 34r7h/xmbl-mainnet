@@ -15,19 +15,29 @@
 //! listing, writer allowlist, and the peer circuit breaker), [`compute_slots`] (leasable compute slots with
 //! fencing epochs), [`host_memory`] (available memory), [`probe_proof`].
 //!
-//! NOT ported: the `/xmbl/shard/1.0.0` and `/xmbl/compute/1.0.0` libp2p stream protocols, StorageNode's LevelDB
-//! store, PlacementService repair over the mesh and the WASM compute sandbox — those need a libp2p runtime that
-//! `xmbl-networking` does not have.
+//! With feature `net` (Rust 1.88+): [`net`] — the `/xmbl/shard/1.0.0` and `/xmbl/compute/1.0.0` stream protocols,
+//! server and client, wire-compatible with the JS nodes (tests/interop.rs drives a JS peer both ways), and
+//! [`net::Placement`]: erasure-coded put / get / delete / repair across peers, which [`net::BlockingPlacement`]
+//! plugs into [`object_store::ObjectStore`] for streamed encrypted objects over the network. [`shard_store`] is
+//! the storage node's shard store (in memory, or durable in a directory of its own).
+//!
+//! NOT ported: StorageNode's LevelDB format (a Rust node keeps its own directory and does not read a JS node's
+//! store) and the WASM compute sandbox.
 use sha2::{Digest, Sha256};
 
 pub mod cdc;
 pub mod chunk_crypto;
 pub mod compute_slots;
+pub mod frames;
 pub mod host_memory;
+pub mod js;
+#[cfg(feature = "net")]
+pub mod net;
 pub mod object_store;
 pub mod placement;
 pub mod reed_solomon;
 pub mod shard_index;
+pub mod shard_store;
 pub use reed_solomon::{Encoded, ReedSolomon, RsError};
 
 /// Availability-probe proof: `sha256(nonce || shard bytes)`. A fresh nonce per probe means a

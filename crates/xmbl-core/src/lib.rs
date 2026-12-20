@@ -11,9 +11,17 @@
 //! PORTED against JS-emitted vectors (`tests/vectors/`): [`node_config`] (defaults, normalize, validate,
 //! `to_core_config` — the storage writer and compute slot settings a node hands its runtime —
 //! same error strings) and [`modules`] (the module manager: which xmbl modules a node enables, with the same
-//! refusals `xmbl-node modules enable|disable|check` gives). NOT ported: the daemon, control socket and
-//! the runtime that boots the other modules.
+//! refusals `xmbl-node modules enable|disable|check` gives).
+//!
+//! With feature `net` (unix, Rust 1.88+): [`daemon`] and the `xmbl-node` binary — the storage and compute node.
+//! It serves `/xmbl/shard/1.0.0` and `/xmbl/compute/1.0.0` (wire-compatible with JS nodes, tested both ways), keeps
+//! the JS pidfile, status file and machine lock, and answers the JS control-socket ops `status`, `roles`, `peers`,
+//! `addrs`, `connect`, `compute_capacity` (slots and live leases), `xsc` and `store_shard`. NOT ported: the
+//! validator, leader and contracts roles (the daemon refuses a config that turns them on) and the rest of the
+//! runtime that boots those modules.
 
+#[cfg(all(feature = "net", unix))]
+pub mod daemon;
 pub mod modules;
 pub mod node_config;
 

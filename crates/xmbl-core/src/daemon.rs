@@ -1,0 +1,712 @@
+//! The storage and compute node daemon (feature `net`, unix only) — the `xmbl-node` binary. Port of the storage and
+//! compute half of `packages/core/bin/xmbl-node.js` and `control-socket.js`.
+//!
+//! `xmbl-node start --config <path>` reads the JS node config (same schema, same refusals), loads or creates the
+//! libp2p key at `<dir of identity_path>/libp2p-peer.key` (the file the JS node uses, so the peer id is the same),
+//! listens on the config's TCP `listen_addrs`, dials `bootstrap_peers`, and serves:
+//!
+//! - `/xmbl/shard/1.0.0` from a durable shard store in `<data_dir>/xsc-shards` (never the JS LevelDB at
+//!   `<data_dir>/storage`), capacity `resource_caps.disk_mb`, taking peers' shards when `roles.storage` is on, from
+//!   `storage_writers` when that list is set;
+//! - `/xmbl/compute/1.0.0` from `compute_slots` when `roles.compute` is on and `compute_slots.slot_mem_mb > 0`,
+//!   leasable by `compute_lessees` when that list is set.
+//!
+//! It keeps `node.pid` and `node.status.json` in `data_dir`, takes the same one-node-per-machine lock as the JS
+//! daemon, and answers newline-delimited JSON on `<data_dir>/node.sock`: `status`, `release`, `roles`, `peers`,
+//! `addrs`, `connect`, `compute_capacity` (the slots and live leases, for the host software that runs leased
+//! workloads), `xsc` and `store_shard`, with the JS replies. A socket some live process answers on is never
+//! unlinked. Roles this daemon does not run (`validate`, `lead`, `contracts`) make it refuse to start rather than
+//! run without them.
+use crate::node_config::{normalize_config, validate_config};
+use serde_json::{json, Map, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use xmbl_networking::net::{load_or_create_peer_key, Multiaddr, NetNode, NodeOptions, Protocol};
+use xmbl_storage_compute::compute_slots::{ComputeSlots, SlotConfig};
+use xmbl_storage_compute::host_memory::LiveHost;
+use xmbl_storage_compute::net::{now_ms, serve_compute, serve_shards, ShardClient};
+use xmbl_storage_compute::shard_store::{ShardStore, StoreOptions};
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+const MACHINE_LOCK: &str = "/var/tmp/xmbl-node.machine.lock";
+
+/// `loadConfig`: read, normalize, validate. The error is the JS one.
+pub fn load_config(path: &Path) -> Result<Value, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let raw: Value = serde_json::from_str(&raw).map_err(|e| format!("{}: {e}", path.display()))?;
+    let cfg = normalize_config(&raw);
+    let errors = validate_config(&cfg);
+    if !errors.is_empty() {
+        return Err(format!(
+            "invalid xmbl-node config at {}: {}",
+            path.display(),
+            errors.join("; ")
+        ));
+    }
+    Ok(cfg)
+}
+
+fn data_dir(cfg: &Value) -> PathBuf {
+    let d = PathBuf::from(cfg["data_dir"].as_str().unwrap_or("./xmbl-data"));
+    std::fs::create_dir_all(&d).ok();
+    d.canonicalize().unwrap_or(d)
+}
+
+pub fn sock_file(dir: &Path) -> PathBuf {
+    dir.join("node.sock")
+}
+fn pid_file(dir: &Path) -> PathBuf {
+    dir.join("node.pid")
+}
+fn status_file(dir: &Path) -> PathBuf {
+    dir.join("node.status.json")
+}
+
+fn read_pid(dir: &Path) -> Option<i32> {
+    std::fs::read_to_string(pid_file(dir))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// `process.kill(pid, 0)`: alive, or alive but not ours to signal.
+pub fn is_alive(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: kill with signal 0 only checks the pid.
+    let r = unsafe { libc::kill(pid, 0) };
+    r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+fn iso_now() -> String {
+    xmbl_storage_compute::shard_index::iso8601_ms(now_ms())
+}
+
+/// Is some live process answering on this socket? Never unlink one that is.
+fn live_owner(path: &Path) -> bool {
+    UnixStream::connect(path).is_ok()
+}
+
+/// The one-node-per-machine lock the JS daemon takes (same file, same JSON). `XMBL_ALLOW_COLOCATED_NODES=1` skips it.
+struct MachineLock(Option<PathBuf>);
+
+impl MachineLock {
+    fn take(dir: &Path) -> Result<MachineLock, String> {
+        if std::env::var("XMBL_ALLOW_COLOCATED_NODES").as_deref() == Ok("1") {
+            return Ok(MachineLock(None));
+        }
+        let path = PathBuf::from(
+            std::env::var("XMBL_MACHINE_LOCK").unwrap_or_else(|_| MACHINE_LOCK.into()),
+        );
+        let me = std::process::id() as i32;
+        for _ in 0..2 {
+            let body = json!({ "pid": me, "data_dir": dir.display().to_string(), "at": iso_now() })
+                .to_string();
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut f) => {
+                    f.write_all(body.as_bytes()).map_err(|e| e.to_string())?;
+                    return Ok(MachineLock(Some(path)));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let held: Option<Value> = std::fs::read_to_string(&path)
+                        .ok()
+                        .and_then(|s| serde_json::from_str(&s).ok());
+                    if let Some(h) = held {
+                        let pid = h["pid"].as_i64().unwrap_or(0) as i32;
+                        if is_alive(pid) {
+                            return Err(format!(
+                                "another node is ALREADY RUNNING ON THIS MACHINE (pid {pid}, data_dir {}).\nOne node per machine. For a multi-node testnet give each node its own container/IP.",
+                                h["data_dir"].as_str().unwrap_or("?")
+                            ));
+                        }
+                    }
+                    let _ = std::fs::remove_file(&path);
+                }
+                Err(e) => {
+                    eprintln!(
+                        "xmbl-node: could not take the machine lock at {} ({e}) — continuing",
+                        path.display()
+                    );
+                    return Ok(MachineLock(None));
+                }
+            }
+        }
+        Ok(MachineLock(None))
+    }
+}
+
+impl Drop for MachineLock {
+    fn drop(&mut self) {
+        let Some(p) = &self.0 else { return };
+        let ours = std::fs::read_to_string(p)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .is_some_and(|h| h["pid"].as_i64() == Some(std::process::id() as i64));
+        if ours {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// A running node: the network, its shard store and compute slots, and its control socket.
+pub struct Daemon {
+    pub cfg: Value,
+    pub dir: PathBuf,
+    pub node: NetNode,
+    pub store: Arc<Mutex<ShardStore>>,
+    pub slots: Option<Arc<Mutex<ComputeSlots<LiveHost>>>>,
+    pub shards: ShardClient,
+    started_at: String,
+}
+
+fn strs(v: &Value) -> Option<Vec<String>> {
+    let a: Vec<String> = v
+        .as_array()?
+        .iter()
+        .filter_map(|s| s.as_str().map(String::from))
+        .collect();
+    (!a.is_empty()).then_some(a)
+}
+
+fn f(v: &Value, d: f64) -> f64 {
+    v.as_f64().unwrap_or(d)
+}
+
+/// The TCP addresses of `addrs` this node can listen on, and those it cannot (no WebSocket or relay transport).
+pub fn split_listen(addrs: &[String]) -> (Vec<Multiaddr>, Vec<String>) {
+    let (mut ok, mut skipped) = (Vec::new(), Vec::new());
+    for a in addrs {
+        match a.parse::<Multiaddr>() {
+            Ok(m)
+                if m.iter().all(|p| {
+                    matches!(
+                        p,
+                        Protocol::Ip4(_) | Protocol::Ip6(_) | Protocol::Tcp(_) | Protocol::P2p(_)
+                    )
+                }) =>
+            {
+                ok.push(m)
+            }
+            _ => skipped.push(a.clone()),
+        }
+    }
+    (ok, skipped)
+}
+
+impl Daemon {
+    /// Boot from a normalized config. Refuses roles it does not run.
+    pub fn boot(cfg: Value) -> Result<Daemon, String> {
+        let roles = &cfg["roles"];
+        let missing: Vec<&str> = ["validate", "lead", "contracts"]
+            .into_iter()
+            .filter(|r| roles[r] == json!(true))
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "roles.{} not run by this daemon (it serves storage and compute) — turn them off in the config or run the full node",
+                missing.join(", roles.")
+            ));
+        }
+        let dir = data_dir(&cfg);
+        let identity = PathBuf::from(cfg["identity_path"].as_str().unwrap_or(""));
+        let key_path = identity
+            .parent()
+            .unwrap_or(Path::new("."))
+            .join("libp2p-peer.key");
+        if let Some(p) = key_path.parent() {
+            std::fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        }
+        let (key, _created) = load_or_create_peer_key(&key_path)?;
+        let listen: Vec<String> = cfg["listen_addrs"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|s| s.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let (listen, skipped) = split_listen(&listen);
+        for s in &skipped {
+            eprintln!("xmbl-node: not listening on {s}: this daemon has TCP only");
+        }
+        if listen.is_empty() {
+            return Err("no TCP address in listen_addrs to listen on".into());
+        }
+        let node = NetNode::start(
+            key,
+            NodeOptions {
+                listen,
+                ..NodeOptions::default()
+            },
+        )?;
+
+        let caps = &cfg["resource_caps"];
+        let store = ShardStore::open(StoreOptions {
+            capacity: (f(&caps["disk_mb"], 1024.0) * 1024.0 * 1024.0) as u64,
+            accept_peer_puts: roles["storage"] == json!(true),
+            writers: strs(&cfg["storage_writers"]),
+            failure_domain: cfg["failure_domain"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(String::from),
+            dir: Some(dir.join("xsc-shards")),
+        });
+        if !store.durable() {
+            return Err(format!(
+                "shard store at {} did not open: {}",
+                dir.join("xsc-shards").display(),
+                store.init_error().unwrap_or("unknown error")
+            ));
+        }
+        let store = Arc::new(Mutex::new(store));
+        serve_shards(&node, store.clone())?;
+
+        let cs = &cfg["compute_slots"];
+        let slots = if roles["compute"] == json!(true) && f(&cs["slot_mem_mb"], 0.0) > 0.0 {
+            let max = f(&cs["max_slots"], 0.0);
+            let sc = SlotConfig {
+                slot_mem_mb: f(&cs["slot_mem_mb"], 0.0),
+                slot_cpus: f(&cs["slot_cpus"], 1.0),
+                reserve_mem_mb: f(&cs["reserve_mem_mb"], 1024.0),
+                reserve_cpus: f(&cs["reserve_cpus"], 0.0),
+                max_slots: (max > 0.0).then_some(max),
+                lessees: strs(&cfg["compute_lessees"]),
+                max_ttl_ms: f(&cs["max_ttl_ms"], 600000.0),
+                failure_domain: cfg["failure_domain"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(String::from),
+                ..SlotConfig::default()
+            };
+            let s = ComputeSlots::new(sc, LiveHost::default(), now_ms()).map_err(|e| e.message)?;
+            let s = Arc::new(Mutex::new(s));
+            serve_compute(&node, s.clone())?;
+            Some(s)
+        } else {
+            None
+        };
+
+        let d = Daemon {
+            shards: ShardClient::new(node.clone()),
+            cfg,
+            dir,
+            node,
+            store,
+            slots,
+            started_at: iso_now(),
+        };
+        d.bootstrap();
+        Ok(d)
+    }
+
+    /// Dial every bootstrap peer now and again every 30 s while it is not connected.
+    fn bootstrap(&self) {
+        let peers: Vec<Multiaddr> = self.cfg["bootstrap_peers"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|s| s.as_str()?.parse().ok()).collect())
+            .unwrap_or_default();
+        if peers.is_empty() {
+            return;
+        }
+        let node = self.node.clone();
+        std::thread::Builder::new()
+            .name("xmbl-bootstrap".into())
+            .spawn(move || loop {
+                let connected: Vec<String> = futures::executor::block_on(node.peers())
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|p| p.to_string())
+                    .collect();
+                for a in &peers {
+                    let known = xmbl_networking::net::peer_of(a)
+                        .is_some_and(|p| connected.contains(&p.to_string()));
+                    if !known {
+                        let n = node.clone();
+                        let a = a.clone();
+                        let r = futures::executor::block_on(node.runtime().spawn(async move {
+                            tokio::time::timeout(Duration::from_secs(20), n.dial(a)).await
+                        }));
+                        if let Ok(Ok(Err(e))) = r {
+                            eprintln!("xmbl-node: bootstrap dial failed: {e}");
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_secs(30));
+            })
+            .ok();
+    }
+
+    fn status(&self) -> Map<String, Value> {
+        let mut m = Map::new();
+        m.insert("pid".into(), json!(std::process::id()));
+        m.insert("peer_id".into(), json!(self.node.peer_id().to_string()));
+        m.insert("address".into(), Value::Null);
+        m.insert("roles".into(), self.cfg["roles"].clone());
+        m.insert("listen_addrs".into(), self.cfg["listen_addrs"].clone());
+        m.insert("metrics_url".into(), Value::Null);
+        m.insert("started_at".into(), json!(self.started_at));
+        m.insert("implementation".into(), json!("rust"));
+        m.insert("version".into(), json!(VERSION));
+        m
+    }
+
+    fn slots_json(s: &Mutex<ComputeSlots<LiveHost>>) -> Map<String, Value> {
+        let mut s = s.lock().unwrap_or_else(|p| p.into_inner());
+        let now = now_ms();
+        let mut m = match s.capacity(now).to_json() {
+            Value::Object(m) => m,
+            _ => Map::new(),
+        };
+        m.insert(
+            "leases".into(),
+            Value::Array(s.leases(now).iter().map(|l| l.to_json()).collect()),
+        );
+        m
+    }
+
+    /// Answer one control request.
+    pub fn handle(&self, req: &Value) -> Value {
+        let ok = |mut m: Map<String, Value>| {
+            let mut out = Map::new();
+            out.insert("ok".into(), json!(true));
+            out.append(&mut m);
+            Value::Object(out)
+        };
+        match req["op"].as_str().unwrap_or("") {
+            "status" => {
+                let mut m = self.status();
+                m.insert("versions".into(), json!({ "xmbl-core": VERSION, "xmbl-storage-compute": VERSION, "xmbl-networking": VERSION }));
+                ok(m)
+            }
+            "release" => {
+                json!({ "ok": true, "versions": { "xmbl-core": VERSION }, "implementation": "rust" })
+            }
+            "roles" => json!({ "ok": true, "roles": self.cfg["roles"] }),
+            "peers" => {
+                let peers: Vec<String> = futures::executor::block_on(self.node.peers())
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|p| p.to_string())
+                    .collect();
+                json!({ "ok": true, "count": peers.len(), "peers": peers })
+            }
+            "addrs" => {
+                let addrs: Vec<String> = futures::executor::block_on(self.node.addrs())
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|a| a.to_string())
+                    .collect();
+                json!({ "ok": true, "peer_id": self.node.peer_id().to_string(), "addrs": addrs })
+            }
+            "connect" => {
+                let Some(addr) = req["address"].as_str() else {
+                    return json!({ "ok": false, "error": "connect requires an address (multiaddr)" });
+                };
+                let a: Multiaddr = match addr.parse() {
+                    Ok(a) => a,
+                    Err(e) => return json!({ "ok": false, "error": format!("bad multiaddr: {e}") }),
+                };
+                let n = self.node.clone();
+                let r = futures::executor::block_on(self.node.runtime().spawn(async move {
+                    tokio::time::timeout(Duration::from_secs(30), n.dial(a)).await
+                }));
+                match r {
+                    Ok(Ok(Ok(_))) => json!({ "ok": true, "address": addr }),
+                    Ok(Ok(Err(e))) => json!({ "ok": false, "error": e }),
+                    _ => json!({ "ok": false, "error": "connect timed out" }),
+                }
+            }
+            "compute_capacity" => match &self.slots {
+                None => {
+                    json!({ "ok": false, "error": "no compute slots on this node (roles.compute with compute_slots.slot_mem_mb > 0)" })
+                }
+                Some(s) => ok(Self::slots_json(s)),
+            },
+            "xsc" => {
+                let st = self.store.lock().unwrap_or_else(|p| p.into_inner());
+                let (cap, used) = (st.index.capacity, st.index.used());
+                let down: Vec<Value> = self
+                    .shards
+                    .down_peers()
+                    .into_iter()
+                    .map(|(p, until, e)| json!({ "peer": p, "until": until, "error": e }))
+                    .collect();
+                let storage = json!({
+                    "enabled": true, "shards_stored": st.shards_stored, "capacity_bytes": cap, "used_bytes": used,
+                    "used_pct": if cap > 0 { (used as f64 / cap as f64 * 1000.0).round() / 10.0 } else { 0.0 },
+                    "accept_peer_puts": st.index.accept_peer_puts, "writers": self.cfg["storage_writers"].as_array().filter(|a| !a.is_empty()),
+                    "down_peers": down, "ops_served": st.ops_served, "shards": st.index.len(),
+                });
+                drop(st);
+                let compute = match &self.slots {
+                    Some(s) => {
+                        json!({ "enabled": true, "jobs_run": 0, "slots": Self::slots_json(s) })
+                    }
+                    None => {
+                        json!({ "enabled": false, "reason": "roles.compute is false on this node, or compute_slots.slot_mem_mb is 0" })
+                    }
+                };
+                json!({ "ok": true, "storage": storage, "compute": compute, "roles": self.cfg["roles"] })
+            }
+            "store_shard" => {
+                let payload = req["data"]
+                    .as_str()
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("xmbl-storage-proof:{}", now_ms()));
+                if payload.len() > 65536 {
+                    return json!({ "ok": false, "error": "proof payload capped at 64KB" });
+                }
+                let mut st = self.store.lock().unwrap_or_else(|p| p.into_inner());
+                let (before, used_before) = (st.shards_stored, st.index.used());
+                let bytes = payload.as_bytes();
+                match st.store_shard(Map::new(), Some(&json!(0)), bytes, None, None) {
+                    Err(e) => json!({ "ok": false, "error": e, "shards_stored": st.shards_stored }),
+                    Ok(id) => {
+                        let round = st.get_shard(&id).map(|(_, d)| d == bytes).unwrap_or(false);
+                        json!({ "ok": true, "shard_id": id, "bytes": bytes.len(), "round_tripped": round,
+                            "durable": st.durable(), "volatile": st.volatile(),
+                            "storage_path": self.dir.join("xsc-shards").display().to_string(),
+                            "storage_error": st.init_error(), "shards_stored_before": before,
+                            "shards_stored_after": st.shards_stored, "used_bytes_before": used_before,
+                            "used_bytes_after": st.index.used(), "capacity_bytes": st.index.capacity })
+                    }
+                }
+            }
+            _ => json!({ "ok": false, "error": "unknown op" }),
+        }
+    }
+
+    /// Bind `<data_dir>/node.sock` (0600) and answer it on a thread per connection. Refuses a socket a live process
+    /// answers on.
+    pub fn serve_control(self: &Arc<Self>) -> Result<PathBuf, String> {
+        let path = sock_file(&self.dir);
+        if live_owner(&path) {
+            return Err(format!(
+                "control socket {} is already owned by a LIVE daemon — refusing to unlink and rebind (that would orphan the running node's socket)",
+                path.display()
+            ));
+        }
+        let _ = std::fs::remove_file(&path);
+        let l = UnixListener::bind(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+        let me = self.clone();
+        std::thread::Builder::new()
+            .name("xmbl-control".into())
+            .spawn(move || {
+                for c in l.incoming().flatten() {
+                    let me = me.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("xmbl-control-conn".into())
+                        .spawn(move || me.conn(c));
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(path)
+    }
+
+    fn conn(&self, c: UnixStream) {
+        let Ok(mut w) = c.try_clone() else { return };
+        for line in BufReader::new(c).lines() {
+            let Ok(line) = line else { return };
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            let reply = self.handle(&req);
+            if writeln!(w, "{reply}").is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// One request/reply on a node's control socket.
+pub fn control_request(sock: &Path, req: &Value, timeout: Duration) -> Result<Value, String> {
+    let mut c = UnixStream::connect(sock)
+        .map_err(|e| format!("node not reachable at {}: {e}", sock.display()))?;
+    c.set_read_timeout(Some(timeout)).ok();
+    writeln!(c, "{req}").map_err(|e| e.to_string())?;
+    let mut line = String::new();
+    BufReader::new(c).read_line(&mut line).map_err(|_| {
+        format!(
+            "no answer from {} in {} ms",
+            sock.display(),
+            timeout.as_millis()
+        )
+    })?;
+    serde_json::from_str(&line).map_err(|e| e.to_string())
+}
+
+/// `xmbl-node start`: boot, write the pid and status files, serve until SIGTERM or SIGINT, then clean up.
+pub fn cmd_start(cfg_path: &Path) -> Result<(), String> {
+    let cfg = load_config(cfg_path)?;
+    let dir = data_dir(&cfg);
+    if let Some(pid) = read_pid(&dir) {
+        if is_alive(pid) {
+            return Err(format!("xmbl-node already running (pid {pid})"));
+        }
+        let _ = std::fs::remove_file(pid_file(&dir));
+    }
+    let signals = Signals::catch()?;
+    let _lock = MachineLock::take(&dir)?;
+    let d = Arc::new(Daemon::boot(cfg)?);
+    let up = (|| {
+        std::fs::write(pid_file(&dir), std::process::id().to_string())
+            .map_err(|e| e.to_string())?;
+        let status = Value::Object(d.status());
+        std::fs::write(
+            status_file(&dir),
+            serde_json::to_string_pretty(&status).unwrap_or_default(),
+        )
+        .map_err(|e| e.to_string())?;
+        d.serve_control()
+    })();
+    let sock = match up {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = std::fs::remove_file(pid_file(&dir));
+            let _ = std::fs::remove_file(status_file(&dir));
+            return Err(e);
+        }
+    };
+    let addrs = futures::executor::block_on(d.node.addrs()).unwrap_or_default();
+    println!(
+        "xmbl-node (rust {VERSION}) up: peer {} on {}",
+        d.node.peer_id(),
+        addrs
+            .iter()
+            .map(|a| a.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    println!("xmbl-node: control socket {}", sock.display());
+    let sig = signals.wait();
+    println!("xmbl-node: {sig}, stopping");
+    d.node.shutdown();
+    let _ = std::fs::remove_file(&sock);
+    let _ = std::fs::remove_file(pid_file(&dir));
+    let _ = std::fs::remove_file(status_file(&dir));
+    Ok(())
+}
+
+/// SIGTERM and SIGINT, caught from before the pidfile exists, so a `stop` that lands while the node is still
+/// coming up is a clean stop rather than the default kill that leaves the pidfile, socket and lock behind.
+struct Signals {
+    rt: tokio::runtime::Runtime,
+    term: tokio::signal::unix::Signal,
+    int: tokio::signal::unix::Signal,
+}
+
+impl Signals {
+    fn catch() -> Result<Signals, String> {
+        use tokio::signal::unix::{signal, SignalKind};
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("signal runtime: {e}"))?;
+        let (term, int) = rt
+            .block_on(async {
+                Ok::<_, std::io::Error>((
+                    signal(SignalKind::terminate())?,
+                    signal(SignalKind::interrupt())?,
+                ))
+            })
+            .map_err(|e| format!("signal handlers: {e}"))?;
+        Ok(Signals { rt, term, int })
+    }
+
+    fn wait(mut self) -> &'static str {
+        let (term, int) = (&mut self.term, &mut self.int);
+        self.rt.block_on(async {
+            tokio::select! {
+                _ = term.recv() => "SIGTERM",
+                _ = int.recv() => "SIGINT",
+            }
+        })
+    }
+}
+
+/// `xmbl-node stop`: SIGTERM the running node and wait up to 15 s for it to exit.
+pub fn cmd_stop(cfg_path: &Path) -> Result<String, String> {
+    let cfg = load_config(cfg_path)?;
+    let dir = data_dir(&cfg);
+    let pid = read_pid(&dir).filter(|p| is_alive(*p));
+    let Some(pid) = pid else {
+        let _ = std::fs::remove_file(pid_file(&dir));
+        return Err("xmbl-node not running".into());
+    };
+    // SAFETY: signals a pid read from our own pidfile.
+    unsafe { libc::kill(pid, libc::SIGTERM) };
+    let until = std::time::Instant::now() + Duration::from_secs(15);
+    while std::time::Instant::now() < until && is_alive(pid) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if is_alive(pid) {
+        return Err(format!("xmbl-node (pid {pid}) did not stop within 15s"));
+    }
+    Ok(format!("xmbl-node stopped (pid {pid})"))
+}
+
+/// `xmbl-node status`: liveness and the status file, as JSON.
+pub fn cmd_status(cfg_path: &Path) -> Result<Value, String> {
+    let cfg = load_config(cfg_path)?;
+    let dir = data_dir(&cfg);
+    let Some(pid) = read_pid(&dir) else {
+        return Ok(json!({ "running": false, "reason": "no pidfile" }));
+    };
+    if !is_alive(pid) {
+        return Ok(json!({ "running": false, "reason": "stale pidfile", "pid": pid }));
+    }
+    let mut out = Map::new();
+    out.insert("running".into(), json!(true));
+    if let Some(Value::Object(mut s)) = std::fs::read_to_string(status_file(&dir))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+    {
+        out.append(&mut s);
+    }
+    Ok(Value::Object(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iso_now_is_iso() {
+        let s = iso_now();
+        assert_eq!(s.len(), 24, "{s}");
+        assert!(s.starts_with("20") && s.ends_with('Z'), "{s}");
+    }
+
+    #[test]
+    fn listens_on_tcp_only() {
+        let (ok, skipped) = split_listen(&[
+            "/ip4/0.0.0.0/tcp/4001".into(),
+            "/ip4/0.0.0.0/tcp/4002/ws".into(),
+            "nonsense".into(),
+        ]);
+        assert_eq!(ok.len(), 1);
+        assert_eq!(
+            skipped,
+            vec![
+                "/ip4/0.0.0.0/tcp/4002/ws".to_string(),
+                "nonsense".to_string()
+            ]
+        );
+    }
+}

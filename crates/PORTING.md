@@ -33,6 +33,10 @@ not the test.
 | storage-compute `host-memory` (parsers) | `host_memory::parse_vm_stat`, `parse_mem_available` | `vm_stat` and `/proc/meminfo` texts incl. odd page sizes and malformed lines |
 | storage-compute `StorageNode` (writer refs, capacity, listing, writer allowlist, breaker) | `shard_index::ShardIndex`, `shard_index::PeerBreaker` | 6 scenarios driving a JS `StorageNode`: every id, ref count, delete, page and `next`, `used` and shard count after each step; breaker marks, expiry, order and the `PeerDownError` text (ISO time incl. year 10000) |
 | core `core-config` (`toCoreConfig`) | `xmbl_core::node_config::to_core_config` | every valid node config × 5 data dirs (path joins normalised like `path.posix.join`) |
+| storage-compute `storage-net` wire (`/xmbl/shard/1.0.0`) | `xmbl_storage_compute::net::{serve_shards, ShardClient}` (feature `net`) | `tests/interop.rs`: Rust pushes, lists, fetches, probes, unrefs on a JS `StorageNode` and JS does the same on Rust; shard counts on both sides after each step; refusal codes |
+| storage-compute `compute` wire (`/xmbl/compute/1.0.0`) | `net::{serve_compute, ComputeClient}` (feature `net`) | `tests/interop.rs`: capacity, lease, renew, findCapacity, release both ways; JS and Rust lease counts; `NO_LEASE` and over-lease refusals |
+| storage-compute `PlacementService` (put, get, delete, repair) and `EncryptedChunkStore` over it | `net::Placement`, `net::BlockingPlacement` + `object_store::ObjectStore` | `tests/interop.rs`: 3 Rust + 1 JS durable peers; shards on distinct peers, get after a loss, repair onto the spare (epoch 2), delete to 0; 700 kB streamed object put / get / repair / drop |
+| core `bin/xmbl-node.js` + `control-socket.js` (storage and compute) | `xmbl_core::daemon`, binary `xmbl-node` (feature `net`, unix) | `crates/xmbl-core/tests/daemon.rs`: start / status / stop, pidfile, status file, machine lock (second node refused), socket mode 0600, every op's reply; a Rust client leases slots and stores shards over libp2p and the socket counts them; restart keeps the peer id and shards; bootstrap dial; refuses `roles.validate` |
 | networking dial budgets (`dialTimeouts`) | `xmbl_networking::dial::dial_timeouts` | 18 options × 6 environments (`Number()` coercion of strings, hex, exponents, blanks) |
 | core `modules.test` (pure part) | `xmbl_core::modules` | manifest, list / enable / disable / check, every refusal message |
 | core node-config | `xmbl_core::node_config` | defaults, normalize, validate messages |
@@ -53,16 +57,16 @@ attestation decision until the chain check is ported.
 
 ## Not portable now (needs a runtime the crates lack)
 
-- **storage-compute**: `availability`, `compute`, `durability`, `microbox-e2e`, `sharding`, `storage-net`, and the
-  I/O halves: the `/xmbl/shard/1.0.0` and `/xmbl/compute/1.0.0` stream protocols, StorageNode's LevelDB store,
-  PlacementService repair over the mesh, the WASM sandbox. The bookkeeping those protocols drive (shard refs,
-  breaker, compute leases, encrypted objects) IS ported (above); the wire is not, because `xmbl-networking` has no
-  libp2p runtime. A Rust host serves storage or compute to the mesh through the JS node.
+- **storage-compute**: the suites `availability`, `compute`, `durability`, `microbox-e2e`, `sharding`, `storage-net`
+  are not replayed as such; their wire protocols, placement and repair are covered by `tests/interop.rs` against a
+  live JS peer (above). Not ported: StorageNode's LevelDB format (a Rust node uses its own `xsc-shards` directory)
+  and the WASM sandbox.
 - **core**: `boot-gate`, `canon-append`, `canon-cursor-restart`, `canonical-self-feed`, `chain-during-write`,
   `contract-ops`, `contract-settlement`, `control-socket-lines`, `control-socket-ops`, `evict-op`,
   `ledger-capabilities`, `ledger-op-lock`, `lifecycle-log`, `ota-preflight`, `ota-restart`, `processing-role`,
   `release`, `runtime-primitives`, `seal-quorum`, `storage-wiring`, `suspension`, `version-guard`,
-  `workspace-ranges`, `zk-additive`, and the boot/CLI/control-socket half of `modules`.
+  `workspace-ranges`, `zk-additive`, and the boot/CLI/control-socket half of `modules`. The storage and compute
+  daemon and its control-socket ops ARE ported (above); the validator, leader and contracts runtime is not.
 - **cubic-ledger**: the remaining 18 suites (`anchor-timestamp`, `anchoring-pipeline`, `content-id-*`,
   `cube-extraction`, `cube-membership-persist`, `cube-sync*`, `eviction-survives-rebuild`, `ledger-determinism`,
   `ledger-write-bounds`, `membership-backfill`, `rebuild-*`, `store-*`, `xid-poisoning`) construct the SQLite
@@ -81,8 +85,8 @@ attestation decision until the chain check is ported.
   `applied-count` runs `StateMachine` in memory (`dbPath: null`); `apply-path`, `rehydration`, `restart-append`,
   `state-diff-confinement`, `verkle-integration` run it on LevelDB over the cubic-ledger `Ledger`. `StateMachine`
   (590 lines + state-diff / sharding / assembly) is not ported.
-- **networking** (12): libp2p — `node.js` (join, relay election, random walk, mDNS, WAN discovery, streams, peer
-  cache), `@libp2p/crypto` keys (`peer-identity`), `@multiformats/multiaddr` (`own-logic`, `join-warn-throttle`
+- **networking** (12): libp2p — `node.js` (join, relay election, random walk, mDNS, WAN discovery, peer cache;
+  dial, accept and streams ARE ported as `xmbl_networking::net`, feature `net`), `@libp2p/crypto` keys (`peer-identity`), `@multiformats/multiaddr` (`own-logic`, `join-warn-throttle`
   via `discovery.js`).
 - **zero-knowledge** (2): `air` and `xzk` test the AIR/FRI prover (`air.js` 354 + `fri.js` 306 + `xzk.js` 120 lines,
   `node:crypto` only). Portable, not yet ported; proofs draw `randomBytes`, so vectors need a seeded source first.
@@ -108,3 +112,24 @@ xmbl-node modules status [--json]      # asks the RUNNING node (control-socket o
 test). `sealed_cubes(faces)` is only an **upper bound**: cubes are slotted by face root mod 3, so the real count is
 set by the emptiest slot; use `deterministic_placement::place` for it. `digital_root(u64)` is numeric and has no JS
 counterpart.
+
+## Toolchains
+
+Default features build on the workspace MSRV, Rust 1.75 (resolve the lockfile with
+`CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback`). Feature `net` (`xmbl-networking`, `xmbl-storage-compute`,
+`xmbl-core` and the `xmbl-node` binary) needs Rust 1.88 or newer: rust-libp2p's `multiaddr` → `multibase` →
+`base45` 3.2 uses `slice_as_chunks`. Checked with `cargo +1.88 check --features …/net --tests` on a fresh
+lockfile.
+
+## The Rust node
+
+```
+cargo install xmbl-core --features net        # installs xmbl-node
+xmbl-node start  --config config.node.json    # same config as the JS node; roles.storage / roles.compute
+xmbl-node status --config config.node.json
+xmbl-node call '{"op":"compute_capacity"}' --config config.node.json
+xmbl-node stop   --config config.node.json
+```
+
+It keeps shards in `<data_dir>/xsc-shards`, never the JS node's `<data_dir>/storage`. One node per machine, as for
+the JS node (`XMBL_MACHINE_LOCK`, `XMBL_ALLOW_COLOCATED_NODES=1`).
