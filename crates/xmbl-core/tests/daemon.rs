@@ -596,7 +596,36 @@ fn daemon_and_a_js_node_hear_each_others_presence() {
     );
     assert_eq!(reg.as_object().unwrap().len(), 1);
     assert_eq!(js.call(json!({ "cmd": "can_batch" })), json!(true));
+    // JS core's validation-leader selection over that registry: the Rust node (lead false) is never a leader.
+    assert_eq!(js.call(json!({ "cmd": "live_leads" })), json!([js_addr]));
 
+    // Another node announcing the Rust node's address: the Rust node stops announcing, names the peer, and JS stops
+    // hearing it (that entry's lastSeen no longer moves; JS does not hear its own impostor broadcasts).
+    js.call(json!({ "cmd": "impersonate", "address": rust_addr }));
+    let until = Instant::now() + Duration::from_secs(10);
+    let mut p = json!({});
+    while Instant::now() < until {
+        p = ok(&sock, json!({ "op": "presence" }));
+        if p["announcing"] == json!(false) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(p["announcing"], json!(false), "{p}");
+    assert_eq!(p["address_conflict"]["peer"], js.ready["peer"]);
+    assert!(
+        p["peers"][&rust_addr].is_null(),
+        "its own address is not a peer: {p}"
+    );
+    std::thread::sleep(Duration::from_millis(1000));
+    let before = js.call(json!({ "cmd": "registry" }))[&rust_addr]["lastSeen"].clone();
+    std::thread::sleep(Duration::from_millis(6000));
+    let after = js.call(json!({ "cmd": "registry" }))[&rust_addr]["lastSeen"].clone();
+    assert!(before.is_u64());
+    assert_eq!(
+        after, before,
+        "no Rust presence in 6 s (it announced every 4 s before)"
+    );
     js.call(json!({ "cmd": "quit" }));
     assert_eq!(run(&cfg_path, &lock, "stop").status.code(), Some(0));
     assert_eq!(node.exit_code(Duration::from_secs(2)), Some(0));

@@ -31,11 +31,22 @@ const timer = setInterval(announce, 4000);
 const out = (o) => process.stdout.write(JSON.stringify(o) + '\n');
 out({ ready: true, peer: xn.getPeerId().toString(), address: self, addrs: xn.getAddresses().map(String).filter((a) => !a.includes('p2p-circuit')) });
 
+let impostor = null;
 const cmds = {
+  // Announce someone else's address every second (a second node on the same keystore).
+  impersonate: async ({ address, roles: r }) => {
+    const send = () => gossip.broadcastPresence({ address, publicKey: 'SU1QT1NUT1I=', roles: r || { lead: true, validate: true }, version: '0.1.31' }).catch(() => {});
+    clearInterval(impostor); impostor = setInterval(send, 1000); send(); return true;
+  },
+  // The validation-leader selection JS core runs over this registry (packages/core/index.js liveLeadsFrom).
+  live_leads: async () => {
+    const { liveLeadsFrom } = await import(join(root, 'packages/core/index.js'));
+    return liveLeadsFrom(peerRegistry, self, null, 20000);
+  },
   connect: async ({ addr }) => { await xn.connect(addr); return true; },
   registry: async () => Object.fromEntries(peerRegistry),
   can_batch: async () => everyLivePeerHas(peerRegistry, self, 'batch', 20000),
-  quit: async () => { setTimeout(async () => { clearInterval(timer); await xn.stop?.(); process.exit(0); }, 10); return true; },
+  quit: async () => { setTimeout(async () => { clearInterval(timer); clearInterval(impostor); await xn.stop?.(); process.exit(0); }, 10); return true; },
 };
 
 for await (const line of createInterface({ input: process.stdin })) {

@@ -22,7 +22,8 @@
 //! `identity_path`, its `roles`, and `caps: ["batch"]` — and keeps the registry of every peer's presence. Its presence
 //! carries no `version` (a JS node hands a newer version it hears to its OTA loop, and this is not a JS release); it
 //! names itself in `implementation` and `implementation_version` instead. Without a keystore record it listens but
-//! does not announce. Roles this daemon does not run (`validate`, `lead`, `contracts`) make it refuse to start rather than
+//! does not announce. It listens through one presence round before its first announce, and does not announce while
+//! another node announces its address (two nodes on one keystore would flip that address's roles for every peer). Roles this daemon does not run (`validate`, `lead`, `contracts`) make it refuse to start rather than
 //! run without them.
 use crate::node_config::{normalize_config, validate_config};
 use serde_json::{json, Map, Value};
@@ -180,6 +181,9 @@ pub struct Daemon {
     pub registry: Arc<Mutex<PeerRegistry>>,
     /// This node's presence, from the keystore record at `identity_path`; `None` when there is none to read.
     pub presence: Option<Presence>,
+    /// When another node last announced this node's own address, and its peer id: while that is inside the
+    /// presence TTL this node does not announce (two nodes on one keystore would flip each other's roles).
+    pub address_conflict: Arc<Mutex<Option<(u64, String)>>>,
     started_at: String,
 }
 
@@ -352,6 +356,7 @@ impl Daemon {
             slots,
             registry,
             presence,
+            address_conflict: Arc::new(Mutex::new(None)),
             started_at: iso_now(),
         };
         d.gossip()?;
@@ -364,6 +369,8 @@ impl Daemon {
         let mut rx = self.node.messages();
         futures::executor::block_on(self.node.subscribe(TOPIC))?;
         let reg = self.registry.clone();
+        let conflict = self.address_conflict.clone();
+        let me_addr = self.presence.as_ref().map(|p| p.address.clone());
         std::thread::Builder::new()
             .name("xmbl-gossip-in".into())
             .spawn(move || loop {
@@ -371,11 +378,23 @@ impl Daemon {
                 match futures::executor::block_on(rx.recv()) {
                     Ok(m) if m.topic == TOPIC => {
                         for g in decode(&m.data) {
-                            if let Gossip::Presence(p) = g {
-                                reg.lock()
+                            let Gossip::Presence(p) = g else { continue };
+                            // The node never hears its own messages back, so its address from anyone is another
+                            // node on the same keystore.
+                            if me_addr.as_deref() == Some(p.address.as_str()) {
+                                let by = m.from.unwrap_or(m.via).to_string();
+                                let was = conflict
+                                    .lock()
                                     .unwrap_or_else(|p| p.into_inner())
-                                    .observe(&p, now_ms());
+                                    .replace((now_ms(), by.clone()));
+                                if was.is_none() {
+                                    eprintln!("xmbl-node: peer {by} announces this node's address {}: not announcing presence while it does (give this node its own identity_path)", p.address);
+                                }
+                                continue;
                             }
+                            reg.lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .observe(&p, now_ms());
                         }
                     }
                     Ok(_) | Err(RecvError::Lagged(_)) => {}
@@ -387,6 +406,7 @@ impl Daemon {
             return Ok(());
         };
         let node = self.node.clone();
+        let conflict = self.address_conflict.clone();
         let mut extra = Map::new();
         extra.insert("implementation".into(), json!("rust"));
         extra.insert("implementation_version".into(), json!(VERSION));
@@ -394,15 +414,32 @@ impl Daemon {
             .name("xmbl-gossip-out".into())
             .spawn(move || {
                 let (mut known, mut last) = (Vec::new(), 0u64);
+                let mut listening_since: Option<u64> = None;
                 loop {
                     let peers: Vec<String> = futures::executor::block_on(node.peers())
                         .unwrap_or_default()
                         .iter()
                         .map(|p| p.to_string())
                         .collect();
+                    let now = now_ms();
+                    if !peers.is_empty() && listening_since.is_none() {
+                        listening_since = Some(now);
+                    }
+                    // Listen through one presence round before the first announce, so a node already holding this
+                    // address is heard before this one ever contradicts it.
+                    let listened = listening_since
+                        .is_some_and(|t| now.saturating_sub(t) > PRESENCE_INTERVAL_MS + 1000);
+                    let contested = conflict
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .is_some_and(|(at, _)| now.saturating_sub(*at) <= PRESENCE_TTL_MS);
+                    if !listened || contested {
+                        std::thread::sleep(Duration::from_millis(500));
+                        continue;
+                    }
                     let greeted = peers.iter().any(|p| !known.contains(p));
                     known = peers;
-                    let now = now_ms();
                     if greeted || now.saturating_sub(last) >= PRESENCE_INTERVAL_MS {
                         // No subscribed peer yet (a new link whose subscriptions have not arrived) is not worth a
                         // line: try again next tick rather than in 4 s.
@@ -507,8 +544,15 @@ impl Daemon {
             "presence" => {
                 let now = now_ms();
                 let reg = self.registry.lock().unwrap_or_else(|p| p.into_inner());
+                let conflict = self
+                    .address_conflict
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone()
+                    .filter(|(at, _)| now.saturating_sub(*at) <= PRESENCE_TTL_MS);
                 json!({ "ok": true, "address": self.presence.as_ref().map(|p| p.address.clone()),
-                    "announcing": self.presence.is_some(), "ttl_ms": PRESENCE_TTL_MS,
+                    "announcing": self.presence.is_some() && conflict.is_none(), "ttl_ms": PRESENCE_TTL_MS,
+                    "address_conflict": conflict.map(|(at, peer)| json!({ "peer": peer, "last_heard": at })),
                     "live": reg.live(PRESENCE_TTL_MS, now).count(),
                     "batch_ok": reg.every_live_peer_has("batch", PRESENCE_TTL_MS, now),
                     "peers": reg.to_json(PRESENCE_TTL_MS, now) })
