@@ -17,12 +17,14 @@
 //! assembly is ported from the JS reference module by module.
 //!
 //! PORTED against JS-emitted vectors (`tests/vectors/`): [`placement_root`] (the 1-9 root),
-//! [`micromine`] (oid / nonce / xid content addressing) and [`deterministic_placement`] (blocks → faces →
-//! cubes → higher levels). NOT ported: the SQLite store, anchoring pipeline, cube sync and eviction.
+//! [`micromine`] (oid / nonce / xid content addressing), [`deterministic_placement`] (blocks → faces →
+//! cubes → higher levels) and [`tx_validator`] (shape, xid and state_diff rules for a wire transaction). NOT ported:
+//! the SQLite store, anchoring pipeline, cube sync and eviction.
 
 pub mod deterministic_placement;
 pub mod micromine;
 pub mod placement_root;
+pub mod tx_validator;
 
 pub(crate) fn sha256_hex(b: &[u8]) -> String {
     use sha2::{Digest, Sha256};
