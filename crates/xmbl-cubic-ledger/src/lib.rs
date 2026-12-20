@@ -18,9 +18,11 @@
 //!
 //! PORTED against JS-emitted vectors (`tests/vectors/`): [`placement_root`] (the 1-9 root),
 //! [`micromine`] (oid / nonce / xid content addressing), [`deterministic_placement`] (blocks → faces →
-//! cubes → higher levels) and [`tx_validator`] (shape, xid and state_diff rules for a wire transaction). NOT ported:
-//! the SQLite store, anchoring pipeline, cube sync and eviction.
+//! cubes → higher levels), [`tx_validator`] (shape, xid and state_diff rules for a wire transaction) and
+//! [`cube_geometry`] (coordinates, the in-memory Face / Cube, face sealing, cube extraction). NOT ported: the
+//! ledger itself (`ledger.js`, `block.js`), SuperCube, the SQLite store, anchoring pipeline, cube sync and eviction.
 
+pub mod cube_geometry;
 pub mod deterministic_placement;
 pub mod micromine;
 pub mod placement_root;

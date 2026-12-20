@@ -33,6 +33,11 @@ import { SealRoundManager } from '../packages/consensus/src/seal-round.js';
 import { LeaderElection } from '../packages/consensus/src/leader-election.js';
 import { VerkleStateTree } from '../packages/state-machine/src/verkle-tree.js';
 import { StateMachine } from '../packages/state-machine/src/state-machine.js';
+import { positionToLocalCoords, faceIndexToZ, calculateBlockCoords, calculateCubeCoords, calculateAbsoluteCoords, calculateVector, calculateFractalAddress } from '../packages/cubic-ledger/src/geometry.js';
+import { Face } from '../packages/cubic-ledger/src/face.js';
+import { Cube } from '../packages/cubic-ledger/src/cube.js';
+import { sealBlocksIntoFaces } from '../packages/cubic-ledger/src/face-sealing.js';
+import { extractCube, serializeExtraction } from '../packages/cubic-ledger/src/cube-extraction.js';
 import { dialTimeouts } from '../packages/networking/src/node.js';
 import { ComputeSlots } from '../packages/storage-compute/src/compute-slots.js';
 import { StorageNode, PeerDownError } from '../packages/storage-compute/src/storage-node.js';
@@ -963,6 +968,167 @@ const put = (crate, name, obj) => {
       oddProofs: '29c3f8bbc63a35c188a075cf6909ac4513f28e9c83b64e304a896208b8ca6fbc', replaced: '66013a247584ea58f9f0766274a17502e2f8f053551f1f01cf3ec1582f18624d' },
     scenarios,
   });
+}
+
+// ── cubic-ledger: cube geometry (geometry.js, face.js, cube.js, face-sealing.js, cube-extraction.js) ──
+// Pure functions and the in-memory Face / Cube. Every argument object is JSON, so a missing key is JS's undefined.
+// A face or cube timestamp is passed explicitly as a decimal BigInt string (JS defaults it to process.hrtime).
+{
+  const rnd = stream('cube-geometry', 1 << 15); let ri = 0;
+  const r = (m) => ((rnd[ri++ % rnd.length] << 8) | rnd[ri++ % rnd.length]) % m;
+  const pick = (a) => a[r(a.length)];
+  const hx = (t) => createHash('sha256').update(String(t)).digest('hex');
+  const tryOut = (f) => { try { return { ok: f() }; } catch (e) { return { err: e.message }; } };
+  const big = (v) => (typeof v === 'bigint' ? v.toString() : v);
+
+  const geometry = [];
+  const P = [-2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 4.5, 0.5, -0.5, 7.25];
+  for (const p of P) geometry.push({ fn: 'positionToLocalCoords', args: { position: p }, out: positionToLocalCoords(p) });
+  for (const f of [-1, 0, 1, 2, 3, 1.5]) geometry.push({ fn: 'faceIndexToZ', args: { faceIndex: f }, out: faceIndexToZ(f) });
+  for (const f of [0, 1, 2, 3]) for (const p of P) geometry.push({ fn: 'calculateBlockCoords', args: { faceIndex: f, position: p }, out: calculateBlockCoords(f, p) });
+  const CI = [0, 1, 5, 8, 9, 13, 26, 27, 28, 100, 728, 729, -1, 2.5, 1e6];
+  const LV = [1, 2, 3, 4, 0, -1, 1.5, null, undefined];
+  const SQ = [null, undefined, 0, 4, 26, 27, 30, 2.5];
+  for (const ci of CI) for (const lv of LV) for (const sq of [undefined, pick(SQ)]) {
+    const args = { cubeIndex: ci }; if (lv !== undefined) args.level = lv; if (sq !== undefined) args.seq = sq;
+    geometry.push({ fn: 'calculateCubeCoords', args, out: calculateCubeCoords(ci, ...(lv === undefined && sq === undefined ? [] : [lv === undefined ? undefined : lv, sq === undefined ? undefined : sq])) });
+  }
+  for (const s of ['1700000000123456', '000042', '999999', '12x', '-5', '+8', '7', '', 'abc', '1e3', '0x1f', '00001000999']) {
+    for (const sq of [undefined, null, 3]) {
+      const args = { cubeIndex: s, level: 1 }; if (sq !== undefined) args.seq = sq;
+      geometry.push({ fn: 'calculateCubeCoords', args, out: calculateCubeCoords(s, 1, sq) });
+    }
+  }
+  const V = [-3, -1, 0, 1, 2, 3, 0.5, -6, 9, 27];
+  for (let i = 0; i < 60; i++) { const c = { x: pick(V), y: pick(V), z: pick(V) }; geometry.push({ fn: 'calculateVector', args: c, out: calculateVector(c) }); }
+  geometry.push({ fn: 'calculateVector', args: { x: 0, y: 0, z: 0 }, out: calculateVector({ x: 0, y: 0, z: 0 }) });
+  for (let i = 0; i < 80; i++) {
+    const loc = { faceIndex: pick([0, 1, 2]), position: pick(P) };
+    if (r(3)) loc.cubeIndex = pick(CI);
+    if (r(2)) loc.cubeSequentialIndex = pick(SQ);
+    if (r(3)) loc.level = pick([1, 2, 3, null]);
+    geometry.push({ fn: 'calculateAbsoluteCoords', args: loc, out: calculateAbsoluteCoords(loc) });
+    geometry.push({ fn: 'calculateFractalAddress', args: loc, out: calculateFractalAddress(loc) });
+  }
+
+  // Blocks: hash lowercase hex, '' or absent (then id stands in); timestamps of the kinds a block carries.
+  const TS = [1_700_000_000_000, 1_700_000_000_001.5, 1.0000001, 0, null, undefined, '17', true, 42];
+  const mkBlock = (i, opts = {}) => {
+    const b = { id: `blk-${i}` };
+    const hk = opts.hash ?? r(10);
+    if (hk >= 2) b.hash = hx(`h${i}`); else if (hk === 1) b.hash = '';
+    else if (typeof i === 'number' && i % 3 === 1) b.hash = null; // falsy non-strings: `||` and `+` as JS has them
+    else if (typeof i === 'number' && i % 3 === 2) b.hash = 0;
+    const w = opts.ts ?? r(4);
+    const t = opts.t ?? pick(TS);
+    if (w === 0 && t !== undefined) b.validationTimestamp = t;
+    else if (w === 1) b.tx = t === undefined ? {} : { validationTimestamp: t };
+    else if (t !== undefined) b.timestamp = t;
+    return b;
+  };
+  const faceView = (f) => ({
+    pending: f.pendingBlocks.map((b) => b.id),
+    positions: [...f.blocks.entries()].map(([p, b]) => [p, b.id]),
+    complete: f.isComplete(),
+    root: tryOut(() => f.getMerkleRoot()),
+    avg: tryOut(() => big(f.getAverageTimestamp())),
+  });
+
+  const faces = [];
+  for (let s = 0; s < 40; s++) {
+    const ts = String(1000n + BigInt(s));
+    const f = new Face(s % 3, BigInt(ts));
+    const n = 1 + r(13);
+    const quiet = s % 4 === 0; // all hashed, numeric timestamps: the path a live face takes
+    const adds = [];
+    for (let k = 0; k < n; k++) {
+      const b = r(8) === 0 && adds.length ? JSON.parse(adds[r(adds.length)].block) : mkBlock(s * 100 + k, quiet ? { hash: 9, t: 1_700_000_000_000 + k } : {});
+      const ret = f.addBlock(b);
+      adds.push({ block: JSON.stringify(b), ret: ret === undefined ? 'undefined' : ret });
+    }
+    faces.push({ index: s % 3, timestamp: ts, adds, view: faceView(f) });
+  }
+
+  const seals = [];
+  for (let s = 0; s < 14; s++) {
+    const n = pick([0, 1, 8, 9, 10, 17, 18, 26, 27, 40]);
+    const pool = Array.from({ length: n }, (_, k) => mkBlock(5000 + s * 100 + k, { ts: 2, t: 1_700_000_000_000 + k }));
+    if (s % 5 === 4 && pool.length > 2) pool[1] = { ...pool[0] };
+    const out = sealBlocksIntoFaces(pool);
+    seals.push({ pool: pool.map((b) => JSON.stringify(b)), faces: out.faces.map(faceView), leftover: out.leftover.map((b) => b.id) });
+  }
+
+  // Cubes from real faces: index per face as given; face timestamps may collide (the Map key overwrites).
+  const fullFace = (tag, idx, ts, t0) => {
+    const f = new Face(idx, BigInt(ts));
+    for (let k = 0; k < 9; k++) f.addBlock(mkBlock(`${tag}-${k}`, { hash: 9, ts: k % 3, t: t0 + k }));
+    return f;
+  };
+  const cubes = [];
+  for (let s = 0; s < 30; s++) {
+    const c = new Cube(BigInt(9000 + s));
+    const steps = [];
+    const nf = pick([0, 1, 2, 3, 3, 3, 4]);
+    for (let k = 0; k < nf; k++) {
+      const ts = s % 5 === 0 && k === 2 ? 100 : 100 + k;
+      const idx = s % 3 === 0 ? (k * 2) % 3 : pick([0, 1, 2, 5]);
+      const f = k === 1 && s % 4 === 1 ? new Face(idx, BigInt(ts)) : fullFace(`c${s}f${k}`, idx, ts, 1_700_000_000_000 + 10 * k);
+      c.addFace(f);
+      steps.push({ index: idx, timestamp: String(ts), blocks: [...f.blocks.values(), ...f.pendingBlocks].map((b) => JSON.stringify(b)), after: { id: c.id, complete: c.isComplete() } });
+    }
+    if (s % 6 === 5) c.validatorAverageTimestamp = pick([1_700_000_000_000.25, 3, 0]);
+    cubes.push({
+      timestamp: String(9000 + s), vat: s % 6 === 5 ? c.validatorAverageTimestamp : null, steps,
+      id: c.id, complete: c.isComplete(), root: c.getMerkleRoot(), avg: tryOut(() => big(c.getAverageTimestamp())),
+    });
+  }
+
+  // Extraction specs: {id, level?, faces:[{index, hash, blocks?:[pos...], cubes?:{pos: spec}}]}, built as plain
+  // objects the way the ledger's level-2+ faces are; getHash returns `hash`.
+  const build = (spec) => {
+    const faces = new Map();
+    spec.faces.forEach((fs, i) => {
+      const f = { index: fs.index, getHash: () => fs.hash };
+      if (fs.blocks) f.blocks = new Map(fs.blocks.map((p) => [p, { id: `b${p}` }]));
+      if (fs.cubes) f.cubes = new Map(Object.entries(fs.cubes).map(([p, c]) => [Number(p), build(c)]));
+      faces.set(`k${i}`, f);
+    });
+    const c = { id: spec.id, faces, isComplete: () => faces.size === 3 };
+    if (spec.level !== undefined) c.level = spec.level;
+    return c;
+  };
+  const leafSpec = (tag, order = [0, 1, 2], drop = null) => ({
+    id: hx(`cube-${tag}`).slice(0, 16),
+    faces: order.map((ix, k) => ({ index: ix, hash: hx(`face-${tag}-${k}`), blocks: [0, 1, 2, 3, 4, 5, 6, 7, 8].filter((p) => !(drop && drop[0] === k && drop[1] === p)) })),
+  });
+  const superSpec = (tag, level, child, order = [0, 1, 2]) => ({
+    id: hx(`super-${tag}`).slice(0, 16), level,
+    faces: order.map((ix, k) => ({ index: ix, hash: hx(`sface-${tag}-${k}`), cubes: Object.fromEntries([0, 1, 2, 3, 4, 5, 6, 7, 8].map((p) => [p, child(`${tag}-${k}-${p}`)])) })),
+  });
+  const specs = [
+    leafSpec('a'), leafSpec('b', [2, 0, 1]), leafSpec('c', [1, 1, 2]), leafSpec('d', [0, 2, 3]), leafSpec('e', [-1, 0, 1]),
+    leafSpec('f', [0, 1, 2], [1, 4]), { ...leafSpec('g'), id: null }, { ...leafSpec('h'), faces: leafSpec('h').faces.slice(0, 2) },
+    { ...leafSpec('i'), level: 0 }, { ...leafSpec('j'), level: 1 },
+    { ...leafSpec('k'), faces: leafSpec('k').faces.map((f, k) => (k === 1 ? { index: f.index, hash: f.hash } : f)) },
+    superSpec('s', 2, (t) => leafSpec(t)), superSpec('t', 2, (t) => leafSpec(t, [2, 1, 0]), [1, 2, 0]),
+    superSpec('u', 2, (t) => leafSpec(t), [0, 0, 1]),
+    (() => { const s = superSpec('v', 2, (t) => leafSpec(t)); delete s.faces[2].cubes[3]; return s; })(),
+    (() => { const s = superSpec('w', 2, (t) => leafSpec(t)); s.faces[0].cubes[0].faces.pop(); return s; })(),
+    (() => { const s = superSpec('x', 2, (t) => leafSpec(t)); s.faces[1].blocks = [0]; delete s.faces[1].cubes; return s; })(),
+  ];
+  const extraction = specs.map((spec) => {
+    const out = tryOut(() => serializeExtraction(extractCube(build(spec))).toString('utf8'));
+    if (out.ok && out.ok.length > 1500) out.ok = { sha256: hx(out.ok), len: out.ok.length };
+    return { cube: JSON.stringify(spec), out };
+  });
+  const serialize = [
+    { cubeAddress: 'abc', coordinates: [{ x: 1, y: -0, z: 0.1 }, { x: 1e21, y: 1e-7, z: 3, magnitude: 2 }] },
+    { cubeAddress: 7, coordinates: [] }, { cubeAddress: null, coordinates: [] }, { coordinates: [] }, { cubeAddress: 'a' },
+    { cubeAddress: 'a', coordinates: [null] }, { cubeAddress: 'a', coordinates: [{ x: 1, y: 2, z: 'q' }] },
+    { cubeAddress: 'a', coordinates: [{ x: 1, y: 2 }] }, { cubeAddress: '', coordinates: [{ x: 1, y: 2, z: 3, magnitude: 0.30000000000000004 }] },
+  ].map((e) => ({ arg: JSON.stringify(e), out: tryOut(() => serializeExtraction(e).toString('utf8')) }));
+
+  put('xmbl-cubic-ledger', 'cube_geometry', { geometry, faces, seals, cubes, extraction, serialize });
 }
 
 // ── state-machine: the state machine (block -> state changes, diffs, canonical rebuild/append, forget, cube commit) ──
