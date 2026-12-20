@@ -1,5 +1,11 @@
 # @xmbl/state-machine
 
+## 0.1.36
+
+### Patch Changes
+
+- @xmbl/cubic-ledger@0.1.36
+
 ## 0.1.35
 
 ### Patch Changes
