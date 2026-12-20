@@ -897,8 +897,10 @@ impl Placement {
     }
 
     /// Check who still holds each shard; rebuild every shard missing for `after_ms` (default `repair_after_ms`) and put
-    /// it on a fresh peer in an unused failure domain. Updates `record` in place (epoch + 1 when anything moved) and
-    /// returns the report `{ objectId, checked, missing, repaired: [{ i, from, to }], failed: [{ i, peer, error }] }`.
+    /// it on a fresh peer in an unused failure domain. When too few fresh peers qualify, a shard goes back onto the
+    /// holder that lost it, if that holder answers and has room (`inPlace: true` in the report); an unreachable holder
+    /// is never used. Updates `record` in place (epoch + 1 when anything moved) and
+    /// returns the report `{ objectId, checked, missing, repaired: [{ i, from, to, inPlace }], failed: [{ i, peer, error }] }`.
     pub async fn repair(&self, record: &mut Value, after_ms: Option<u64>) -> Result<Value, String> {
         let after = after_ms.unwrap_or(self.opts.repair_after_ms);
         let now = now_ms();
@@ -911,6 +913,14 @@ impl Placement {
                 .map(|(_, id, peer)| self.shards.peer_has_shard(peer, id)),
         )
         .await;
+        // A holder that answered "not held" is up but lost the shard (a wiped store, a moved data dir); one that did
+        // not answer is unreachable. Only the first kind may take its own shard back.
+        let answered: HashSet<String> = list
+            .iter()
+            .zip(&held)
+            .filter(|(_, h)| matches!(h, Ok(false)))
+            .map(|((_, _, peer), _)| peer.clone())
+            .collect();
         let shards = record["shards"].as_array_mut().ok_or("record: shards")?;
         for (s, h) in shards.iter_mut().zip(held) {
             if h.unwrap_or(false) {
@@ -971,24 +981,68 @@ impl Placement {
             .iter()
             .map(|s| js::string(s.get("domain")))
             .collect();
-        let mut exclude: HashSet<String> =
-            healthy.iter().map(|s| js::string(s.get("peer"))).collect();
-        exclude.extend(due.iter().map(|&j| js::string(shards[j].get("peer"))));
+        let holders: HashSet<String> = healthy.iter().map(|s| js::string(s.get("peer"))).collect();
+        let due_peers: Vec<String> = due
+            .iter()
+            .map(|&j| js::string(shards[j].get("peer")))
+            .collect();
+        // Every peer with room except the healthy holders and the unreachable lost ones: fresh peers, plus each lost
+        // holder that answered and still has room.
+        let mut exclude = holders.clone();
+        exclude.extend(due_peers.iter().filter(|p| !answered.contains(*p)).cloned());
         let shard_size = record["shardSize"].as_u64().unwrap_or(0);
-        let cands: Vec<Candidate> = self
+        let pool: Vec<Candidate> = self
             .candidates(shard_size, &exclude)
             .await
             .into_iter()
             .map(|c| c.c)
             .collect();
+        let fresh_pool: Vec<Candidate> = pool
+            .iter()
+            .filter(|c| !due_peers.contains(&c.peer))
+            .cloned()
+            .collect();
+        // A fresh peer in an unused failure domain first, as before. When there are too few fresh peers, a lost shard
+        // goes back onto the holder that lost it, under the same shard id, so a pool of exactly k + m peers heals.
         let doms: Vec<&str> = used_domains.iter().map(String::as_str).collect();
-        let choice = choose_preferring(&cands, due.len(), &doms, self.rank())?;
-        let fresh: Vec<Candidate> = choice.picked.into_iter().cloned().collect();
-        let spares: Vec<Candidate> = choice.spares.into_iter().cloned().collect();
+        let (fresh, spares, short_err) =
+            match choose_preferring(&fresh_pool, due.len(), &doms, self.rank()) {
+                Ok(c) => (
+                    c.picked.into_iter().cloned().collect::<Vec<_>>(),
+                    c.spares.into_iter().cloned().collect::<Vec<_>>(),
+                    None,
+                ),
+                Err(e) => {
+                    let n = fresh_pool.len().min(due.len());
+                    let c = choose_preferring(&fresh_pool, n, &doms, self.rank())?;
+                    (c.picked.into_iter().cloned().collect(), Vec::new(), Some(e))
+                }
+            };
+        let mut shortage = due.len() - fresh.len();
+        let mut targets: Vec<Option<(Candidate, bool)>> = vec![None; due.len()];
+        for (n, peer) in due_peers.iter().enumerate() {
+            if shortage == 0 {
+                break;
+            }
+            if let Some(c) = pool.iter().find(|c| c.peer == *peer) {
+                targets[n] = Some((c.clone(), true));
+                shortage -= 1;
+            }
+        }
+        let mut next_fresh = fresh.iter();
+        for t in targets.iter_mut().filter(|t| t.is_none()) {
+            *t = next_fresh.next().map(|c| (c.clone(), false));
+        }
+        if let Some(e) = &short_err {
+            if targets.iter().all(Option::is_none) {
+                return Err(e.clone());
+            }
+        }
         let taken = Mutex::new(
             exclude
                 .iter()
                 .cloned()
+                .chain(due_peers.iter().cloned())
                 .chain(fresh.iter().map(|c| c.peer.clone()))
                 .collect::<HashSet<_>>(),
         );
@@ -997,17 +1051,22 @@ impl Placement {
             .map(String::from)
             .unwrap_or(object_id.clone());
         let shards_now = record["shards"].as_array().cloned().unwrap_or_default();
-        let jobs = due.iter().enumerate().map(|(n, &j)| {
+        let jobs = due.iter().zip(&targets).map(|(&j, t)| {
             let i = shards_now[j]["i"].as_u64().unwrap_or(0) as usize;
-            self.place_one(
-                i,
-                rebuilt[i].clone(),
-                &object_id,
-                &r,
-                fresh.get(n).cloned(),
-                &spares,
-                &taken,
-            )
+            let first = t.as_ref().map(|(c, _)| c.clone());
+            let spares = &spares;
+            let taken = &taken;
+            let object_id = &object_id;
+            let r = &r;
+            let short_err = &short_err;
+            let bytes = rebuilt[i].clone();
+            async move {
+                if first.is_none() {
+                    return Err(short_err.clone().unwrap_or_else(|| "no peer".into()));
+                }
+                self.place_one(i, bytes, object_id, r, first, spares, taken)
+                    .await
+            }
         });
         let res = futures::future::join_all(jobs).await;
         let shards = record["shards"].as_array_mut().ok_or("record: shards")?;
@@ -1016,7 +1075,8 @@ impl Placement {
             let s = &mut shards[j];
             match x {
                 Ok(p) => {
-                    repaired.push(json!({ "i": s["i"], "from": s["peer"], "to": p["peer"] }));
+                    let in_place = p["peer"] == s["peer"];
+                    repaired.push(json!({ "i": s["i"], "from": s["peer"], "to": p["peer"], "inPlace": in_place }));
                     s["shardId"] = p["shardId"].clone();
                     s["peer"] = p["peer"].clone();
                     s["domain"] = p["domain"].clone();
