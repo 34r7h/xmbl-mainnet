@@ -1,5 +1,12 @@
 # @xmbl/state-machine
 
+## 0.1.40
+
+### Patch Changes
+
+- b1b2d2a: getState sorts a copy of the diffs, so forget() removes the diff it names; the Rust crate ports the in-memory StateMachine core.
+  - @xmbl/cubic-ledger@0.1.40
+
 ## 0.1.39
 
 ### Patch Changes
