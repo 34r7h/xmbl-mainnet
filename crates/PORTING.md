@@ -47,6 +47,7 @@ not the test.
 | identity `attestation.test` (SEV-SNP) | `xmbl_identity::snp` | REPORT_DATA binding, parser, every non-chain verdict reason-for-reason, policy edges, opening a JS-sealed key |
 | consensus `seal-agreement` (pure policy; `byzantine-matrix` imports it) | `xmbl_consensus::seal_agreement` | candidate prefix for 66 size/chunk cases incl. `maxChunks` 0 and equal keys, order-free set hash, 400 `decideRound` cases (seal/adopt/stall all >50) |
 | consensus `seal-round` (orchestrator under `byzantine-matrix`) | `xmbl_consensus::seal_round` | 5 scripted bus scenarios replayed step by step: every tick result, every broadcast in order, final sealed sets, vouching window capped at 12; idle/seal/adopt/stall-adopt/stall all hit. The `byzantine-matrix` suite's own matrix is not replayed |
+| consensus `gossip.js` wire format (`_handleMessage`, `broadcastPresence`, `everyLivePeerHas`) | `xmbl_consensus::gossip` | unit tests for every message type, batch expansion with signer keys, nested batches and unknown types dropped, presence version filter; and `xmbl-core/tests/daemon.rs` against the real JS `ConsensusGossip` over libp2p: each side's registry holds the other's address, key, roles and caps, and the JS node still batches |
 | consensus `leader-election.test` | `xmbl_consensus::leader_election` (explicit `now`) | 600 random ops + exact edges: pulse at exactly 60 000 ms counts, +1 ms resets, rotation at exactly 4 h; running mean bit-identical |
 
 ### ⛔ SEV-SNP gap
@@ -66,7 +67,8 @@ attestation decision until the chain check is ported.
   `ledger-capabilities`, `ledger-op-lock`, `lifecycle-log`, `ota-preflight`, `ota-restart`, `processing-role`,
   `release`, `runtime-primitives`, `seal-quorum`, `storage-wiring`, `suspension`, `version-guard`,
   `workspace-ranges`, `zk-additive`, and the boot/CLI/control-socket half of `modules`. The storage and compute
-  daemon and its control-socket ops ARE ported (above); the validator, leader and contracts runtime is not.
+  daemon and its control-socket ops ARE ported (above), and so is presence gossip on `consensus:raw_tx` (floodsub-
+  compatible gossipsub in `xmbl-networking`, `presence` op); the validator, leader and contracts runtime is not.
 - **cubic-ledger**: the remaining 18 suites (`anchor-timestamp`, `anchoring-pipeline`, `content-id-*`,
   `cube-extraction`, `cube-membership-persist`, `cube-sync*`, `eviction-survives-rebuild`, `ledger-determinism`,
   `ledger-write-bounds`, `membership-backfill`, `rebuild-*`, `store-*`, `xid-poisoning`) construct the SQLite
@@ -76,8 +78,8 @@ attestation decision until the chain check is ported.
   `mayo-cache`, `seal`, `settlement`, `signing-status`, `signtx-invariant` — MAYO, FHE and keystore code with no
   Rust implementation yet.
 - **consensus** (8 left, plus `byzantine-matrix`'s own matrix): `recovery-sweep`, `validation-tasks`, `processing-tier`, `ingress-guard`,
-  `invalid-eviction` drive `workflow.js` (SQLite mempool + the cubic-ledger `Ledger`); `gossip-batch` needs the
-  gossip transport (`events` + network); `validation-worker` the worker's event loop over the workflow;
+  `invalid-eviction` drive `workflow.js` (SQLite mempool + the cubic-ledger `Ledger`); `gossip-batch`'s outbox
+  (the batching sender) is not ported — the Rust node reads batches but sends only presence, which is never batched; `validation-worker` the worker's event loop over the workflow;
   `signer-keys` needs `@xmbl/identity` MAYO keys.
 - **state-machine** (9): `verkle-compression`, `verkle-independent-verify` and the in-memory half of
   `verkle-clear-race` construct `VerkleStateTree()` with no db — `verkle-tree.js` (469 lines, sha256 only) is

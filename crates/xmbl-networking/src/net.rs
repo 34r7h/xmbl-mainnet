@@ -9,12 +9,16 @@
 //! callable from any thread and any executor. The node stops when the last handle is dropped or [`NetNode::shutdown`]
 //! is called.
 //!
-//! NOT here: websockets, circuit relay, dcutr, kad-dht, mdns and floodsub. A Rust node reaches a peer it has an address
-//! for (dialled, or learned through identify) and nothing else.
+//! Pubsub is the JS node's floodsub (`/floodsub/1.0.0`, every message signed by its sender, the JS `StrictSign`): the
+//! node runs libp2p gossipsub with floodsub support, so it publishes to and receives from JS floodsub peers on the
+//! same topics. [`NetNode::subscribe`], [`NetNode::publish`] and [`NetNode::messages`].
+//!
+//! NOT here: websockets, circuit relay, dcutr, kad-dht and mdns. A Rust node reaches a peer it has an address for
+//! (dialled, or learned through identify) and nothing else.
 use futures::StreamExt;
 use libp2p::swarm::dial_opts::DialOpts;
 use libp2p::swarm::{ConnectionId, NetworkBehaviour, SwarmEvent};
-use libp2p::{identify, noise, ping, tcp, yamux};
+use libp2p::{gossipsub, identify, noise, ping, tcp, yamux};
 pub use libp2p::{
     identity::Keypair, multiaddr::Protocol, Multiaddr, PeerId, Stream, StreamProtocol,
 };
@@ -22,7 +26,7 @@ pub use libp2p_stream::{Control, IncomingStreams};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 /// Read the node's libp2p key from `path` (libp2p protobuf encoding), or make an Ed25519 key and write it there
 /// (mode 0600, never over an existing file). Returns the key and whether it was created.
@@ -97,6 +101,21 @@ struct Behaviour {
     identify: identify::Behaviour,
     ping: ping::Behaviour,
     stream: libp2p_stream::Behaviour,
+    pubsub: gossipsub::Behaviour,
+}
+
+/// The largest pubsub message, as the JS node reads it (libp2p's 4 MiB frame).
+pub const MAX_PUBSUB_BYTES: usize = 4 << 20;
+
+/// A pubsub message the node received on a topic it is subscribed to.
+#[derive(Debug, Clone)]
+pub struct PubsubMessage {
+    pub topic: String,
+    /// The peer that signed and first published it.
+    pub from: Option<PeerId>,
+    /// The peer it arrived from (the publisher, or a peer forwarding it).
+    pub via: PeerId,
+    pub data: Vec<u8>,
 }
 
 enum Cmd {
@@ -104,6 +123,10 @@ enum Cmd {
     Connect(PeerId, oneshot::Sender<Result<(), String>>),
     Addrs(oneshot::Sender<Vec<Multiaddr>>),
     Peers(oneshot::Sender<Vec<PeerId>>),
+    Subscribe(String, oneshot::Sender<Result<(), String>>),
+    Unsubscribe(String, oneshot::Sender<()>),
+    Publish(String, Vec<u8>, oneshot::Sender<Result<(), String>>),
+    TopicPeers(String, oneshot::Sender<Vec<PeerId>>),
     Shutdown,
 }
 
@@ -114,6 +137,7 @@ pub struct NetNode {
     cmd: mpsc::UnboundedSender<Cmd>,
     control: Control,
     rt: tokio::runtime::Handle,
+    inbox: broadcast::Sender<PubsubMessage>,
 }
 
 /// The peer id at the end of a multiaddr (`…/p2p/<id>`), if there is one.
@@ -228,6 +252,33 @@ impl NetNode {
         Ok((stream, peer))
     }
 
+    /// Subscribe to a pubsub topic. Messages on it arrive on every [`NetNode::messages`] receiver.
+    pub async fn subscribe(&self, topic: &str) -> Result<(), String> {
+        self.ask(|tx| Cmd::Subscribe(topic.to_string(), tx)).await?
+    }
+
+    pub async fn unsubscribe(&self, topic: &str) -> Result<(), String> {
+        self.ask(|tx| Cmd::Unsubscribe(topic.to_string(), tx)).await
+    }
+
+    /// Sign and publish `data` on `topic` to every connected peer subscribed to it. An error when no such peer is
+    /// connected, as there is no one to send it to.
+    pub async fn publish(&self, topic: &str, data: Vec<u8>) -> Result<(), String> {
+        self.ask(|tx| Cmd::Publish(topic.to_string(), data, tx))
+            .await?
+    }
+
+    /// The connected peers subscribed to `topic`.
+    pub async fn topic_peers(&self, topic: &str) -> Result<Vec<PeerId>, String> {
+        self.ask(|tx| Cmd::TopicPeers(topic.to_string(), tx)).await
+    }
+
+    /// A receiver of every pubsub message from now on, on every subscribed topic. A receiver that falls more than
+    /// 4096 messages behind loses the oldest (`RecvError::Lagged`).
+    pub fn messages(&self) -> broadcast::Receiver<PubsubMessage> {
+        self.inbox.subscribe()
+    }
+
     /// Stop the node: close every connection and end its thread.
     pub fn shutdown(&self) {
         let _ = self.cmd.send(Cmd::Shutdown);
@@ -255,12 +306,26 @@ async fn run(
         Err(e) => return fail(e.to_string()),
     };
     let agent = opts.agent.clone();
-    let swarm = swarm.with_behaviour(|k| Behaviour {
-        identify: identify::Behaviour::new(
-            identify::Config::new("ipfs/0.1.0".into(), k.public()).with_agent_version(agent),
-        ),
-        ping: ping::Behaviour::default(),
-        stream: libp2p_stream::Behaviour::new(),
+    let swarm = swarm.with_behaviour(|k| {
+        // Floodsub peers (the JS node) take every message on a topic they subscribe to, and every message is signed
+        // by its publisher: the JS floodsub drops an unsigned one. Message ids are publisher + seqno, as floodsub's.
+        let cfg = gossipsub::ConfigBuilder::default()
+            .support_floodsub()
+            .flood_publish(true)
+            .validation_mode(gossipsub::ValidationMode::Strict)
+            .max_transmit_size(MAX_PUBSUB_BYTES)
+            .build()
+            .map_err(|e| e.to_string())?;
+        let pubsub =
+            gossipsub::Behaviour::new(gossipsub::MessageAuthenticity::Signed(k.clone()), cfg)?;
+        Ok(Behaviour {
+            identify: identify::Behaviour::new(
+                identify::Config::new("ipfs/0.1.0".into(), k.public()).with_agent_version(agent),
+            ),
+            ping: ping::Behaviour::default(),
+            stream: libp2p_stream::Behaviour::new(),
+            pubsub,
+        })
     });
     let mut swarm = match swarm {
         Ok(s) => s
@@ -291,11 +356,13 @@ async fn run(
         }
     }
     let (tx, mut rx) = mpsc::unbounded_channel();
+    let (inbox, _) = broadcast::channel(4096);
     let node = NetNode {
         peer_id: *swarm.local_peer_id(),
         cmd: tx,
         control: swarm.behaviour().stream.new_control(),
         rt,
+        inbox: inbox.clone(),
     };
     if ready.send(Ok(node)).is_err() {
         return;
@@ -346,6 +413,23 @@ async fn run(
                 }
                 Some(Cmd::Addrs(tx)) => { let _ = tx.send(swarm.listeners().cloned().collect()); }
                 Some(Cmd::Peers(tx)) => { let _ = tx.send(swarm.connected_peers().cloned().collect()); }
+                Some(Cmd::Subscribe(topic, tx)) => {
+                    let r = swarm.behaviour_mut().pubsub.subscribe(&gossipsub::IdentTopic::new(topic.clone()));
+                    let _ = tx.send(r.map(|_| ()).map_err(|e| format!("subscribe {topic}: {e}")));
+                }
+                Some(Cmd::Unsubscribe(topic, tx)) => {
+                    let _ = swarm.behaviour_mut().pubsub.unsubscribe(&gossipsub::IdentTopic::new(topic));
+                    let _ = tx.send(());
+                }
+                Some(Cmd::Publish(topic, data, tx)) => {
+                    let r = swarm.behaviour_mut().pubsub.publish(gossipsub::IdentTopic::new(topic.clone()), data);
+                    let _ = tx.send(r.map(|_| ()).map_err(|e| format!("publish {topic}: {e}")));
+                }
+                Some(Cmd::TopicPeers(topic, tx)) => {
+                    let hash = gossipsub::IdentTopic::new(topic).hash();
+                    let _ = tx.send(swarm.behaviour().pubsub.all_peers()
+                        .filter(|(_, ts)| ts.contains(&&hash)).map(|(p, _)| *p).collect());
+                }
             },
             ev = swarm.select_next_some() => match ev {
                 SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, .. } => {
@@ -365,6 +449,14 @@ async fn run(
                             for tx in connects.remove(&p).unwrap_or_default() { let _ = tx.send(Err(format!("dial {p}: {msg}"))); }
                         }
                     }
+                }
+                SwarmEvent::Behaviour(BehaviourEvent::Pubsub(gossipsub::Event::Message { propagation_source, message, .. })) => {
+                    let _ = inbox.send(PubsubMessage {
+                        topic: message.topic.into_string(),
+                        from: message.source,
+                        via: propagation_source,
+                        data: message.data,
+                    });
                 }
                 SwarmEvent::Behaviour(BehaviourEvent::Identify(identify::Event::Received { peer_id, info, .. })) => {
                     let set = book.entry(peer_id).or_default();
