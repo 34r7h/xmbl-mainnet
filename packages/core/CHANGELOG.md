@@ -1,5 +1,26 @@
 # @xmbl/core
 
+## 0.1.43
+
+### Patch Changes
+
+- 175c83a: Rust node: compute capacity (the `compute_capacity` control-socket op and the `cap` reply peers read) carries
+  `diskFreeBytes` and `diskTotalBytes` for the node's data dir and `kvm` (whether `/dev/kvm` opens for the node's
+  user), so a scheduler can place VMs by disk and hardware virtualization. A host that does not say (a JS node) leaves
+  them out.
+- 0669f47: Rust node: each presence entry carries `peerId` (the peer id that signed the presence) and `multiaddrs` (the stated
+  addresses for that peer id plus those identify listed), so the `presence` control-socket op says where to dial every
+  live peer; the Rust presence states its own peer id and listen addresses. `NetNode::known_addrs` in
+  xmbl-networking. JS nodes ignore the new fields.
+  - @xmbl/consensus@0.1.43
+  - @xmbl/contracts@0.1.43
+  - @xmbl/cubic-ledger@0.1.43
+  - @xmbl/identity@0.1.43
+  - @xmbl/networking@0.1.43
+  - @xmbl/state-machine@0.1.43
+  - @xmbl/storage-compute@0.1.43
+  - @xmbl/zero-knowledge@0.1.43
+
 ## 0.1.42
 
 ### Patch Changes
