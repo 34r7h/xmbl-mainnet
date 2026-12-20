@@ -11,9 +11,9 @@
 // Over the mesh it is one request per stream on /xmbl/compute/1.0.0: {op:'cap'|'lease'|'renew'|'release'}. The
 // lessee is the peer id the connection authenticated, never a field in the request.
 import { EventEmitter } from 'node:events';
-import os from 'node:os';
 import { randomBytes } from 'node:crypto';
 import { writeJSON, frameReader } from './stream-frames.js';
+import { hostProbe } from './host-memory.js';
 
 export const COMPUTE_PROTOCOL = '/xmbl/compute/1.0.0';
 const MB = 1024 * 1024;
@@ -40,7 +40,9 @@ export class ComputeSlots extends EventEmitter {
     if (!(slotMemMb > 0) || !(slotCpus > 0)) throw new Error('ComputeSlots: slotMemMb and slotCpus must be > 0');
     Object.assign(this, { xn, slotMemMb, slotCpus, reserveMemMb, reserveCpus, maxSlots, defaultTtlMs, maxTtlMs, failureDomain, callTimeoutMs, protocol });
     this.lessees = Array.isArray(lessees) ? new Set(lessees.map(String)) : null;
-    this.host = host || { totalmem: () => os.totalmem(), freemem: () => os.freemem(), cpus: () => os.availableParallelism?.() ?? os.cpus().length };
+    // The default probe reads AVAILABLE memory (host-memory.js), not os.freemem(): on macOS freemem read 80 MB on an 18 GB
+    // machine with 5.7 GB reclaimable, which offered 0 slots of 2 GB.
+    this.host = host || hostProbe();
     this._leases = new Map(); // leaseId -> lease
     // Epochs start at the wall clock in ms and only grow, so they stay increasing across a restart (leases do not
     // survive one: a lessee whose renew answers "unknown lease" leases again).

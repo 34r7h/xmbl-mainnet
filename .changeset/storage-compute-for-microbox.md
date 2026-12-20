@@ -17,3 +17,7 @@ deletes only chunks no kept object uses (measured 426 → 420 → 0 shards, 0 by
 `ComputeSlots` (`/xmbl/compute/1.0.0`) leases slots of a node's memory and CPU with a TTL and a fencing epoch:
 `lease`, `renew`, `release`, `capacity`, `findCapacity`; `NO_CAPACITY`, `STALE_EPOCH`, `NOT_LESSEE`, `NO_LEASE`.
 It schedules capacity; it runs no workload.
+
+ComputeSlots counts memory the host can hand a new workload (host-memory.js), not `os.freemem()`: on darwin
+free + inactive + purgeable + speculative pages from `vm_stat`, on linux `MemAvailable` capped by the cgroup v2 headroom.
+Measured on an 18 GB Mac: `os.freemem()` 80 MB offered 0 slots of 2 GB; the probe reads 5.7 GB and offers 2.
