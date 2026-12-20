@@ -34,3 +34,5 @@ rust-version = "1.75"
 sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# the on-disk KV store a node persists into (LevelDB format, as the JS `level` package writes)
+rusty-leveldb = "4"

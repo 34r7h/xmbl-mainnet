@@ -14,8 +14,8 @@
 //!
 //! Every function that creates a diff takes `now` (the JS reads `Date.now()`), so a replay is deterministic.
 //!
-//! Not ported: LevelDB persistence (`diff:`, `canon:`, `transactionLog` rows, the boot re-key sweep and the
-//! replay-as-recovery) and the ledger event wiring; a node drives these methods from its own store and events.
+//! The store is [`crate::persist::PersistentStateMachine`], which drains the writes each mutation records here.
+//! Not ported: the ledger event wiring; a node drives these methods from its own events.
 //! Ledger rows given to [`StateMachine::backfill`] are read with [`jsjson::parse`], which refuses the rare text
 //! JS reads but serde_json does not (a lone surrogate escape, a number past f64): such a row counts as failed.
 use crate::verkle_tree::{Proof, VerkleStateTree};
@@ -46,12 +46,12 @@ fn or_null(v: Option<&Value>) -> Value {
 }
 
 /// `` `${v}` `` of a property read: `undefined` when absent.
-fn template(v: Option<&Value>) -> String {
+pub(crate) fn template(v: Option<&Value>) -> String {
     v.map_or_else(|| "undefined".into(), js_string)
 }
 
 /// `Object.keys(m)`: canonical array-index keys ascending, then the rest in insertion order.
-fn js_keys(m: &Map<String, Value>) -> Vec<&String> {
+pub(crate) fn js_keys(m: &Map<String, Value>) -> Vec<&String> {
     let mut index: Vec<(u32, &String)> = m
         .keys()
         .filter_map(|k| jsjson::array_index(k).map(|i| (i, k)))
@@ -298,6 +298,33 @@ pub struct Statistics {
     pub shards: Vec<ShardCount>,
 }
 
+// ── the write journal ──
+
+/// A store write a mutation makes, in the order the JS makes it; [`crate::persist`] turns these into rows.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Write {
+    /// `state:<key>` = the value's `JSON.stringify` text.
+    StatePut(String, String),
+    StateDel(String),
+    /// The tree's `clear()`: every row from `state:` up to `state:\u{ff}`.
+    StateClear,
+    /// A diff row by its full key (`diff:<identity>`) and its `serialize()` text.
+    DiffPut(String, String),
+    DiffDel(String),
+    /// Every row from `diff:` up to `diff:\u{ff}`.
+    DiffClear,
+    /// `canon:n` deleted, then every `canon:k:` row.
+    CanonReset,
+    /// `canon:k:<key>` rows for these keys, then `canon:n` = the count.
+    CanonSet(Vec<String>, usize),
+}
+
+/// The row a diff is persisted under: `` `diff:${identity}` ``, so ids that differ in memory (1 and "1", two
+/// objects) share one row.
+pub(crate) fn diff_key(d: &StateDiff) -> String {
+    format!("diff:{}", template(d.identity().as_ref()))
+}
+
 // ── the state machine ──
 
 /// The state tree, the applied diffs indexed by identity, and the canonical key set the tree was last rebuilt to.
@@ -311,6 +338,7 @@ pub struct StateMachine {
     diffs: Vec<StateDiff>,
     diff_index: HashMap<String, usize>,
     canon_keys: Option<IndexSet<String>>,
+    journal: Option<Vec<Write>>,
 }
 
 impl Default for StateMachine {
@@ -331,6 +359,7 @@ impl StateMachine {
             diffs: Vec::new(),
             diff_index: HashMap::new(),
             canon_keys: None,
+            journal: None,
         }
     }
 
@@ -347,6 +376,37 @@ impl StateMachine {
     /// Restore a persisted canonical key set (the JS `_loadCanonKeys`).
     pub fn set_canon_keys(&mut self, keys: Option<IndexSet<String>>) {
         self.canon_keys = keys;
+    }
+
+    /// Start recording the store writes each mutation makes (persistence drains them).
+    pub(crate) fn start_journal(&mut self) {
+        self.journal.get_or_insert_with(Vec::new);
+    }
+
+    /// The writes recorded since the last call.
+    pub(crate) fn take_journal(&mut self) -> Vec<Write> {
+        self.journal
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    fn log(&mut self, w: Write) {
+        if let Some(j) = &mut self.journal {
+            j.push(w);
+        }
+    }
+
+    fn log_diff(&mut self, d: &StateDiff) {
+        if self.journal.is_some() {
+            self.log(Write::DiffPut(diff_key(d), d.serialize()));
+        }
+    }
+
+    fn log_state_put(&mut self, key: &str, value: &Value) {
+        if self.journal.is_some() {
+            self.log(Write::StatePut(key.to_string(), jsjson::stringify(value)));
+        }
     }
 
     /// Upsert a diff by identity: a new identity is appended (true), a known one replaced in place (false).
@@ -467,7 +527,9 @@ impl StateMachine {
         let diff = StateDiff::new(block.get("id").cloned(), changes, now);
         for k in &order {
             self.state_tree.insert(k, diff.changes[k.as_str()].clone());
+            self.log_state_put(k, &diff.changes[k.as_str()]);
         }
+        self.log_diff(&diff);
         self.record_diff(diff);
     }
 
@@ -532,9 +594,12 @@ impl StateMachine {
         v.insert("ts".into(), or_null(a.get("ts")));
         let value = Value::Object(v);
         self.state_tree.insert(&key, value.clone());
+        self.log_state_put(&key, &value);
         let mut changes = Map::new();
         changes.insert(key.clone(), value);
-        self.record_diff(StateDiff::new(Some(Value::String(key)), changes, now));
+        let diff = StateDiff::new(Some(Value::String(key)), changes, now);
+        self.log_diff(&diff);
+        self.record_diff(diff);
     }
 
     /// Make the tree exactly the canonical anchor set `[{event, hash, ts}]` (`rebuildFromCanonical`): clear the
@@ -551,9 +616,12 @@ impl StateMachine {
             error: None,
         };
         self.canon_keys = None;
+        self.log(Write::CanonReset);
         self.state_tree.clear();
+        self.log(Write::StateClear);
         self.diffs.clear();
         self.diff_index.clear();
+        self.log(Write::DiffClear);
         let mut keys = IndexSet::new();
         for a in list {
             match Self::anchor_key(a) {
@@ -564,6 +632,9 @@ impl StateMachine {
                 }
                 None => out.skipped += 1,
             }
+        }
+        if self.journal.is_some() {
+            self.log(Write::CanonSet(keys.iter().cloned().collect(), keys.len()));
         }
         self.canon_keys = Some(keys);
         out.state_root = Some(self.state_tree.get_root());
@@ -600,25 +671,37 @@ impl StateMachine {
             .collect();
         for k in &stray {
             self.state_tree.delete(k);
+            self.log(Write::StateDel(k.clone()));
         }
         out.forgot = Some(stray.len());
         if !stray.is_empty() || self.diffs.len() > canon.len() {
-            let before = self.diffs.len();
-            self.diffs
-                .retain(|d| matches!(d.identity(), Some(Value::String(s)) if keep(&s)));
-            if self.diffs.len() != before {
+            let (kept, gone): (Vec<StateDiff>, Vec<StateDiff>) = std::mem::take(&mut self.diffs)
+                .into_iter()
+                .partition(|d| matches!(d.identity(), Some(Value::String(s)) if keep(&s)));
+            self.diffs = kept;
+            if !gone.is_empty() {
                 self.reindex();
+                for d in &gone {
+                    self.log(Write::DiffDel(diff_key(d)));
+                }
             }
         }
+        let mut added = Vec::new();
         for a in list {
             match Self::anchor_key(a) {
                 Some(key) => {
                     self.insert_canonical(key.clone(), a, now);
-                    canon.insert(key);
+                    if canon.insert(key.clone()) {
+                        added.push(key);
+                    }
                     out.applied += 1;
                 }
                 None => out.skipped += 1,
             }
+        }
+        // the new keys and the new count in one batch; an append that adds no key writes nothing here
+        if !added.is_empty() {
+            self.log(Write::CanonSet(added, canon.len()));
         }
         self.canon_keys = Some(canon);
         out.state_root = Some(self.state_tree.get_root());
@@ -651,6 +734,9 @@ impl StateMachine {
             };
             let was = self.state_tree.state().contains_key(k);
             self.state_tree.delete(k);
+            self.log(Write::StateDel(k.to_string()));
+            // a single-key diff's row is `diff:<key>`, deleted whether or not this process holds it
+            self.log(Write::DiffDel(format!("diff:{k}")));
             if let Some(at) = map_key(Some(key)).and_then(|id| self.diff_index.get(&id).copied()) {
                 self.diffs.remove(at);
                 self.reindex();
