@@ -1,5 +1,11 @@
 # @xmbl/cubic-ledger
 
+## 0.1.42
+
+### Patch Changes
+
+- @xmbl/identity@0.1.42
+
 ## 0.1.41
 
 ### Patch Changes

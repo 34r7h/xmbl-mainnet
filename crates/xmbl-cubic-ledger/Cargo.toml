@@ -17,4 +17,4 @@ serde.workspace = true
 # preserve_order: a transaction's key order is part of what its xid and signature cover.
 serde_json = { workspace = true, features = ["preserve_order"] }
 # 0.1.37: jsjson (JSON.parse / JSON.stringify parity).
-xmbl-identity = { version = "0.1.41", path = "../xmbl-identity" }
+xmbl-identity = { version = "0.1.42", path = "../xmbl-identity" }
