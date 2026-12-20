@@ -125,5 +125,697 @@
    "picked": null,
    "error": "placement needs 8 distinct peers with room; only 7 qualify"
   }
+ ],
+ "preferred": [
+  {
+   "prefer": [],
+   "n": 1,
+   "used": [],
+   "picked": [
+    "p2"
+   ],
+   "spares": [
+    "p4",
+    "p6",
+    "p7",
+    "p1",
+    "p3",
+    "p5"
+   ],
+   "error": null
+  },
+  {
+   "prefer": [],
+   "n": 2,
+   "used": [],
+   "picked": [
+    "p2",
+    "p4"
+   ],
+   "spares": [
+    "p6",
+    "p7",
+    "p1",
+    "p3",
+    "p5"
+   ],
+   "error": null
+  },
+  {
+   "prefer": [],
+   "n": 3,
+   "used": [
+    "a"
+   ],
+   "picked": [
+    "p4",
+    "p6",
+    "p7"
+   ],
+   "spares": [
+    "p2",
+    "p1",
+    "p3",
+    "p5"
+   ],
+   "error": null
+  },
+  {
+   "prefer": [],
+   "n": 4,
+   "used": [],
+   "picked": [
+    "p2",
+    "p4",
+    "p6",
+    "p7"
+   ],
+   "spares": [
+    "p1",
+    "p3",
+    "p5"
+   ],
+   "error": null
+  },
+  {
+   "prefer": [],
+   "n": 7,
+   "used": [],
+   "picked": [
+    "p2",
+    "p4",
+    "p6",
+    "p7",
+    "p3",
+    "p1",
+    "p5"
+   ],
+   "spares": [],
+   "error": null
+  },
+  {
+   "prefer": [],
+   "n": 8,
+   "used": [],
+   "picked": null,
+   "spares": null,
+   "error": "placement needs 8 distinct peers with room; only 7 qualify"
+  },
+  {
+   "prefer": [
+    "p5"
+   ],
+   "n": 1,
+   "used": [],
+   "picked": [
+    "p5"
+   ],
+   "spares": [
+    "p2",
+    "p4",
+    "p6",
+    "p7",
+    "p1",
+    "p3"
+   ],
+   "error": null
+  },
+  {
+   "prefer": [
+    "p5"
+   ],
+   "n": 2,
+   "used": [],
+   "picked": [
+    "p5",
+    "p2"
+   ],
+   "spares": [
+    "p4",
+    "p6",
+    "p7",
+    "p1",
+    "p3"
+   ],
+   "error": null
+  },
+  {
+   "prefer": [
+    "p5"
+   ],
+   "n": 3,
+   "used": [
+    "a"
+   ],
+   "picked": [
+    "p5",
+    "p4",
+    "p6"
+   ],
+   "spares": [
+    "p2",
+    "p7",
+    "p1",
+    "p3"
+   ],
+   "error": null
+  },
+  {
+   "prefer": [
+    "p5"
+   ],
+   "n": 4,
+   "used": [],
+   "picked": [
+    "p5",
+    "p2",
+    "p4",
+    "p6"
+   ],
+   "spares": [
+    "p7",
+    "p1",
+    "p3"
+   ],
+   "error": null
+  },
+  {
+   "prefer": [
+    "p5"
+   ],
+   "n": 7,
+   "used": [],
+   "picked": [
+    "p5",
+    "p2",
+    "p4",
+    "p6",
+    "p7",
+    "p1",
+    "p3"
+   ],
+   "spares": [],
+   "error": null
+  },
+  {
+   "prefer": [
+    "p5"
+   ],
+   "n": 8,
+   "used": [],
+   "picked": null,
+   "spares": null,
+   "error": "placement needs 8 distinct peers with room; only 7 qualify"
+  },
+  {
+   "prefer": [
+    "p3",
+    "p1"
+   ],
+   "n": 1,
+   "used": [],
+   "picked": [
+    "p3"
+   ],
+   "spares": [
+    "p2",
+    "p4",
+    "p6",
+    "p7",
+    "p1",
+    "p5"
+   ],
+   "error": null
+  },
+  {
+   "prefer": [
+    "p3",
+    "p1"
+   ],
+   "n": 2,
+   "used": [],
+   "picked": [
+    "p3",
+    "p1"
+   ],
+   "spares": [
+    "p2",
+    "p4",
+    "p6",
+    "p7",
+    "p5"
+   ],
+   "error": null
+  },
+  {
+   "prefer": [
+    "p3",
+    "p1"
+   ],
+   "n": 3,
+   "used": [
+    "a"
+   ],
+   "picked": [
+    "p3",
+    "p1",
+    "p4"
+   ],
+   "spares": [
+    "p2",
+    "p6",
+    "p7",
+    "p5"
+   ],
+   "error": null
+  },
+  {
+   "prefer": [
+    "p3",
+    "p1"
+   ],
+   "n": 4,
+   "used": [],
+   "picked": [
+    "p3",
+    "p1",
+    "p4",
+    "p6"
+   ],
+   "spares": [
+    "p2",
+    "p7",
+    "p5"
+   ],
+   "error": null
+  },
+  {
+   "prefer": [
+    "p3",
+    "p1"
+   ],
+   "n": 7,
+   "used": [],
+   "picked": [
+    "p3",
+    "p1",
+    "p4",
+    "p6",
+    "p7",
+    "p2",
+    "p5"
+   ],
+   "spares": [],
+   "error": null
+  },
+  {
+   "prefer": [
+    "p3",
+    "p1"
+   ],
+   "n": 8,
+   "used": [],
+   "picked": null,
+   "spares": null,
+   "error": "placement needs 8 distinct peers with room; only 7 qualify"
+  },
+  {
+   "prefer": [
+    "p1",
+    "p2"
+   ],
+   "n": 1,
+   "used": [],
+   "picked": [
+    "p1"
+   ],
+   "spares": [
+    "p2",
+    "p4",
+    "p6",
+    "p7",
+    "p3",
+    "p5"
+   ],
+   "error": null
+  },
+  {
+   "prefer": [
+    "p1",
+    "p2"
+   ],
+   "n": 2,
+   "used": [],
+   "picked": [
+    "p1",
+    "p2"
+   ],
+   "spares": [
+    "p4",
+    "p6",
+    "p7",
+    "p3",
+    "p5"
+   ],
+   "error": null
+  },
+  {
+   "prefer": [
+    "p1",
+    "p2"
+   ],
+   "n": 3,
+   "used": [
+    "a"
+   ],
+   "picked": [
+    "p1",
+    "p2",
+    "p4"
+   ],
+   "spares": [
+    "p6",
+    "p7",
+    "p3",
+    "p5"
+   ],
+   "error": null
+  },
+  {
+   "prefer": [
+    "p1",
+    "p2"
+   ],
+   "n": 4,
+   "used": [],
+   "picked": [
+    "p1",
+    "p2",
+    "p4",
+    "p6"
+   ],
+   "spares": [
+    "p7",
+    "p3",
+    "p5"
+   ],
+   "error": null
+  },
+  {
+   "prefer": [
+    "p1",
+    "p2"
+   ],
+   "n": 7,
+   "used": [],
+   "picked": [
+    "p1",
+    "p2",
+    "p4",
+    "p6",
+    "p7",
+    "p3",
+    "p5"
+   ],
+   "spares": [],
+   "error": null
+  },
+  {
+   "prefer": [
+    "p1",
+    "p2"
+   ],
+   "n": 8,
+   "used": [],
+   "picked": null,
+   "spares": null,
+   "error": "placement needs 8 distinct peers with room; only 7 qualify"
+  },
+  {
+   "prefer": [
+    "p9",
+    "p7",
+    "p5",
+    "p3"
+   ],
+   "n": 1,
+   "used": [],
+   "picked": [
+    "p7"
+   ],
+   "spares": [
+    "p2",
+    "p4",
+    "p6",
+    "p1",
+    "p3",
+    "p5"
+   ],
+   "error": null
+  },
+  {
+   "prefer": [
+    "p9",
+    "p7",
+    "p5",
+    "p3"
+   ],
+   "n": 2,
+   "used": [],
+   "picked": [
+    "p7",
+    "p5"
+   ],
+   "spares": [
+    "p2",
+    "p4",
+    "p6",
+    "p1",
+    "p3"
+   ],
+   "error": null
+  },
+  {
+   "prefer": [
+    "p9",
+    "p7",
+    "p5",
+    "p3"
+   ],
+   "n": 3,
+   "used": [
+    "a"
+   ],
+   "picked": [
+    "p7",
+    "p5",
+    "p3"
+   ],
+   "spares": [
+    "p2",
+    "p4",
+    "p6",
+    "p1"
+   ],
+   "error": null
+  },
+  {
+   "prefer": [
+    "p9",
+    "p7",
+    "p5",
+    "p3"
+   ],
+   "n": 4,
+   "used": [],
+   "picked": [
+    "p7",
+    "p5",
+    "p3",
+    "p2"
+   ],
+   "spares": [
+    "p4",
+    "p6",
+    "p1"
+   ],
+   "error": null
+  },
+  {
+   "prefer": [
+    "p9",
+    "p7",
+    "p5",
+    "p3"
+   ],
+   "n": 7,
+   "used": [],
+   "picked": [
+    "p7",
+    "p5",
+    "p3",
+    "p2",
+    "p4",
+    "p6",
+    "p1"
+   ],
+   "spares": [],
+   "error": null
+  },
+  {
+   "prefer": [
+    "p9",
+    "p7",
+    "p5",
+    "p3"
+   ],
+   "n": 8,
+   "used": [],
+   "picked": null,
+   "spares": null,
+   "error": "placement needs 8 distinct peers with room; only 7 qualify"
+  },
+  {
+   "prefer": [
+    "p6",
+    "p4",
+    "p2",
+    "p1",
+    "p3",
+    "p5",
+    "p7"
+   ],
+   "n": 1,
+   "used": [],
+   "picked": [
+    "p6"
+   ],
+   "spares": [
+    "p2",
+    "p4",
+    "p7",
+    "p1",
+    "p3",
+    "p5"
+   ],
+   "error": null
+  },
+  {
+   "prefer": [
+    "p6",
+    "p4",
+    "p2",
+    "p1",
+    "p3",
+    "p5",
+    "p7"
+   ],
+   "n": 2,
+   "used": [],
+   "picked": [
+    "p6",
+    "p4"
+   ],
+   "spares": [
+    "p2",
+    "p7",
+    "p1",
+    "p3",
+    "p5"
+   ],
+   "error": null
+  },
+  {
+   "prefer": [
+    "p6",
+    "p4",
+    "p2",
+    "p1",
+    "p3",
+    "p5",
+    "p7"
+   ],
+   "n": 3,
+   "used": [
+    "a"
+   ],
+   "picked": [
+    "p6",
+    "p4",
+    "p2"
+   ],
+   "spares": [
+    "p7",
+    "p1",
+    "p3",
+    "p5"
+   ],
+   "error": null
+  },
+  {
+   "prefer": [
+    "p6",
+    "p4",
+    "p2",
+    "p1",
+    "p3",
+    "p5",
+    "p7"
+   ],
+   "n": 4,
+   "used": [],
+   "picked": [
+    "p6",
+    "p4",
+    "p2",
+    "p1"
+   ],
+   "spares": [
+    "p7",
+    "p3",
+    "p5"
+   ],
+   "error": null
+  },
+  {
+   "prefer": [
+    "p6",
+    "p4",
+    "p2",
+    "p1",
+    "p3",
+    "p5",
+    "p7"
+   ],
+   "n": 7,
+   "used": [],
+   "picked": [
+    "p6",
+    "p4",
+    "p2",
+    "p1",
+    "p3",
+    "p5",
+    "p7"
+   ],
+   "spares": [],
+   "error": null
+  },
+  {
+   "prefer": [
+    "p6",
+    "p4",
+    "p2",
+    "p1",
+    "p3",
+    "p5",
+    "p7"
+   ],
+   "n": 8,
+   "used": [],
+   "picked": null,
+   "spares": null,
+   "error": "placement needs 8 distinct peers with room; only 7 qualify"
+  }
  ]
 }

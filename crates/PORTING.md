@@ -26,6 +26,14 @@ not the test.
 | storage-compute `chunk-store.test` (pure part) | `cdc`, `chunk_crypto` | FastCDC gear + cut points, chunk/index keys, sealed blobs and ids, canonical JSON |
 | storage-compute `placement.test` (choice) | `placement::choose` | same peers in the same order for every case |
 | storage-compute `availability-probe.test` (proof) | `probe_proof` | proof bytes |
+| storage-compute `chunk-store` `chunkCDCStream` | `cdc::CdcStream`, `cdc::CdcReader` | 21 streamed runs (one byte at a time, random pieces) cut exactly where the JS stream cuts |
+| storage-compute `placement` (`prefer`, `spares`) | `placement::choose_preferring`, `prefer_list` | 36 preferred-placement cases: picks, spares and refusals |
+| storage-compute `EncryptedChunkStore` (`putStream`, `getObject`, `getStream`, `dropObject`, `verifyManifest`) | `object_store::ObjectStore` (sync, injected signer / verifier / randomness / clock) | Rust reads JS-stored objects (whole and streamed); a Rust generation over a JS base uploads exactly the chunks JS uploads, byte-identical, same stats and carried placements; every refusal message; JS `Identity.deriveAddress` owner form and Node's lenient base64 |
+| storage-compute `ComputeSlots` (state machine) | `compute_slots::ComputeSlots` (explicit `now`) | 10 scripted scenarios: every capacity, lease, renew, release, expiry, refusal message and code, and event, in order |
+| storage-compute `host-memory` (parsers) | `host_memory::parse_vm_stat`, `parse_mem_available` | `vm_stat` and `/proc/meminfo` texts incl. odd page sizes and malformed lines |
+| storage-compute `StorageNode` (writer refs, capacity, listing, writer allowlist, breaker) | `shard_index::ShardIndex`, `shard_index::PeerBreaker` | 6 scenarios driving a JS `StorageNode`: every id, ref count, delete, page and `next`, `used` and shard count after each step; breaker marks, expiry, order and the `PeerDownError` text (ISO time incl. year 10000) |
+| core `core-config` (`toCoreConfig`) | `xmbl_core::node_config::to_core_config` | every valid node config × 5 data dirs (path joins normalised like `path.posix.join`) |
+| networking dial budgets (`dialTimeouts`) | `xmbl_networking::dial::dial_timeouts` | 18 options × 6 environments (`Number()` coercion of strings, hex, exponents, blanks) |
 | core `modules.test` (pure part) | `xmbl_core::modules` | manifest, list / enable / disable / check, every refusal message |
 | core node-config | `xmbl_core::node_config` | defaults, normalize, validate messages |
 | cubic-ledger `digital-root.test` | `xmbl_cubic_ledger::placement_root` | 300 tx roots (all of 1-9 reached), hash roots |
@@ -46,7 +54,10 @@ attestation decision until the chain check is ported.
 ## Not portable now (needs a runtime the crates lack)
 
 - **storage-compute**: `availability`, `compute`, `durability`, `microbox-e2e`, `sharding`, `storage-net`, and the
-  I/O halves of `chunk-store` / `placement` (StorageNode, shard protocol, PlacementService repair, WASM sandbox).
+  I/O halves: the `/xmbl/shard/1.0.0` and `/xmbl/compute/1.0.0` stream protocols, StorageNode's LevelDB store,
+  PlacementService repair over the mesh, the WASM sandbox. The bookkeeping those protocols drive (shard refs,
+  breaker, compute leases, encrypted objects) IS ported (above); the wire is not, because `xmbl-networking` has no
+  libp2p runtime. A Rust host serves storage or compute to the mesh through the JS node.
 - **core**: `boot-gate`, `canon-append`, `canon-cursor-restart`, `canonical-self-feed`, `chain-during-write`,
   `contract-ops`, `contract-settlement`, `control-socket-lines`, `control-socket-ops`, `evict-op`,
   `ledger-capabilities`, `ledger-op-lock`, `lifecycle-log`, `ota-preflight`, `ota-restart`, `processing-role`,

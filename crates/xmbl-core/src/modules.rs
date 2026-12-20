@@ -36,10 +36,29 @@ pub struct XmblModule {
 }
 
 const fn base(name: &'static str, pkg: &'static str, summary: &'static str) -> XmblModule {
-    XmblModule { name, kind: ModuleKind::Base, pkg, role: None, requires: &[], summary }
+    XmblModule {
+        name,
+        kind: ModuleKind::Base,
+        pkg,
+        role: None,
+        requires: &[],
+        summary,
+    }
 }
-const fn opt(name: &'static str, pkg: &'static str, requires: &'static [&'static str], summary: &'static str) -> XmblModule {
-    XmblModule { name, kind: ModuleKind::Optional, pkg, role: Some(name), requires, summary }
+const fn opt(
+    name: &'static str,
+    pkg: &'static str,
+    requires: &'static [&'static str],
+    summary: &'static str,
+) -> XmblModule {
+    XmblModule {
+        name,
+        kind: ModuleKind::Optional,
+        pkg,
+        role: Some(name),
+        requires,
+        summary,
+    }
 }
 
 pub const XMBL_MODULES: &[XmblModule] = &[
@@ -58,7 +77,14 @@ pub const XMBL_MODULES: &[XmblModule] = &[
 
 pub fn get_module(name: &str) -> Result<&'static XmblModule, String> {
     XMBL_MODULES.iter().find(|m| m.name == name).ok_or_else(|| {
-        format!("unknown module \"{name}\" (known: {})", XMBL_MODULES.iter().map(|m| m.name).collect::<Vec<_>>().join(", "))
+        format!(
+            "unknown module \"{name}\" (known: {})",
+            XMBL_MODULES
+                .iter()
+                .map(|m| m.name)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
     })
 }
 
@@ -70,7 +96,11 @@ pub fn is_enabled(cfg: &Value, name: &str) -> Result<bool, String> {
 
 /// The optional modules that require `name`.
 pub fn dependents_of(name: &str) -> Vec<&'static str> {
-    XMBL_MODULES.iter().filter(|m| m.requires.contains(&name)).map(|m| m.name).collect()
+    XMBL_MODULES
+        .iter()
+        .filter(|m| m.requires.contains(&name))
+        .map(|m| m.name)
+        .collect()
 }
 
 /// One row of [`list_modules`].
@@ -91,7 +121,13 @@ impl ModuleRow {
 /// Every module with its configured state.
 pub fn list_modules(cfg: &Value) -> Vec<ModuleRow> {
     let c = normalize_config(cfg);
-    XMBL_MODULES.iter().map(|m| ModuleRow { module: m, enabled: is_enabled(&c, m.name).expect("known") }).collect()
+    XMBL_MODULES
+        .iter()
+        .map(|m| ModuleRow {
+            module: m,
+            enabled: is_enabled(&c, m.name).expect("known"),
+        })
+        .collect()
 }
 
 /// The result of an enable/disable: the new normalized config, the modules that changed, and a note.
@@ -111,7 +147,11 @@ pub fn enable_module(cfg: &Value, name: &str, with_required: bool) -> Result<Mod
     let m = get_module(name)?;
     let mut out = normalize_config(cfg);
     if m.kind == ModuleKind::Base {
-        return Ok(ModuleEdit { config: out, changed: vec![], note: Some(format!("{name} is a base module and always enabled")) });
+        return Ok(ModuleEdit {
+            config: out,
+            changed: vec![],
+            note: Some(format!("{name} is a base module and always enabled")),
+        });
     }
     let mut changed = Vec::new();
     for r in m.requires {
@@ -130,25 +170,45 @@ pub fn enable_module(cfg: &Value, name: &str, with_required: bool) -> Result<Mod
         set_role(&mut out, role, true);
         changed.push(m.name);
     }
-    Ok(ModuleEdit { config: out, changed, note: None })
+    Ok(ModuleEdit {
+        config: out,
+        changed,
+        note: None,
+    })
 }
 
 /// Disable `name`. Refuses base modules and modules an enabled module requires.
 pub fn disable_module(cfg: &Value, name: &str) -> Result<ModuleEdit, String> {
     let m = get_module(name)?;
     if m.kind == ModuleKind::Base {
-        return Err(format!("{name} is a base module; every node runs it and it cannot be disabled"));
+        return Err(format!(
+            "{name} is a base module; every node runs it and it cannot be disabled"
+        ));
     }
     let mut out = normalize_config(cfg);
-    let live: Vec<&str> = dependents_of(name).into_iter().filter(|d| is_enabled(&out, d).unwrap_or(false)).collect();
+    let live: Vec<&str> = dependents_of(name)
+        .into_iter()
+        .filter(|d| is_enabled(&out, d).unwrap_or(false))
+        .collect();
     if !live.is_empty() {
         let l = live.join(", ");
-        return Err(format!("cannot disable {name}: {l} require{} it — disable {l} first", if live.len() == 1 { "s" } else { "" }));
+        return Err(format!(
+            "cannot disable {name}: {l} require{} it — disable {l} first",
+            if live.len() == 1 { "s" } else { "" }
+        ));
     }
     let role = m.role.expect("optional");
-    let changed = if out["roles"][role] == json!(true) { vec![m.name] } else { vec![] };
+    let changed = if out["roles"][role] == json!(true) {
+        vec![m.name]
+    } else {
+        vec![]
+    };
     set_role(&mut out, role, false);
-    Ok(ModuleEdit { config: out, changed, note: None })
+    Ok(ModuleEdit {
+        config: out,
+        changed,
+        note: None,
+    })
 }
 
 /// Problems with the module set a config asks for (empty = consistent).

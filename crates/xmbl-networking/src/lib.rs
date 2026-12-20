@@ -7,6 +7,12 @@
 //! Node discovery, gossip (floodsub), routing, and NAT traversal (circuit-relay v2 + dcutr).
 //! The JS reference (`packages/networking`) runs on libp2p; the Rust port targets rust-libp2p.
 //! This crate is the API-surface stub for that port.
+//!
+//! PORTED against vectors the JS emits (`tests/vectors/`): [`dial::dial_timeouts`]. NOT ported: the libp2p node
+//! itself (join, relay election, discovery, streams) — there is no rust-libp2p runtime here yet.
+
+pub mod dial;
+pub use dial::{dial_timeouts, DialTimeouts};
 
 /// A libp2p peer id (base58btc multihash string in the JS reference).
 #[derive(Debug, Clone, PartialEq, Eq)]

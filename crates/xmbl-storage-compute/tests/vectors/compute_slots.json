@@ -1,0 +1,1655 @@
+{
+ "scenarios": [
+  {
+   "name": "basics",
+   "cfg": {},
+   "host": {
+    "total": 68719476736,
+    "free": 42949672960,
+    "cpus": 16
+   },
+   "start": 1700000000000,
+   "ops": [
+    {
+     "op": "total"
+    },
+    {
+     "op": "cap"
+    },
+    {
+     "op": "lease",
+     "lessee": "peerA",
+     "slots": 2,
+     "ttl": 5000,
+     "meta": {
+      "job": "vm-1"
+     }
+    },
+    {
+     "op": "lease",
+     "lessee": "peerB",
+     "slots": 1.9
+    },
+    {
+     "op": "cap",
+     "at": 1700000000010
+    },
+    {
+     "op": "leases"
+    },
+    {
+     "op": "renew",
+     "lease": 0,
+     "lessee": "peerA",
+     "ttl": 9000,
+     "at": 1700000004000
+    },
+    {
+     "op": "renew",
+     "lease": 0,
+     "epochDelta": -1
+    },
+    {
+     "op": "renew",
+     "lease": 0,
+     "lessee": "peerB"
+    },
+    {
+     "op": "release",
+     "lease": 1,
+     "lessee": "peerA"
+    },
+    {
+     "op": "release",
+     "lease": 1
+    },
+    {
+     "op": "release",
+     "lease": 1
+    },
+    {
+     "op": "renew",
+     "lease": "nope",
+     "epoch": 5
+    },
+    {
+     "op": "cap",
+     "at": 1700000013000
+    },
+    {
+     "op": "leases",
+     "at": 1700000013001
+    }
+   ],
+   "ctor": null,
+   "steps": [
+    {
+     "ok": 16,
+     "events": []
+    },
+    {
+     "ok": {
+      "slotMemMb": 2048,
+      "slotCpus": 1,
+      "totalSlots": 16,
+      "leasedSlots": 0,
+      "freeSlots": 16,
+      "hostFreeMemMb": 40960,
+      "reserveMemMb": 1024,
+      "failureDomain": null,
+      "leases": 0
+     },
+     "events": []
+    },
+    {
+     "ok": {
+      "leaseId": "L0",
+      "epoch": 1700000000001,
+      "lessee": "peerA",
+      "slots": 2,
+      "slotMemMb": 2048,
+      "slotCpus": 1,
+      "expiresAt": 1700000005000,
+      "meta": {
+       "job": "vm-1"
+      }
+     },
+     "events": [
+      [
+       "lease",
+       {
+        "leaseId": "L0",
+        "epoch": 1700000000001,
+        "lessee": "peerA",
+        "slots": 2,
+        "slotMemMb": 2048,
+        "slotCpus": 1,
+        "expiresAt": 1700000005000,
+        "meta": {
+         "job": "vm-1"
+        }
+       }
+      ]
+     ]
+    },
+    {
+     "ok": {
+      "leaseId": "L1",
+      "epoch": 1700000000002,
+      "lessee": "peerB",
+      "slots": 1,
+      "slotMemMb": 2048,
+      "slotCpus": 1,
+      "expiresAt": 1700000060000,
+      "meta": null
+     },
+     "events": [
+      [
+       "lease",
+       {
+        "leaseId": "L1",
+        "epoch": 1700000000002,
+        "lessee": "peerB",
+        "slots": 1,
+        "slotMemMb": 2048,
+        "slotCpus": 1,
+        "expiresAt": 1700000060000,
+        "meta": null
+       }
+      ]
+     ]
+    },
+    {
+     "ok": {
+      "slotMemMb": 2048,
+      "slotCpus": 1,
+      "totalSlots": 16,
+      "leasedSlots": 3,
+      "freeSlots": 13,
+      "hostFreeMemMb": 40960,
+      "reserveMemMb": 1024,
+      "failureDomain": null,
+      "leases": 2
+     },
+     "events": []
+    },
+    {
+     "ok": [
+      {
+       "leaseId": "L0",
+       "epoch": 1700000000001,
+       "lessee": "peerA",
+       "slots": 2,
+       "slotMemMb": 2048,
+       "slotCpus": 1,
+       "expiresAt": 1700000005000,
+       "meta": {
+        "job": "vm-1"
+       }
+      },
+      {
+       "leaseId": "L1",
+       "epoch": 1700000000002,
+       "lessee": "peerB",
+       "slots": 1,
+       "slotMemMb": 2048,
+       "slotCpus": 1,
+       "expiresAt": 1700000060000,
+       "meta": null
+      }
+     ],
+     "events": []
+    },
+    {
+     "ok": {
+      "leaseId": "L0",
+      "epoch": 1700000000001,
+      "lessee": "peerA",
+      "slots": 2,
+      "slotMemMb": 2048,
+      "slotCpus": 1,
+      "expiresAt": 1700000013000,
+      "meta": {
+       "job": "vm-1"
+      }
+     },
+     "epoch": 1700000000001,
+     "events": [
+      [
+       "renew",
+       {
+        "leaseId": "L0",
+        "epoch": 1700000000001,
+        "lessee": "peerA",
+        "slots": 2,
+        "slotMemMb": 2048,
+        "slotCpus": 1,
+        "expiresAt": 1700000013000,
+        "meta": {
+         "job": "vm-1"
+        }
+       }
+      ]
+     ]
+    },
+    {
+     "err": "lease L0: stale epoch 1700000000000 (current 1700000000001)",
+     "code": "STALE_EPOCH",
+     "epoch": 1700000000000,
+     "events": []
+    },
+    {
+     "err": "lease L0 belongs to another peer",
+     "code": "NOT_LESSEE",
+     "epoch": 1700000000001,
+     "events": []
+    },
+    {
+     "err": "lease L1 belongs to another peer",
+     "code": "NOT_LESSEE",
+     "epoch": 1700000000002,
+     "events": []
+    },
+    {
+     "ok": {
+      "released": true,
+      "leaseId": "L1",
+      "epoch": 1700000000002
+     },
+     "epoch": 1700000000002,
+     "events": [
+      [
+       "release",
+       {
+        "leaseId": "L1",
+        "epoch": 1700000000002,
+        "lessee": "peerB",
+        "slots": 1,
+        "slotMemMb": 2048,
+        "slotCpus": 1,
+        "expiresAt": 1700000060000,
+        "meta": null
+       }
+      ]
+     ]
+    },
+    {
+     "err": "lease L1 is unknown or expired",
+     "code": "NO_LEASE",
+     "epoch": 0,
+     "events": []
+    },
+    {
+     "err": "lease nope is unknown or expired",
+     "code": "NO_LEASE",
+     "epoch": 5,
+     "events": []
+    },
+    {
+     "ok": {
+      "slotMemMb": 2048,
+      "slotCpus": 1,
+      "totalSlots": 16,
+      "leasedSlots": 0,
+      "freeSlots": 16,
+      "hostFreeMemMb": 40960,
+      "reserveMemMb": 1024,
+      "failureDomain": null,
+      "leases": 0
+     },
+     "events": [
+      [
+       "expire",
+       {
+        "leaseId": "L0",
+        "epoch": 1700000000001,
+        "lessee": "peerA",
+        "slots": 2,
+        "slotMemMb": 2048,
+        "slotCpus": 1,
+        "expiresAt": 1700000013000,
+        "meta": {
+         "job": "vm-1"
+        }
+       }
+      ]
+     ]
+    },
+    {
+     "ok": [],
+     "events": []
+    }
+   ]
+  },
+  {
+   "name": "refusals",
+   "cfg": {
+    "lessees": [
+     "a",
+     "b"
+    ],
+    "maxSlots": 3
+   },
+   "host": {
+    "total": 68719476736,
+    "free": 42949672960,
+    "cpus": 16
+   },
+   "start": 1700000000000,
+   "ops": [
+    {
+     "op": "lease",
+     "lessee": null
+    },
+    {
+     "op": "lease",
+     "lessee": "c"
+    },
+    {
+     "op": "lease",
+     "lessee": "a",
+     "slots": 0
+    },
+    {
+     "op": "lease",
+     "lessee": "a",
+     "slots": 0.5
+    },
+    {
+     "op": "lease",
+     "lessee": "a",
+     "slots": "x"
+    },
+    {
+     "op": "lease",
+     "lessee": "a",
+     "slots": -3
+    },
+    {
+     "op": "lease",
+     "lessee": "a",
+     "slots": 4
+    },
+    {
+     "op": "lease",
+     "lessee": "a",
+     "slots": 3
+    },
+    {
+     "op": "lease",
+     "lessee": "b"
+    },
+    {
+     "op": "setLessees",
+     "list": null
+    },
+    {
+     "op": "lease",
+     "lessee": "c"
+    },
+    {
+     "op": "setLessees",
+     "list": [
+      "c"
+     ]
+    },
+    {
+     "op": "lease",
+     "lessee": "a"
+    },
+    {
+     "op": "total"
+    },
+    {
+     "op": "cap"
+    }
+   ],
+   "ctor": null,
+   "steps": [
+    {
+     "err": "lease: lessee is required",
+     "code": null,
+     "events": []
+    },
+    {
+     "err": "peer c is not an allowed lessee on this node",
+     "code": null,
+     "events": []
+    },
+    {
+     "err": "lease: slots must be >= 1",
+     "code": null,
+     "events": []
+    },
+    {
+     "err": "lease: slots must be >= 1",
+     "code": null,
+     "events": []
+    },
+    {
+     "err": "lease: slots must be >= 1",
+     "code": null,
+     "events": []
+    },
+    {
+     "err": "lease: slots must be >= 1",
+     "code": null,
+     "events": []
+    },
+    {
+     "err": "lease: 4 slots asked, 3 free",
+     "code": "NO_CAPACITY",
+     "events": []
+    },
+    {
+     "ok": {
+      "leaseId": "L0",
+      "epoch": 1700000000001,
+      "lessee": "a",
+      "slots": 3,
+      "slotMemMb": 2048,
+      "slotCpus": 1,
+      "expiresAt": 1700000060000,
+      "meta": null
+     },
+     "events": [
+      [
+       "lease",
+       {
+        "leaseId": "L0",
+        "epoch": 1700000000001,
+        "lessee": "a",
+        "slots": 3,
+        "slotMemMb": 2048,
+        "slotCpus": 1,
+        "expiresAt": 1700000060000,
+        "meta": null
+       }
+      ]
+     ]
+    },
+    {
+     "err": "lease: 1 slots asked, 0 free",
+     "code": "NO_CAPACITY",
+     "events": []
+    },
+    {
+     "ok": null,
+     "events": []
+    },
+    {
+     "err": "lease: 1 slots asked, 0 free",
+     "code": "NO_CAPACITY",
+     "events": []
+    },
+    {
+     "ok": null,
+     "events": []
+    },
+    {
+     "err": "peer a is not an allowed lessee on this node",
+     "code": null,
+     "events": []
+    },
+    {
+     "ok": 3,
+     "events": []
+    },
+    {
+     "ok": {
+      "slotMemMb": 2048,
+      "slotCpus": 1,
+      "totalSlots": 3,
+      "leasedSlots": 3,
+      "freeSlots": 0,
+      "hostFreeMemMb": 40960,
+      "reserveMemMb": 1024,
+      "failureDomain": null,
+      "leases": 1
+     },
+     "events": []
+    }
+   ]
+  },
+  {
+   "name": "ttl clamp and epochs",
+   "cfg": {
+    "defaultTtlMs": 1000,
+    "maxTtlMs": 5000
+   },
+   "host": {
+    "total": 68719476736,
+    "free": 42949672960,
+    "cpus": 16
+   },
+   "start": 1700000000000,
+   "ops": [
+    {
+     "op": "lease",
+     "lessee": "p",
+     "ttl": 0
+    },
+    {
+     "op": "lease",
+     "lessee": "p",
+     "ttl": -50
+    },
+    {
+     "op": "lease",
+     "lessee": "p",
+     "ttl": 1000000000
+    },
+    {
+     "op": "lease",
+     "lessee": "p",
+     "ttl": "abc"
+    },
+    {
+     "op": "lease",
+     "lessee": "p",
+     "ttl": 0.4
+    },
+    {
+     "op": "lease",
+     "lessee": "p",
+     "ttl": 2500
+    },
+    {
+     "op": "lease",
+     "lessee": "p",
+     "at": 1699999900000
+    },
+    {
+     "op": "lease",
+     "lessee": "p",
+     "at": 1700000500000
+    },
+    {
+     "op": "leases",
+     "at": 1700000500000
+    },
+    {
+     "op": "renew",
+     "lease": 7,
+     "epoch": 1
+    }
+   ],
+   "ctor": null,
+   "steps": [
+    {
+     "ok": {
+      "leaseId": "L0",
+      "epoch": 1700000000001,
+      "lessee": "p",
+      "slots": 1,
+      "slotMemMb": 2048,
+      "slotCpus": 1,
+      "expiresAt": 1700000001000,
+      "meta": null
+     },
+     "events": [
+      [
+       "lease",
+       {
+        "leaseId": "L0",
+        "epoch": 1700000000001,
+        "lessee": "p",
+        "slots": 1,
+        "slotMemMb": 2048,
+        "slotCpus": 1,
+        "expiresAt": 1700000001000,
+        "meta": null
+       }
+      ]
+     ]
+    },
+    {
+     "ok": {
+      "leaseId": "L1",
+      "epoch": 1700000000002,
+      "lessee": "p",
+      "slots": 1,
+      "slotMemMb": 2048,
+      "slotCpus": 1,
+      "expiresAt": 1700000000001,
+      "meta": null
+     },
+     "events": [
+      [
+       "lease",
+       {
+        "leaseId": "L1",
+        "epoch": 1700000000002,
+        "lessee": "p",
+        "slots": 1,
+        "slotMemMb": 2048,
+        "slotCpus": 1,
+        "expiresAt": 1700000000001,
+        "meta": null
+       }
+      ]
+     ]
+    },
+    {
+     "ok": {
+      "leaseId": "L2",
+      "epoch": 1700000000003,
+      "lessee": "p",
+      "slots": 1,
+      "slotMemMb": 2048,
+      "slotCpus": 1,
+      "expiresAt": 1700000005000,
+      "meta": null
+     },
+     "events": [
+      [
+       "lease",
+       {
+        "leaseId": "L2",
+        "epoch": 1700000000003,
+        "lessee": "p",
+        "slots": 1,
+        "slotMemMb": 2048,
+        "slotCpus": 1,
+        "expiresAt": 1700000005000,
+        "meta": null
+       }
+      ]
+     ]
+    },
+    {
+     "ok": {
+      "leaseId": "L3",
+      "epoch": 1700000000004,
+      "lessee": "p",
+      "slots": 1,
+      "slotMemMb": 2048,
+      "slotCpus": 1,
+      "expiresAt": 1700000001000,
+      "meta": null
+     },
+     "events": [
+      [
+       "lease",
+       {
+        "leaseId": "L3",
+        "epoch": 1700000000004,
+        "lessee": "p",
+        "slots": 1,
+        "slotMemMb": 2048,
+        "slotCpus": 1,
+        "expiresAt": 1700000001000,
+        "meta": null
+       }
+      ]
+     ]
+    },
+    {
+     "ok": {
+      "leaseId": "L4",
+      "epoch": 1700000000005,
+      "lessee": "p",
+      "slots": 1,
+      "slotMemMb": 2048,
+      "slotCpus": 1,
+      "expiresAt": 1700000000001,
+      "meta": null
+     },
+     "events": [
+      [
+       "lease",
+       {
+        "leaseId": "L4",
+        "epoch": 1700000000005,
+        "lessee": "p",
+        "slots": 1,
+        "slotMemMb": 2048,
+        "slotCpus": 1,
+        "expiresAt": 1700000000001,
+        "meta": null
+       }
+      ]
+     ]
+    },
+    {
+     "ok": {
+      "leaseId": "L5",
+      "epoch": 1700000000006,
+      "lessee": "p",
+      "slots": 1,
+      "slotMemMb": 2048,
+      "slotCpus": 1,
+      "expiresAt": 1700000002500,
+      "meta": null
+     },
+     "events": [
+      [
+       "lease",
+       {
+        "leaseId": "L5",
+        "epoch": 1700000000006,
+        "lessee": "p",
+        "slots": 1,
+        "slotMemMb": 2048,
+        "slotCpus": 1,
+        "expiresAt": 1700000002500,
+        "meta": null
+       }
+      ]
+     ]
+    },
+    {
+     "ok": {
+      "leaseId": "L6",
+      "epoch": 1700000000007,
+      "lessee": "p",
+      "slots": 1,
+      "slotMemMb": 2048,
+      "slotCpus": 1,
+      "expiresAt": 1699999901000,
+      "meta": null
+     },
+     "events": [
+      [
+       "lease",
+       {
+        "leaseId": "L6",
+        "epoch": 1700000000007,
+        "lessee": "p",
+        "slots": 1,
+        "slotMemMb": 2048,
+        "slotCpus": 1,
+        "expiresAt": 1699999901000,
+        "meta": null
+       }
+      ]
+     ]
+    },
+    {
+     "ok": {
+      "leaseId": "L7",
+      "epoch": 1700000500000,
+      "lessee": "p",
+      "slots": 1,
+      "slotMemMb": 2048,
+      "slotCpus": 1,
+      "expiresAt": 1700000501000,
+      "meta": null
+     },
+     "events": [
+      [
+       "expire",
+       {
+        "leaseId": "L0",
+        "epoch": 1700000000001,
+        "lessee": "p",
+        "slots": 1,
+        "slotMemMb": 2048,
+        "slotCpus": 1,
+        "expiresAt": 1700000001000,
+        "meta": null
+       }
+      ],
+      [
+       "expire",
+       {
+        "leaseId": "L1",
+        "epoch": 1700000000002,
+        "lessee": "p",
+        "slots": 1,
+        "slotMemMb": 2048,
+        "slotCpus": 1,
+        "expiresAt": 1700000000001,
+        "meta": null
+       }
+      ],
+      [
+       "expire",
+       {
+        "leaseId": "L2",
+        "epoch": 1700000000003,
+        "lessee": "p",
+        "slots": 1,
+        "slotMemMb": 2048,
+        "slotCpus": 1,
+        "expiresAt": 1700000005000,
+        "meta": null
+       }
+      ],
+      [
+       "expire",
+       {
+        "leaseId": "L3",
+        "epoch": 1700000000004,
+        "lessee": "p",
+        "slots": 1,
+        "slotMemMb": 2048,
+        "slotCpus": 1,
+        "expiresAt": 1700000001000,
+        "meta": null
+       }
+      ],
+      [
+       "expire",
+       {
+        "leaseId": "L4",
+        "epoch": 1700000000005,
+        "lessee": "p",
+        "slots": 1,
+        "slotMemMb": 2048,
+        "slotCpus": 1,
+        "expiresAt": 1700000000001,
+        "meta": null
+       }
+      ],
+      [
+       "expire",
+       {
+        "leaseId": "L5",
+        "epoch": 1700000000006,
+        "lessee": "p",
+        "slots": 1,
+        "slotMemMb": 2048,
+        "slotCpus": 1,
+        "expiresAt": 1700000002500,
+        "meta": null
+       }
+      ],
+      [
+       "expire",
+       {
+        "leaseId": "L6",
+        "epoch": 1700000000007,
+        "lessee": "p",
+        "slots": 1,
+        "slotMemMb": 2048,
+        "slotCpus": 1,
+        "expiresAt": 1699999901000,
+        "meta": null
+       }
+      ],
+      [
+       "lease",
+       {
+        "leaseId": "L7",
+        "epoch": 1700000500000,
+        "lessee": "p",
+        "slots": 1,
+        "slotMemMb": 2048,
+        "slotCpus": 1,
+        "expiresAt": 1700000501000,
+        "meta": null
+       }
+      ]
+     ]
+    },
+    {
+     "ok": [
+      {
+       "leaseId": "L7",
+       "epoch": 1700000500000,
+       "lessee": "p",
+       "slots": 1,
+       "slotMemMb": 2048,
+       "slotCpus": 1,
+       "expiresAt": 1700000501000,
+       "meta": null
+      }
+     ],
+     "events": []
+    },
+    {
+     "err": "lease L7: stale epoch 1 (current 1700000500000)",
+     "code": "STALE_EPOCH",
+     "epoch": 1,
+     "events": []
+    }
+   ]
+  },
+  {
+   "name": "expiry order",
+   "cfg": {},
+   "host": {
+    "total": 68719476736,
+    "free": 42949672960,
+    "cpus": 16
+   },
+   "start": 1700000000000,
+   "ops": [
+    {
+     "op": "lease",
+     "lessee": "a",
+     "ttl": 300
+    },
+    {
+     "op": "lease",
+     "lessee": "b",
+     "ttl": 100
+    },
+    {
+     "op": "lease",
+     "lessee": "c",
+     "ttl": 200
+    },
+    {
+     "op": "lease",
+     "lessee": "d",
+     "ttl": 1000
+    },
+    {
+     "op": "cap",
+     "at": 1700000000200
+    },
+    {
+     "op": "renew",
+     "lease": 0,
+     "ttl": 50
+    },
+    {
+     "op": "leases",
+     "at": 1700000000250
+    },
+    {
+     "op": "renew",
+     "lease": 3,
+     "at": 1700000000999
+    },
+    {
+     "op": "release",
+     "lease": 0
+    },
+    {
+     "op": "leases",
+     "at": 1700000060999
+    }
+   ],
+   "ctor": null,
+   "steps": [
+    {
+     "ok": {
+      "leaseId": "L0",
+      "epoch": 1700000000001,
+      "lessee": "a",
+      "slots": 1,
+      "slotMemMb": 2048,
+      "slotCpus": 1,
+      "expiresAt": 1700000000300,
+      "meta": null
+     },
+     "events": [
+      [
+       "lease",
+       {
+        "leaseId": "L0",
+        "epoch": 1700000000001,
+        "lessee": "a",
+        "slots": 1,
+        "slotMemMb": 2048,
+        "slotCpus": 1,
+        "expiresAt": 1700000000300,
+        "meta": null
+       }
+      ]
+     ]
+    },
+    {
+     "ok": {
+      "leaseId": "L1",
+      "epoch": 1700000000002,
+      "lessee": "b",
+      "slots": 1,
+      "slotMemMb": 2048,
+      "slotCpus": 1,
+      "expiresAt": 1700000000100,
+      "meta": null
+     },
+     "events": [
+      [
+       "lease",
+       {
+        "leaseId": "L1",
+        "epoch": 1700000000002,
+        "lessee": "b",
+        "slots": 1,
+        "slotMemMb": 2048,
+        "slotCpus": 1,
+        "expiresAt": 1700000000100,
+        "meta": null
+       }
+      ]
+     ]
+    },
+    {
+     "ok": {
+      "leaseId": "L2",
+      "epoch": 1700000000003,
+      "lessee": "c",
+      "slots": 1,
+      "slotMemMb": 2048,
+      "slotCpus": 1,
+      "expiresAt": 1700000000200,
+      "meta": null
+     },
+     "events": [
+      [
+       "lease",
+       {
+        "leaseId": "L2",
+        "epoch": 1700000000003,
+        "lessee": "c",
+        "slots": 1,
+        "slotMemMb": 2048,
+        "slotCpus": 1,
+        "expiresAt": 1700000000200,
+        "meta": null
+       }
+      ]
+     ]
+    },
+    {
+     "ok": {
+      "leaseId": "L3",
+      "epoch": 1700000000004,
+      "lessee": "d",
+      "slots": 1,
+      "slotMemMb": 2048,
+      "slotCpus": 1,
+      "expiresAt": 1700000001000,
+      "meta": null
+     },
+     "events": [
+      [
+       "lease",
+       {
+        "leaseId": "L3",
+        "epoch": 1700000000004,
+        "lessee": "d",
+        "slots": 1,
+        "slotMemMb": 2048,
+        "slotCpus": 1,
+        "expiresAt": 1700000001000,
+        "meta": null
+       }
+      ]
+     ]
+    },
+    {
+     "ok": {
+      "slotMemMb": 2048,
+      "slotCpus": 1,
+      "totalSlots": 16,
+      "leasedSlots": 2,
+      "freeSlots": 14,
+      "hostFreeMemMb": 40960,
+      "reserveMemMb": 1024,
+      "failureDomain": null,
+      "leases": 2
+     },
+     "events": [
+      [
+       "expire",
+       {
+        "leaseId": "L1",
+        "epoch": 1700000000002,
+        "lessee": "b",
+        "slots": 1,
+        "slotMemMb": 2048,
+        "slotCpus": 1,
+        "expiresAt": 1700000000100,
+        "meta": null
+       }
+      ],
+      [
+       "expire",
+       {
+        "leaseId": "L2",
+        "epoch": 1700000000003,
+        "lessee": "c",
+        "slots": 1,
+        "slotMemMb": 2048,
+        "slotCpus": 1,
+        "expiresAt": 1700000000200,
+        "meta": null
+       }
+      ]
+     ]
+    },
+    {
+     "ok": {
+      "leaseId": "L0",
+      "epoch": 1700000000001,
+      "lessee": "a",
+      "slots": 1,
+      "slotMemMb": 2048,
+      "slotCpus": 1,
+      "expiresAt": 1700000000250,
+      "meta": null
+     },
+     "epoch": 1700000000001,
+     "events": [
+      [
+       "renew",
+       {
+        "leaseId": "L0",
+        "epoch": 1700000000001,
+        "lessee": "a",
+        "slots": 1,
+        "slotMemMb": 2048,
+        "slotCpus": 1,
+        "expiresAt": 1700000000250,
+        "meta": null
+       }
+      ]
+     ]
+    },
+    {
+     "ok": [
+      {
+       "leaseId": "L3",
+       "epoch": 1700000000004,
+       "lessee": "d",
+       "slots": 1,
+       "slotMemMb": 2048,
+       "slotCpus": 1,
+       "expiresAt": 1700000001000,
+       "meta": null
+      }
+     ],
+     "events": [
+      [
+       "expire",
+       {
+        "leaseId": "L0",
+        "epoch": 1700000000001,
+        "lessee": "a",
+        "slots": 1,
+        "slotMemMb": 2048,
+        "slotCpus": 1,
+        "expiresAt": 1700000000250,
+        "meta": null
+       }
+      ]
+     ]
+    },
+    {
+     "ok": {
+      "leaseId": "L3",
+      "epoch": 1700000000004,
+      "lessee": "d",
+      "slots": 1,
+      "slotMemMb": 2048,
+      "slotCpus": 1,
+      "expiresAt": 1700000060999,
+      "meta": null
+     },
+     "epoch": 1700000000004,
+     "events": [
+      [
+       "renew",
+       {
+        "leaseId": "L3",
+        "epoch": 1700000000004,
+        "lessee": "d",
+        "slots": 1,
+        "slotMemMb": 2048,
+        "slotCpus": 1,
+        "expiresAt": 1700000060999,
+        "meta": null
+       }
+      ]
+     ]
+    },
+    {
+     "err": "lease L0 is unknown or expired",
+     "code": "NO_LEASE",
+     "epoch": 0,
+     "events": []
+    },
+    {
+     "ok": [],
+     "events": [
+      [
+       "expire",
+       {
+        "leaseId": "L3",
+        "epoch": 1700000000004,
+        "lessee": "d",
+        "slots": 1,
+        "slotMemMb": 2048,
+        "slotCpus": 1,
+        "expiresAt": 1700000060999,
+        "meta": null
+       }
+      ]
+     ]
+    }
+   ]
+  },
+  {
+   "name": "memory bound",
+   "cfg": {
+    "slotMemMb": 1024,
+    "reserveMemMb": 512
+   },
+   "host": {
+    "total": 8589934592,
+    "free": 3221225572,
+    "cpus": 8
+   },
+   "start": 1700000000000,
+   "ops": [
+    {
+     "op": "total"
+    },
+    {
+     "op": "cap"
+    },
+    {
+     "op": "lease",
+     "lessee": "x",
+     "slots": 3
+    },
+    {
+     "op": "lease",
+     "lessee": "x",
+     "slots": 2
+    },
+    {
+     "op": "host",
+     "host": {
+      "free": 629145600
+     }
+    },
+    {
+     "op": "cap"
+    },
+    {
+     "op": "lease",
+     "lessee": "x"
+    },
+    {
+     "op": "host",
+     "host": {
+      "free": 7516192768
+     }
+    },
+    {
+     "op": "cap"
+    },
+    {
+     "op": "lease",
+     "lessee": "x",
+     "slots": 5
+    },
+    {
+     "op": "lease",
+     "lessee": "x",
+     "slots": 1
+    },
+    {
+     "op": "host",
+     "host": {
+      "free": 1572864.25
+     }
+    },
+    {
+     "op": "cap"
+    }
+   ],
+   "ctor": null,
+   "steps": [
+    {
+     "ok": 7,
+     "events": []
+    },
+    {
+     "ok": {
+      "slotMemMb": 1024,
+      "slotCpus": 1,
+      "totalSlots": 7,
+      "leasedSlots": 0,
+      "freeSlots": 2,
+      "hostFreeMemMb": 3072,
+      "reserveMemMb": 512,
+      "failureDomain": null,
+      "leases": 0
+     },
+     "events": []
+    },
+    {
+     "err": "lease: 3 slots asked, 2 free",
+     "code": "NO_CAPACITY",
+     "events": []
+    },
+    {
+     "ok": {
+      "leaseId": "L0",
+      "epoch": 1700000000001,
+      "lessee": "x",
+      "slots": 2,
+      "slotMemMb": 1024,
+      "slotCpus": 1,
+      "expiresAt": 1700000060000,
+      "meta": null
+     },
+     "events": [
+      [
+       "lease",
+       {
+        "leaseId": "L0",
+        "epoch": 1700000000001,
+        "lessee": "x",
+        "slots": 2,
+        "slotMemMb": 1024,
+        "slotCpus": 1,
+        "expiresAt": 1700000060000,
+        "meta": null
+       }
+      ]
+     ]
+    },
+    {
+     "ok": null,
+     "events": []
+    },
+    {
+     "ok": {
+      "slotMemMb": 1024,
+      "slotCpus": 1,
+      "totalSlots": 7,
+      "leasedSlots": 2,
+      "freeSlots": 0,
+      "hostFreeMemMb": 600,
+      "reserveMemMb": 512,
+      "failureDomain": null,
+      "leases": 1
+     },
+     "events": []
+    },
+    {
+     "err": "lease: 1 slots asked, 0 free",
+     "code": "NO_CAPACITY",
+     "events": []
+    },
+    {
+     "ok": null,
+     "events": []
+    },
+    {
+     "ok": {
+      "slotMemMb": 1024,
+      "slotCpus": 1,
+      "totalSlots": 7,
+      "leasedSlots": 2,
+      "freeSlots": 5,
+      "hostFreeMemMb": 7168,
+      "reserveMemMb": 512,
+      "failureDomain": null,
+      "leases": 1
+     },
+     "events": []
+    },
+    {
+     "ok": {
+      "leaseId": "L1",
+      "epoch": 1700000000002,
+      "lessee": "x",
+      "slots": 5,
+      "slotMemMb": 1024,
+      "slotCpus": 1,
+      "expiresAt": 1700000060000,
+      "meta": null
+     },
+     "events": [
+      [
+       "lease",
+       {
+        "leaseId": "L1",
+        "epoch": 1700000000002,
+        "lessee": "x",
+        "slots": 5,
+        "slotMemMb": 1024,
+        "slotCpus": 1,
+        "expiresAt": 1700000060000,
+        "meta": null
+       }
+      ]
+     ]
+    },
+    {
+     "err": "lease: 1 slots asked, 0 free",
+     "code": "NO_CAPACITY",
+     "events": []
+    },
+    {
+     "ok": null,
+     "events": []
+    },
+    {
+     "ok": {
+      "slotMemMb": 1024,
+      "slotCpus": 1,
+      "totalSlots": 7,
+      "leasedSlots": 7,
+      "freeSlots": 0,
+      "hostFreeMemMb": 1,
+      "reserveMemMb": 512,
+      "failureDomain": null,
+      "leases": 2
+     },
+     "events": []
+    }
+   ]
+  },
+  {
+   "name": "cpu bound and reserves",
+   "cfg": {
+    "slotMemMb": 512,
+    "slotCpus": 1.5,
+    "reserveCpus": 1,
+    "reserveMemMb": 0,
+    "failureDomain": "rack-2"
+   },
+   "host": {
+    "total": 34359738368,
+    "free": 34359738368,
+    "cpus": 6
+   },
+   "start": 1700000000000,
+   "ops": [
+    {
+     "op": "total"
+    },
+    {
+     "op": "cap"
+    },
+    {
+     "op": "lease",
+     "lessee": "q",
+     "slots": 3
+    },
+    {
+     "op": "lease",
+     "lessee": "q",
+     "slots": 4
+    }
+   ],
+   "ctor": null,
+   "steps": [
+    {
+     "ok": 3,
+     "events": []
+    },
+    {
+     "ok": {
+      "slotMemMb": 512,
+      "slotCpus": 1.5,
+      "totalSlots": 3,
+      "leasedSlots": 0,
+      "freeSlots": 3,
+      "hostFreeMemMb": 32768,
+      "reserveMemMb": 0,
+      "failureDomain": "rack-2",
+      "leases": 0
+     },
+     "events": []
+    },
+    {
+     "ok": {
+      "leaseId": "L0",
+      "epoch": 1700000000001,
+      "lessee": "q",
+      "slots": 3,
+      "slotMemMb": 512,
+      "slotCpus": 1.5,
+      "expiresAt": 1700000060000,
+      "meta": null
+     },
+     "events": [
+      [
+       "lease",
+       {
+        "leaseId": "L0",
+        "epoch": 1700000000001,
+        "lessee": "q",
+        "slots": 3,
+        "slotMemMb": 512,
+        "slotCpus": 1.5,
+        "expiresAt": 1700000060000,
+        "meta": null
+       }
+      ]
+     ]
+    },
+    {
+     "err": "lease: 4 slots asked, 0 free",
+     "code": "NO_CAPACITY",
+     "events": []
+    }
+   ]
+  },
+  {
+   "name": "tiny host",
+   "cfg": {
+    "slotMemMb": 2048
+   },
+   "host": {
+    "total": 2147483648,
+    "free": 2147483648,
+    "cpus": 1
+   },
+   "start": 1700000000000,
+   "ops": [
+    {
+     "op": "total"
+    },
+    {
+     "op": "cap"
+    },
+    {
+     "op": "lease",
+     "lessee": "z"
+    }
+   ],
+   "ctor": null,
+   "steps": [
+    {
+     "ok": 0,
+     "events": []
+    },
+    {
+     "ok": {
+      "slotMemMb": 2048,
+      "slotCpus": 1,
+      "totalSlots": 0,
+      "leasedSlots": 0,
+      "freeSlots": 0,
+      "hostFreeMemMb": 2048,
+      "reserveMemMb": 1024,
+      "failureDomain": null,
+      "leases": 0
+     },
+     "events": []
+    },
+    {
+     "err": "lease: 1 slots asked, 0 free",
+     "code": "NO_CAPACITY",
+     "events": []
+    }
+   ]
+  },
+  {
+   "name": "fractional shape",
+   "cfg": {
+    "slotMemMb": 1536.5,
+    "slotCpus": 0.5,
+    "reserveMemMb": 100.25
+   },
+   "host": {
+    "total": 10737430585,
+    "free": 5368709897,
+    "cpus": 3
+   },
+   "start": 1700000000000,
+   "ops": [
+    {
+     "op": "total"
+    },
+    {
+     "op": "cap"
+    }
+   ],
+   "ctor": null,
+   "steps": [
+    {
+     "ok": 6,
+     "events": []
+    },
+    {
+     "ok": {
+      "slotMemMb": 1536.5,
+      "slotCpus": 0.5,
+      "totalSlots": 6,
+      "leasedSlots": 0,
+      "freeSlots": 3,
+      "hostFreeMemMb": 5120,
+      "reserveMemMb": 100.25,
+      "failureDomain": null,
+      "leases": 0
+     },
+     "events": []
+    }
+   ]
+  },
+  {
+   "name": "bad shape",
+   "cfg": {
+    "slotMemMb": 0
+   },
+   "host": {
+    "total": 68719476736,
+    "free": 42949672960,
+    "cpus": 16
+   },
+   "start": 1700000000000,
+   "ops": [],
+   "ctor": "ComputeSlots: slotMemMb and slotCpus must be > 0",
+   "steps": []
+  },
+  {
+   "name": "bad cpus",
+   "cfg": {
+    "slotCpus": -1
+   },
+   "host": {
+    "total": 68719476736,
+    "free": 42949672960,
+    "cpus": 16
+   },
+   "start": 1700000000000,
+   "ops": [],
+   "ctor": "ComputeSlots: slotMemMb and slotCpus must be > 0",
+   "steps": []
+  }
+ ]
+}

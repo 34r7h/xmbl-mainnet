@@ -33,13 +33,21 @@ pub fn micromine(data_json: &str, ty: u32) -> Result<Mined, String> {
         let xid = sha256_hex(format!("{oid}{nonce}").as_bytes());
         if xid.starts_with(&prefix) {
             let key = format!("{xid}_{nonce}");
-            return Ok(Mined { oid, nonce, xid, key });
+            return Ok(Mined {
+                oid,
+                nonce,
+                xid,
+                key,
+            });
         }
     }
-    Err(format!("micromine: no nonce<=1e6 for type {ty} (prefix {prefix})"))
+    Err(format!(
+        "micromine: no nonce<=1e6 for type {ty} (prefix {prefix})"
+    ))
 }
 
 /// Recompute the oid from the body and confirm `xid = SHA256(oid + nonce)` and that it carries the type prefix.
 pub fn verify_micromine(data_json: &str, nonce: u64, xid: &str, ty: u32) -> bool {
-    sha256_hex(format!("{}{nonce}", oid_of(data_json)).as_bytes()) == xid && xid.starts_with(&type_prefix(ty))
+    sha256_hex(format!("{}{nonce}", oid_of(data_json)).as_bytes()) == xid
+        && xid.starts_with(&type_prefix(ty))
 }

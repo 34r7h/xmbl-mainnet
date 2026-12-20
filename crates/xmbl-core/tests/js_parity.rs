@@ -14,14 +14,54 @@ fn node_config_defaults_normalize_and_validate_match_js() {
     let cases = vec["cases"].as_array().unwrap();
     for c in cases {
         let errs = validate_config(&c["input"]);
-        let js: Vec<String> = c["result"]["errors"].as_array().unwrap().iter().map(|e| e.as_str().unwrap().to_string()).collect();
+        let js: Vec<String> = c["result"]["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e.as_str().unwrap().to_string())
+            .collect();
         assert_eq!(errs, js, "errors for {}", c["input"]);
         assert_eq!(errs.is_empty(), c["result"]["valid"].as_bool().unwrap());
         if !c["normalized"].is_null() {
-            assert_eq!(normalize_config(&c["input"]), c["normalized"], "normalize {}", c["input"]);
+            assert_eq!(
+                normalize_config(&c["input"]),
+                c["normalized"],
+                "normalize {}",
+                c["input"]
+            );
         }
     }
-    assert!(cases.len() >= 18);
+    assert!(cases.len() >= 27);
+}
+
+#[test]
+fn to_core_config_matches_js() {
+    let vec = v(include_str!("vectors/node_config.json"));
+    let core = vec["core"].as_array().unwrap();
+    for c in core {
+        let dir = c["dataDir"].as_str().unwrap();
+        assert_eq!(
+            to_core_config(&normalize_config(&c["input"]), dir),
+            c["core"],
+            "toCoreConfig {} in {dir}",
+            c["input"]
+        );
+    }
+    assert!(core.len() >= 18);
+    // the slots, writers and lessees branches are all exercised
+    assert!(core
+        .iter()
+        .any(|c| c["core"]["compute"]["slots"]["maxSlots"].is_null()
+            && c["core"]["compute"]["slots"].is_object()));
+    assert!(core
+        .iter()
+        .any(|c| c["core"]["compute"]["slots"]["maxSlots"].is_number()));
+    assert!(core
+        .iter()
+        .any(|c| c["core"]["storage"]["writers"].is_array()));
+    assert!(core
+        .iter()
+        .any(|c| c["core"]["network"]["dialTimeoutMs"].is_number()));
 }
 
 fn edit_json(e: &ModuleEdit) -> Value {
@@ -42,20 +82,49 @@ fn module_manifest_and_every_operation_match_js() {
     for op in ops {
         let label = op["label"].as_str().unwrap();
         let got: Result<Value, String> = match label {
-            "list default" => Ok(Value::Array(list_modules(&json!({})).iter().map(ModuleRow::to_json).collect())),
-            "list storage+relay" => Ok(Value::Array(list_modules(&json!({"roles": {"storage": true, "relay": true}})).iter().map(ModuleRow::to_json).collect())),
-            "enable contracts" => enable_module(&json!({}), "contracts", false).map(|e| edit_json(&e)),
-            "enable contracts with required" => enable_module(&json!({}), "contracts", true).map(|e| edit_json(&e)),
+            "list default" => Ok(Value::Array(
+                list_modules(&json!({}))
+                    .iter()
+                    .map(ModuleRow::to_json)
+                    .collect(),
+            )),
+            "list storage+relay" => Ok(Value::Array(
+                list_modules(&json!({"roles": {"storage": true, "relay": true}}))
+                    .iter()
+                    .map(ModuleRow::to_json)
+                    .collect(),
+            )),
+            "enable contracts" => {
+                enable_module(&json!({}), "contracts", false).map(|e| edit_json(&e))
+            }
+            "enable contracts with required" => {
+                enable_module(&json!({}), "contracts", true).map(|e| edit_json(&e))
+            }
             "enable compute" => enable_module(&json!({}), "compute", false).map(|e| edit_json(&e)),
-            "enable compute twice" => enable_module(&json!({"roles": {"compute": true}}), "compute", false).map(|e| edit_json(&e)),
+            "enable compute twice" => {
+                enable_module(&json!({"roles": {"compute": true}}), "compute", false)
+                    .map(|e| edit_json(&e))
+            }
             "enable base" => enable_module(&json!({}), "identity", false).map(|e| edit_json(&e)),
             "enable unknown" => enable_module(&json!({}), "storag", false).map(|e| edit_json(&e)),
-            "disable compute under contracts" => disable_module(&json!({"roles": {"compute": true, "contracts": true}}), "compute").map(|e| edit_json(&e)),
-            "disable contracts" => disable_module(&json!({"roles": {"compute": true, "contracts": true}}), "contracts").map(|e| edit_json(&e)),
+            "disable compute under contracts" => disable_module(
+                &json!({"roles": {"compute": true, "contracts": true}}),
+                "compute",
+            )
+            .map(|e| edit_json(&e)),
+            "disable contracts" => disable_module(
+                &json!({"roles": {"compute": true, "contracts": true}}),
+                "contracts",
+            )
+            .map(|e| edit_json(&e)),
             "disable off module" => disable_module(&json!({}), "lead").map(|e| edit_json(&e)),
             "disable base" => disable_module(&json!({}), "consensus").map(|e| edit_json(&e)),
-            "check contracts alone" => Ok(json!(check_modules(&json!({"roles": {"contracts": true}})))),
-            "check consistent" => Ok(json!(check_modules(&json!({"roles": {"contracts": true, "compute": true}})))),
+            "check contracts alone" => {
+                Ok(json!(check_modules(&json!({"roles": {"contracts": true}}))))
+            }
+            "check consistent" => Ok(json!(check_modules(
+                &json!({"roles": {"contracts": true, "compute": true}})
+            ))),
             other => panic!("vector op {other} has no Rust counterpart"),
         };
         match (&op["error"], got) {

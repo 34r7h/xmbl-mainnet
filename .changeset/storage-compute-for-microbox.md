@@ -27,3 +27,10 @@ that do not fit in memory: chunks are cut (`chunkCDCStream`, the same cuts as `c
 fetched with at most `concurrency` in flight. Measured, 1 GiB through 3 storage peers (k=2 m=1), client and peers in one
 process: put 8.0 s, RSS +55 MB; get 3.7 s, RSS +143 MB; sha256 identical. `putObject` is `putStream` over one Buffer
 (a 256 MB `putObject` held +498 MB).
+
+Rust: the crate `xmbl-storage-compute` ports the same logic and is checked against JS vectors: `ComputeSlots`,
+`host_memory`, `ShardIndex` (writer refs, paged list, capacity) and `PeerBreaker`, `ObjectStore`
+(put/putStream/get/getStream/drop over a `ChunkBackend`, reading objects JS stored and reusing what JS reuses),
+`CdcStream`/`CdcReader` and `choose_preferring`; `xmbl-networking` gains `dial_timeouts`; `xmbl-core` gains
+`to_core_config`. The `/xmbl/shard/1.0.0` and `/xmbl/compute/1.0.0` wire protocols are not in Rust: xmbl-networking
+has no libp2p runtime, so a Rust host reaches peers through the JS node.

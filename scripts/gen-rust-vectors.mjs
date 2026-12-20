@@ -16,10 +16,12 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ReedSolomon } from '../packages/storage-compute/src/reed-solomon.js';
-import { chunkCDC, GEAR, canonicalJSON } from '../packages/storage-compute/src/chunk-store.js';
+import { chunkCDC, chunkCDCStream, GEAR, canonicalJSON, EncryptedChunkStore } from '../packages/storage-compute/src/chunk-store.js';
+import { Identity } from '../packages/identity/src/identity.js';
 import { PlacementService } from '../packages/storage-compute/src/placement.js';
 import { snpReportData, parseSnpReport, snpVerifier, SNP_REPORT_SIZE, keyReleaseBinding, releaseKeyToAttested } from '../packages/identity/src/attestation.js';
 import { validateConfig, normalizeConfig, defaultConfig } from '../packages/core/node-config.js';
+import { toCoreConfig } from '../packages/core/core-config.js';
 import { calculateDigitalRoot, calculateDigitalRootFromHash } from '../packages/cubic-ledger/src/digital-root.js';
 import { micromine, verifyMicromine, oidOf, type6TxBody, type7PointerBody } from '../packages/cubic-ledger/src/micromine.js';
 import { place, placeLevel, normalizeTimestamp, slotOf, merkleRoot, faceRootOf, cubeIdOf, cubeRootOf, memberKey } from '../packages/cubic-ledger/src/deterministic-placement.js';
@@ -27,6 +29,10 @@ import { listModules, enableModule, disableModule, checkModules, XMBL_MODULES } 
 import { candidatePrefix, setHash, decideRound } from '../packages/consensus/src/seal-agreement.js';
 import { SealRoundManager } from '../packages/consensus/src/seal-round.js';
 import { LeaderElection } from '../packages/consensus/src/leader-election.js';
+import { dialTimeouts } from '../packages/networking/src/node.js';
+import { ComputeSlots } from '../packages/storage-compute/src/compute-slots.js';
+import { StorageNode, PeerDownError } from '../packages/storage-compute/src/storage-node.js';
+import { parseVmStat, parseMemAvailable } from '../packages/storage-compute/src/host-memory.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const CHECK = process.argv.includes('--check');
@@ -74,7 +80,20 @@ const put = (crate, name, obj) => {
     { opts: { min: 2048, avg: 8192, max: 32768 }, lens: chunkCDC(buf, { min: 2048, avg: 8192, max: 32768 }).map((c) => c.length) },
     { opts: { min: 64, avg: 256, max: 1024 }, lens: chunkCDC(buf.subarray(0, 65536), { min: 64, avg: 256, max: 1024 }).map((c) => c.length), prefix: 65536 },
   ];
-  put('xmbl-storage-compute', 'cdc', { input: 'stream("cdc", 1 MiB)', gear: [...GEAR], runs });
+  // chunkCDCStream over several fragmentations of the same input: each must cut what chunkCDC cuts
+  const frag = (b, sizes) => { const out = []; for (let o = 0, i = 0; o < b.length; i++) { const n = sizes[i % sizes.length]; out.push(b.subarray(o, o + n)); o += n; } return out; };
+  const rnd = stream('cdc-frag', 4096);
+  const randomSizes = [...rnd].map((x, i) => 1 + x * (1 + (rnd[(i + 1) % rnd.length] % 64)));
+  const streamed = [];
+  for (const [opts, n] of [[{}, 1 << 20], [{ min: 2048, avg: 8192, max: 32768 }, 1 << 20], [{ min: 64, avg: 256, max: 1024 }, 65536]]) {
+    for (const sizes of [[997], [4096], [65539], [300007], [n], [0, 5, 0, 70001], randomSizes]) {
+      const parts = frag(buf.subarray(0, n), sizes.map((x) => x || 0)).filter((p) => p.length || true);
+      const lens = [];
+      for await (const c of chunkCDCStream((async function* () { yield* parts; })(), opts)) lens.push(c.length);
+      streamed.push({ opts, prefix: n, sizes: sizes === randomSizes ? 'random' : sizes, lens });
+    }
+  }
+  put('xmbl-storage-compute', 'cdc', { input: 'stream("cdc", 1 MiB)', gear: [...GEAR], runs, streamed, randomSizes });
 }
 
 // ── storage-compute: chunk crypto (HKDF chunk/index keys, AES-256-GCM blobs, canonical JSON) ──
@@ -118,7 +137,17 @@ const put = (crate, name, obj) => {
     try { picked = PlacementService.choose(cands, n, new Set(used)).map((c) => c.peer); } catch (e) { error = e.message; }
     cases.push({ n, used, picked, error });
   }
-  put('xmbl-storage-compute', 'placement', { cands, cases });
+  // preferred peers (an ordered list, as setPrefer([...]) ranks them) and the spares a failed put moves to
+  const preferred = [];
+  for (const prefer of [[], ['p5'], ['p3', 'p1'], ['p1', 'p2'], ['p9', 'p7', 'p5', 'p3'], ['p6', 'p4', 'p2', 'p1', 'p3', 'p5', 'p7']]) {
+    for (const [n, used] of [[1, []], [2, []], [3, ['a']], [4, []], [7, []], [8, []]]) {
+      const ranked = cands.map((c) => ({ ...c, rank: prefer.indexOf(c.peer) < 0 ? null : prefer.indexOf(c.peer) }));
+      let picked = null, spares = null, error = null;
+      try { const p = PlacementService.choose(ranked, n, new Set(used), { spares: true }); picked = p.map((c) => c.peer); spares = p.spares.map((c) => c.peer); } catch (e) { error = e.message; }
+      preferred.push({ prefer, n, used, picked, spares, error });
+    }
+  }
+  put('xmbl-storage-compute', 'placement', { cands, cases, preferred });
 }
 
 // ── storage-compute: availability probe ──
@@ -126,6 +155,325 @@ const put = (crate, name, obj) => {
   const cases = [['n1', 'shard'], ['', ''], ['nonce', 'x'.repeat(1000)]].map(([n, d]) =>
     ({ nonce: hex(Buffer.from(n)), data: hex(Buffer.from(d)), proof: createHash('sha256').update(Buffer.from(n)).update(Buffer.from(d)).digest('hex') }));
   put('xmbl-storage-compute', 'probe', { cases });
+}
+
+// ── storage-compute: host memory parsers ──
+{
+  const vm = [
+    'Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:                               5120.\nPages active:                           300000.\nPages inactive:                         290000.\nPages speculative:                        8000.\nPages throttled:                             0.\nPages wired down:                       150000.\nPages purgeable:                         51234.\n',
+    'Mach Virtual Memory Statistics: (page size of 4096 bytes)\nPages free:                                  1.\nPages inactive:                              2.\n',
+    'Pages free: 10.\nPages inactive: 20.\nPages purgeable: 30.\nPages speculative: 40.\n',
+    '', 'garbage\nPages free:\n', 'Mach Virtual Memory Statistics: (page size of 0 bytes)\nPages free: 3.\n',
+    '  Pages free: 99.\nPages free: 7.\n',
+  ];
+  const mi = [
+    'MemTotal:       16303428 kB\nMemFree:          512340 kB\nMemAvailable:    9876543 kB\nBuffers:          100 kB\n',
+    'MemTotal: 100 kB\nMemFree: 50 kB\n', 'MemAvailable:0kB\n', '', 'xMemAvailable: 5 kB\nMemAvailable:\t\t77 kB\n', 'MemAvailable: 12 MB\n',
+  ];
+  put('xmbl-storage-compute', 'host_memory', { vmStat: vm.map((text) => ({ text, out: parseVmStat(text) })),
+    memAvailable: mi.map((text) => ({ text, out: parseMemAvailable(text) })) });
+}
+
+// ── storage-compute: compute slots (the lease state machine, scripted clock and host) ──
+{
+  const MB = 1024 * 1024;
+  const realNow = Date.now;
+  const scenarios = [];
+  const run = (name, cfg, host, start, ops) => {
+    let now = start;
+    Date.now = () => now;
+    const h = { ...host };
+    const probe = { totalmem: () => h.total, freemem: () => h.free, cpus: () => h.cpus };
+    const out = { name, cfg, host, start, ops, ctor: null, steps: [] };
+    let cs;
+    try { cs = new ComputeSlots({ ...cfg, host: probe, sweepMs: 0 }); } catch (e) { out.ctor = e.message; Date.now = realNow; scenarios.push(out); return; }
+    const ids = [];
+    const events = [];
+    for (const ev of ['lease', 'renew', 'release', 'expire']) cs.on(ev, (v) => events.push([ev, v]));
+    const scrub = (x) => { let t = JSON.stringify(x); ids.forEach((id, i) => { t = t.split(id).join(`L${i}`); }); return t === undefined ? null : JSON.parse(t); };
+    for (const op of ops) {
+      if (op.at != null) now = op.at;
+      let r, epoch;
+      try {
+        if (op.op === 'cap') r = { ok: cs.capacity() };
+        else if (op.op === 'total') r = { ok: cs.totalSlots() };
+        else if (op.op === 'leases') r = { ok: cs.leases() };
+        else if (op.op === 'host') { Object.assign(h, op.host); r = { ok: null }; }
+        else if (op.op === 'setLessees') { cs.setLessees(op.list); r = { ok: null }; }
+        else if (op.op === 'lease') {
+          const v = cs.lease({ lessee: op.lessee, slots: op.slots, ttlMs: op.ttl, meta: op.meta ?? null });
+          ids.push(v.leaseId); r = { ok: v };
+        } else {
+          const id = typeof op.lease === 'number' ? ids[op.lease] : op.lease;
+          const live = cs._leases.get(id);
+          epoch = op.epoch != null ? op.epoch : (live ? live.epoch : 0) + (op.epochDelta || 0);
+          r = { ok: op.op === 'renew' ? cs.renew(id, epoch, { lessee: op.lessee, ttlMs: op.ttl }) : cs.release(id, epoch, { lessee: op.lessee }) };
+        }
+      } catch (e) { r = { err: e.message, code: e.code ?? null }; }
+      if (epoch !== undefined) r.epoch = epoch;
+      out.steps.push(scrub({ ...r, events: events.splice(0) }));
+    }
+    cs.close();
+    Date.now = realNow;
+    scenarios.push(out);
+  };
+  const G = 1024 * MB;
+  const big = { total: 64 * G, free: 40 * G, cpus: 16 };
+  const T0 = 1_700_000_000_000;
+  run('basics', {}, big, T0, [
+    { op: 'total' }, { op: 'cap' },
+    { op: 'lease', lessee: 'peerA', slots: 2, ttl: 5000, meta: { job: 'vm-1' } },
+    { op: 'lease', lessee: 'peerB', slots: 1.9 },
+    { op: 'cap', at: T0 + 10 }, { op: 'leases' },
+    { op: 'renew', lease: 0, lessee: 'peerA', ttl: 9000, at: T0 + 4000 },
+    { op: 'renew', lease: 0, epochDelta: -1 }, { op: 'renew', lease: 0, lessee: 'peerB' },
+    { op: 'release', lease: 1, lessee: 'peerA' }, { op: 'release', lease: 1 },
+    { op: 'release', lease: 1 }, { op: 'renew', lease: 'nope', epoch: 5 },
+    { op: 'cap', at: T0 + 13000 }, { op: 'leases', at: T0 + 13001 },
+  ]);
+  run('refusals', { lessees: ['a', 'b'], maxSlots: 3 }, big, T0, [
+    { op: 'lease', lessee: null }, { op: 'lease', lessee: 'c' }, { op: 'lease', lessee: 'a', slots: 0 },
+    { op: 'lease', lessee: 'a', slots: 0.5 }, { op: 'lease', lessee: 'a', slots: 'x' }, { op: 'lease', lessee: 'a', slots: -3 },
+    { op: 'lease', lessee: 'a', slots: 4 }, { op: 'lease', lessee: 'a', slots: 3 }, { op: 'lease', lessee: 'b' },
+    { op: 'setLessees', list: null }, { op: 'lease', lessee: 'c' }, { op: 'setLessees', list: ['c'] }, { op: 'lease', lessee: 'a' },
+    { op: 'total' }, { op: 'cap' },
+  ]);
+  run('ttl clamp and epochs', { defaultTtlMs: 1000, maxTtlMs: 5000 }, big, T0, [
+    { op: 'lease', lessee: 'p', ttl: 0 }, { op: 'lease', lessee: 'p', ttl: -50 }, { op: 'lease', lessee: 'p', ttl: 1e9 },
+    { op: 'lease', lessee: 'p', ttl: 'abc' }, { op: 'lease', lessee: 'p', ttl: 0.4 }, { op: 'lease', lessee: 'p', ttl: 2500 },
+    { op: 'lease', lessee: 'p', at: T0 - 100000 }, { op: 'lease', lessee: 'p', at: T0 + 500000 },
+    { op: 'leases', at: T0 + 500000 }, { op: 'renew', lease: 7, epoch: 1 },
+  ]);
+  run('expiry order', {}, big, T0, [
+    { op: 'lease', lessee: 'a', ttl: 300 }, { op: 'lease', lessee: 'b', ttl: 100 }, { op: 'lease', lessee: 'c', ttl: 200 },
+    { op: 'lease', lessee: 'd', ttl: 1000 }, { op: 'cap', at: T0 + 200 }, { op: 'renew', lease: 0, ttl: 50 },
+    { op: 'leases', at: T0 + 250 }, { op: 'renew', lease: 3, at: T0 + 999 }, { op: 'release', lease: 0 }, { op: 'leases', at: T0 + 60999 },
+  ]);
+  run('memory bound', { slotMemMb: 1024, reserveMemMb: 512 }, { total: 8 * G, free: 3 * G + 100, cpus: 8 }, T0, [
+    { op: 'total' }, { op: 'cap' }, { op: 'lease', lessee: 'x', slots: 3 }, { op: 'lease', lessee: 'x', slots: 2 },
+    { op: 'host', host: { free: 600 * MB } }, { op: 'cap' }, { op: 'lease', lessee: 'x' },
+    { op: 'host', host: { free: 7 * G } }, { op: 'cap' }, { op: 'lease', lessee: 'x', slots: 5 }, { op: 'lease', lessee: 'x', slots: 1 },
+    { op: 'host', host: { free: 1.5 * MB + 0.25 } }, { op: 'cap' },
+  ]);
+  run('cpu bound and reserves', { slotMemMb: 512, slotCpus: 1.5, reserveCpus: 1, reserveMemMb: 0, failureDomain: 'rack-2' }, { total: 32 * G, free: 32 * G, cpus: 6 }, T0, [
+    { op: 'total' }, { op: 'cap' }, { op: 'lease', lessee: 'q', slots: 3 }, { op: 'lease', lessee: 'q', slots: 4 },
+  ]);
+  run('tiny host', { slotMemMb: 2048 }, { total: 2 * G, free: 2 * G, cpus: 1 }, T0, [{ op: 'total' }, { op: 'cap' }, { op: 'lease', lessee: 'z' }]);
+  run('fractional shape', { slotMemMb: 1536.5, slotCpus: 0.5, reserveMemMb: 100.25 }, { total: 10 * G + 12345, free: 5 * G + 777, cpus: 3 }, T0, [{ op: 'total' }, { op: 'cap' }]);
+  run('bad shape', { slotMemMb: 0 }, big, T0, []);
+  run('bad cpus', { slotCpus: -1 }, big, T0, []);
+  put('xmbl-storage-compute', 'compute_slots', { scenarios });
+}
+
+// ── storage-compute: shard index (writer refs, capacity, listing, writer allowlist) and the peer breaker ──
+{
+  const realNow = Date.now;
+  const scenarios = [];
+  const shardOf = (o) => ({ index: o.index, data: stream(o.data, o.size) });
+  const run = async (name, opts, ops) => {
+    // an unopenable path: the node runs on its in-memory Map, never on disk
+    const node = new StorageNode({ volatile: true, dbPath: '/dev/null/xmbl-vectors', ...opts });
+    await node.ready();
+    if (!(node.db instanceof Map)) throw new Error('vector StorageNode must be in-memory');
+    const steps = [];
+    for (const op of ops) {
+      let r;
+      try {
+        if (op.op === 'store') {
+          const sh = shardOf(op);
+          const o = {};
+          if ('writer' in op) o.writer = op.writer;
+          if ('ref' in op) o.ref = op.ref;
+          r = { ok: await node.storeShard(sh, null, o) };
+        } else if (op.op === 'unref') {
+          const o = {};
+          if ('writer' in op) o.writer = op.writer;
+          if ('ref' in op) o.ref = op.ref;
+          r = { ok: await node.unrefLocal(op.id, o) };
+        } else if (op.op === 'list') {
+          const o = {};
+          for (const k of ['writer', 'ref', 'after', 'limit']) if (k in op) o[k] = op[k];
+          r = { ok: node.listLocal(o) };
+        } else if (op.op === 'assertWriter') { node._assertWriter(op.peer); r = { ok: null }; }
+        else if (op.op === 'setWriters') { node.setWriters(op.list); r = { ok: null }; }
+        else if (op.op === 'legacy') {
+          // a shard persisted before refs existed: meta without refs
+          const sh = shardOf(op);
+          const id = node._hashShard(sh);
+          node.shards.set(id, { index: sh.index, shardId: id, size: sh.data.length });
+          node.db.set(`shard:${id}`, sh.data);
+          node.used += sh.data.length;
+          r = { ok: id };
+        }
+      } catch (e) { r = { err: e.message }; }
+      steps.push({ ...r, used: node.used, held: node.shards.size });
+    }
+    scenarios.push({ name, opts, ops, steps });
+  };
+  const id = (index, data, size) => createHash('sha256').update(String(index)).update(stream(data, size)).digest('hex');
+  const A = id(0, 'a', 100), B = id(1, 'b', 200), C = id(2, 'c', 300);
+  await run('refs', { capacity: 1000, acceptPeerPuts: true }, [
+    { op: 'store', index: 0, data: 'a', size: 100 },
+    { op: 'store', index: 0, data: 'a', size: 100 },
+    { op: 'store', index: 0, data: 'a', size: 100, writer: 'peerA', ref: 'gen1' },
+    { op: 'store', index: 0, data: 'a', size: 100, writer: 'peerA', ref: 'gen2' },
+    { op: 'store', index: 0, data: 'a', size: 100, writer: 'peerA', ref: 'gen1' },
+    { op: 'store', index: 0, data: 'a', size: 100, writer: '10', ref: null },
+    { op: 'store', index: 0, data: 'a', size: 100, writer: '7', ref: 'x' },
+    { op: 'store', index: 1, data: 'b', size: 200, writer: 'peerB', ref: 'gen1' },
+    { op: 'store', index: 2, data: 'c', size: 300, writer: 'peerA', ref: 'gen2' },
+    { op: 'list' }, { op: 'list', writer: null }, { op: 'list', writer: 'peerA' }, { op: 'list', writer: 'peerA', ref: 'gen1' },
+    { op: 'list', writer: 'peerA', ref: 'nope' }, { op: 'list', writer: null, ref: 'gen1' }, { op: 'list', writer: '7' },
+    { op: 'store', index: 3, data: 'd', size: 500 },
+    { op: 'store', index: 3, data: 'd', size: 400 },
+    { op: 'unref', id: A, writer: 'peerZ' }, { op: 'unref', id: A, writer: 'peerA', ref: 'gen1' },
+    { op: 'unref', id: A, writer: 'peerA', ref: 'nope' }, { op: 'unref', id: A, writer: 'peerA' },
+    { op: 'unref', id: A }, { op: 'unref', id: A, writer: '10', ref: '' }, { op: 'list', writer: null },
+    { op: 'unref', id: A, writer: '7', ref: 'x' }, { op: 'unref', id: A, writer: '7', ref: 'x' },
+    { op: 'unref', id: B, writer: 'peerB', ref: null }, { op: 'unref', id: 'f'.repeat(64) },
+    { op: 'store', index: 0, data: 'a', size: 100, writer: 'peerQ', ref: 'r' }, { op: 'list', writer: null },
+  ]);
+  await run('legacy', { capacity: 5000 }, [
+    { op: 'legacy', index: 9, data: 'old', size: 50 }, { op: 'list', writer: null }, { op: 'list' },
+    { op: 'unref', id: id(9, 'old', 50), writer: 'anyone' },
+    { op: 'legacy', index: 9, data: 'old', size: 50 }, { op: 'store', index: 9, data: 'old', size: 50, writer: 'p', ref: 'g' },
+    { op: 'list', writer: null }, { op: 'unref', id: id(9, 'old', 50), writer: 'q' }, { op: 'unref', id: id(9, 'old', 50), writer: 'p', ref: 'g' },
+  ]);
+  const many = [];
+  for (let i = 0; i < 12; i++) many.push({ op: 'store', index: i, data: `m${i}`, size: 10, writer: i % 3 ? 'w' : 'v', ref: i % 2 ? 'odd' : 'even' });
+  await run('paging', { capacity: 100000 }, [...many,
+    { op: 'list', writer: null, limit: 5 }, { op: 'list', writer: 'w', limit: 3 }, { op: 'list', writer: 'w', limit: 2.5 },
+    { op: 'list', writer: null, limit: 0 }, { op: 'list', writer: null, limit: -4 }, { op: 'list', writer: null, limit: 0.3 },
+    { op: 'list', writer: null, limit: 'x' }, { op: 'list', writer: null, limit: '4' }, { op: 'list', writer: null, limit: 9999 },
+    { op: 'list', writer: 'w', ref: 'odd', limit: 2 }, { op: 'list', writer: null, after: '' }, { op: 'list', writer: null, after: '8', limit: 4 },
+    { op: 'list', writer: null, after: 'ffff' }, { op: 'list', writer: 'v', after: '0', limit: 1 },
+  ]);
+  await run('writers', { acceptPeerPuts: true, writers: ['a', 'b'] }, [
+    { op: 'assertWriter', peer: 'a' }, { op: 'assertWriter', peer: 'c' }, { op: 'setWriters', list: null }, { op: 'assertWriter', peer: 'c' },
+    { op: 'setWriters', list: ['c'] }, { op: 'assertWriter', peer: 'a' }, { op: 'assertWriter', peer: 'c' },
+  ]);
+  await run('closed', {}, [{ op: 'assertWriter', peer: 'a' }]);
+  await run('closed with list', { acceptPeerPuts: false, writers: ['a'] }, [{ op: 'assertWriter', peer: 'a' }]);
+  void [B, C];
+
+  // breaker: drive _shardCall with a network whose dials fail, under a scripted clock
+  let now = 1_700_000_000_000;
+  Date.now = () => now;
+  const xn = { openStream: async (_peer, _proto, { signal }) => { if (signal.aborted) throw signal.reason; throw new Error('dial refused'); } };
+  const node = new StorageNode({ volatile: true, dbPath: '/dev/null/xmbl-vectors', xn, downForMs: 2500 });
+  await node.ready();
+  const bops = [
+    { op: 'call', peer: 'p1' }, { op: 'call', peer: 'p1', at: now + 1 }, { op: 'down', peer: 'p1' }, { op: 'downs' },
+    { op: 'call', peer: 'p2', at: now + 100 }, { op: 'downs' }, { op: 'call', peer: 'p1', at: now + 2500 },
+    { op: 'down', peer: 'p1' }, { op: 'downs' }, { op: 'call', peer: 'p1' }, { op: 'downs' }, { op: 'up', peer: 'p2' }, { op: 'downs' },
+    { op: 'abort', peer: 'p3' }, { op: 'down', peer: 'p3' }, { op: 'call', peer: 'p3', at: 253402300799000 - 1000 },
+    { op: 'call', peer: 'p3' }, { op: 'downs', at: 253402300799000 + 10 },
+  ];
+  const T = now;
+  const bsteps = [];
+  for (const op of bops) {
+    if (op.at != null) now = op.at;
+    let r;
+    try {
+      if (op.op === 'call') await node._shardCall(op.peer, { op: 'has', shardId: 'x' }, null, { timeoutMs: 1000 });
+      else if (op.op === 'abort') { const ac = new AbortController(); ac.abort(new Error('caller gave up')); await node._shardCall(op.peer, { op: 'has' }, null, { signal: ac.signal, timeoutMs: 1000 }); }
+      if (op.op === 'down') r = { ok: node.peerDown(op.peer) };
+      else if (op.op === 'downs') r = { ok: node.downPeers() };
+      else if (op.op === 'up') { node.markPeerUp(op.peer); r = { ok: null }; }
+      else r = { ok: null };
+    } catch (e) { r = { err: e.message, code: e.code ?? null, peerDown: e instanceof PeerDownError, until: e.until ?? null }; }
+    bsteps.push({ now, ...r });
+  }
+  Date.now = realNow;
+  const iso = [0, 1, 999, 86399999, 951782400000, 1709164800123, 4102444800000, 253402300799999, 253402300800000, 8.64e15].map((ms) => ({ ms, iso: new Date(ms).toISOString() }));
+  put('xmbl-storage-compute', 'shard_index', { scenarios, breaker: { start: T, downForMs: 2500, ops: bops, steps: bsteps }, iso });
+}
+
+// ── storage-compute: encrypted object store (put/get, streamed put, base reuse, placements, refusals) ──
+{
+  const pk = Buffer.from('xmbl test owner public key').toString('base64');
+  const sigOf = (bytes) => createHash('sha256').update('sig|').update(bytes).digest('hex');
+  const signer = { publicKey: pk, sign: (b) => sigOf(b), verify: (b, sig) => sig === sigOf(b) };
+  const blobs = new Map();
+  const puts = [];
+  const backend = {
+    put: async (id, bytes, opts) => { blobs.set(id, Buffer.from(bytes)); puts.push([id, opts?.ref ?? null]); return { at: `node-${id.slice(0, 6)}` }; },
+    get: async (id) => blobs.get(id) || null,
+  };
+  const cdc = { min: 64, avg: 256, max: 1024 };
+  const store = new EncryptedChunkStore({ backend, signer, cdc, concurrency: 3 });
+  const v1 = Buffer.concat([stream('object v1', 9000), stream('object v1', 2000)]); // a repeat inside the object
+  const v2 = Buffer.concat([v1.subarray(0, 4000), Buffer.from('an edit in the middle'), v1.subarray(4100), stream('appended', 700)]);
+  const jsonOf = (o) => ({ manifest: o.manifest, signature: o.signature, publicKey: o.publicKey, objectKey: o.objectKey.toString('base64'), placements: o.placements, stats: o.stats });
+  const pieces = async function* (buf, cuts) { let at = 0; for (const c of cuts) { yield buf.subarray(at, c); at = c; } yield buf.subarray(at); };
+  const o1 = await store.putStream(pieces(v1, [1, 700, 701, 5000]));
+  const puts1 = puts.splice(0);
+  const o2 = await store.putObject(v2, { base: o1, ref: 'gen2' });
+  const puts2 = puts.splice(0);
+  const empty = await store.putObject(Buffer.alloc(0));
+  puts.splice(0);
+  const back1 = (await store.getObject(o1)).equals(v1), back2 = (await store.getObject(o2)).equals(v2);
+  if (!back1 || !back2) throw new Error('object store vectors: JS round trip failed');
+  const errs = {};
+  const tryGet = async (name, obj) => { try { await store.getObject(obj); errs[name] = null; } catch (e) { errs[name] = e.message; } };
+  await tryGet('badSignature', { ...o1, signature: 'f'.repeat(64) });
+  await tryGet('otherOwner', { ...o1, manifest: { ...o1.manifest, owner: 'xmb' + '0'.repeat(40) } });
+  await tryGet('shortKey', { ...o1, objectKey: o1.objectKey.subarray(0, 31) });
+  const c0 = o1.manifest.chunks[0].id;
+  const saved = blobs.get(c0);
+  blobs.set(c0, Buffer.concat([saved, Buffer.from([0])]));
+  await tryGet('corruptChunk', o1);
+  blobs.delete(c0);
+  await tryGet('missingChunk', o1);
+  blobs.set(c0, saved);
+  try { await store.putObject(v1, { base: { ...o1, objectKey: Buffer.alloc(16) } }); errs.badBase = null; } catch (e) { errs.badBase = e.message; }
+  const owners = ['', 'AAAA', 'AQID', 'AQI', 'AQ==', 'a-b_c', ' A Q I D ', pk, 'zz=zz', '!!!!'].map((k) => {
+    let owner = null; try { owner = Identity.deriveAddress(k); } catch { owner = null; }
+    return { key: k, owner, bytes: hex(Buffer.from(k, 'base64')) };
+  });
+  const fresh = { cdc, v1: { label: 'object v1' }, v2edit: 'an edit in the middle', appended: 'appended',
+    o1: jsonOf(o1), o2: jsonOf(o2), empty: jsonOf(empty), puts1, puts2,
+    blobs: Object.fromEntries([...blobs].map(([k, b]) => [k, b.toString('base64')])), errs, owners };
+  // Object keys, ids and nonces come from randomBytes, so a fresh run never matches the committed bytes. The committed
+  // file is checked by meaning instead: JS must still read its objects back, and every deterministic field must match.
+  // It is rewritten only when absent, when it no longer checks out, or with --objects.
+  const objFile = join(ROOT, 'crates', 'xmbl-storage-compute', 'tests', 'vectors', 'object_store.json');
+  const holds = async () => {
+    if (!existsSync(objFile)) return false;
+    const cur = JSON.parse(readFileSync(objFile, 'utf8'));
+    const cb = new Map(Object.entries(cur.blobs).map(([k, b]) => [k, Buffer.from(b, 'base64')]));
+    const ro = new EncryptedChunkStore({ backend: { put: async () => { throw new Error('read only'); }, get: async (id) => cb.get(id) || null }, signer, cdc });
+    const obj = (j) => ({ ...j, objectKey: Buffer.from(j.objectKey, 'base64') });
+    try {
+      if (!(await ro.getObject(obj(cur.o1))).equals(v1) || !(await ro.getObject(obj(cur.o2))).equals(v2)) return false;
+      if ((await ro.getObject(obj(cur.empty))).length !== 0) return false;
+    } catch (e) { if (process.env.VEC_DEBUG) console.log('read failed', e.message); return false; }
+    const shape = (v) => JSON.stringify({ cdc: v.cdc, v1: v.v1, v2edit: v.v2edit, appended: v.appended, errs: Object.fromEntries(Object.entries(v.errs).map(([k, m]) => [k, m && m.replace(/[0-9a-f]{64}/g, '<id>')])), owners: v.owners,
+      stats: [v.o1.stats, v.o2.stats, v.empty.stats], puts: [v.puts1.length, v.puts2.length, v.puts2.filter((p) => p[1] === 'gen2').length],
+      chunks: [v.o1.manifest.chunks.length, v.o2.manifest.chunks.length], blobs: Object.keys(v.blobs).length });
+    if (process.env.VEC_DEBUG) console.log(shape(cur), '\n', shape(fresh));
+    return shape(cur) === shape(fresh);
+  };
+  const ok = await holds();
+  if (CHECK) {
+    if (ok) console.log('same  xmbl-storage-compute/object_store.json (by meaning: its keys are random)');
+    else { drift++; console.log('DRIFT xmbl-storage-compute/object_store.json'); }
+  } else if (ok && !process.argv.includes('--objects')) console.log('kept  xmbl-storage-compute/object_store.json (still reads back in JS)');
+  else put('xmbl-storage-compute', 'object_store', fresh);
+}
+
+// ── networking: dial budgets ──
+{
+  const opts = [{}, { dialTimeoutMs: 30000 }, { dialTimeoutMs: '45000' }, { dialTimeoutMs: 1500.9 }, { dialTimeoutMs: 0 },
+    { dialTimeoutMs: -5 }, { dialTimeoutMs: 'x' }, { dialTimeoutMs: null }, { dialTimeoutMs: true }, { addressDialTimeoutMs: 8000 },
+    { dialTimeoutMs: 5000, addressDialTimeoutMs: 8000 }, { dialTimeoutMs: 9000, addressDialTimeoutMs: 3000 }, { dialTimeoutMs: ' 0x10 ' },
+    { dialTimeoutMs: '1e4' }, { dialTimeoutMs: '' }, { dialTimeoutMs: [7000] }, { dialTimeoutMs: 'Infinity' }, { dialTimeoutMs: 1e300 }];
+  const envs = [{}, { XMBL_DIAL_TIMEOUT_MS: '20000' }, { XMBL_ADDRESS_DIAL_TIMEOUT_MS: '25000' },
+    { XMBL_DIAL_TIMEOUT_MS: '12000', XMBL_ADDRESS_DIAL_TIMEOUT_MS: '4000' }, { XMBL_DIAL_TIMEOUT_MS: 'nope', XMBL_ADDRESS_DIAL_TIMEOUT_MS: '0' },
+    { XMBL_DIAL_TIMEOUT_MS: '  700.7 ' }];
+  const cases = [];
+  for (const options of opts) for (const env of envs) cases.push({ options, env, out: dialTimeouts(options, env) });
+  put('xmbl-networking', 'dial', { cases });
 }
 
 // ── core: node config + modules ──
@@ -137,9 +485,22 @@ const put = (crate, name, obj) => {
     { ...good, resource_caps: { disk_mb: Infinity === 1 ? 0 : 'x' } }, { ...good, listen_addrs: ['/ip4/0.0.0.0/tcp/1', 3] },
     { ...good, roles: [] }, { ...good, failure_domain: 'rack-a1' }, { ...good, failure_domain: 7 }, null, [], 'str',
     { ...good, roles: { contracts: true, compute: true }, resource_caps: { compute_mem_mb: 64 } },
+    { ...good, storage_writers: ['12D3KooWa', '12D3KooWb'], compute_lessees: ['12D3KooWc'], dial_timeout_ms: 30000 },
+    { ...good, storage_writers: 'p1' }, { ...good, compute_lessees: [1] }, { ...good, dial_timeout_ms: '5s' },
+    { ...good, compute_slots: { slot_mem_mb: 2048, slot_cpus: 2 } }, { ...good, compute_slots: { slot_mem_mb: -1 } },
+    { ...good, compute_slots: { slot_mb: 1 } }, { ...good, compute_slots: 'big' },
+    { ...good, failure_domain: 'rack-b', roles: { storage: true, compute: true }, resource_caps: { disk_mb: 4096 },
+      compute_slots: { slot_mem_mb: 1024, slot_cpus: 1, reserve_mem_mb: 512, max_slots: 6, max_ttl_ms: 120000 } },
   ];
   const cases = inputs.map((c) => ({ input: c, result: validateConfig(c), normalized: c && typeof c === 'object' && !Array.isArray(c) ? normalizeConfig(c) : null }));
-  put('xmbl-core', 'node_config', { default: defaultConfig(), cases });
+  // toCoreConfig over every config that validates, as JSON carries it (Infinity -> null, undefined dropped)
+  const core = [];
+  for (const dir of ['./xmbl-data', '/var/lib/xmbl/', 'data', '../srv//x/./y/..', '/']) {
+    for (const c of inputs) if (c && typeof c === 'object' && !Array.isArray(c) && validateConfig(c).valid) {
+      core.push({ input: c, dataDir: dir, core: JSON.parse(JSON.stringify(toCoreConfig(normalizeConfig(c), dir))) });
+    }
+  }
+  put('xmbl-core', 'node_config', { default: defaultConfig(), cases, core });
 
   const mods = { manifest: XMBL_MODULES.map((m) => ({ name: m.name, kind: m.kind, pkg: m.pkg, role: m.role || null, requires: m.requires || [], summary: m.summary })), ops: [] };
   const op = (label, f) => { try { mods.ops.push({ label, ok: f() }); } catch (e) { mods.ops.push({ label, error: e.message }); } };

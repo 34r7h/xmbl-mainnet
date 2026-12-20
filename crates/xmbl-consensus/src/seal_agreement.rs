@@ -11,7 +11,12 @@ use sha2::{Digest, Sha256};
 /// The bounded, stable candidate: the lowest `chunk_size * max(1, max_chunks)` items by key, key-sorted,
 /// whole chunks only. Equal keys keep their input order (stable sort, as in the JS). Empty when fewer than
 /// `chunk_size` items exist.
-pub fn candidate_prefix<T: Clone>(items: &[T], key: impl Fn(&T) -> String, chunk_size: usize, max_chunks: usize) -> Vec<T> {
+pub fn candidate_prefix<T: Clone>(
+    items: &[T],
+    key: impl Fn(&T) -> String,
+    chunk_size: usize,
+    max_chunks: usize,
+) -> Vec<T> {
     if chunk_size == 0 {
         return Vec::new();
     }
@@ -19,7 +24,11 @@ pub fn candidate_prefix<T: Clone>(items: &[T], key: impl Fn(&T) -> String, chunk
     keyed.sort_by(|a, b| a.0.cmp(&b.0));
     let complete = keyed.len() / chunk_size;
     let take = complete.min(max_chunks.max(1)) * chunk_size;
-    keyed.into_iter().take(take).map(|(_, it)| it.clone()).collect()
+    keyed
+        .into_iter()
+        .take(take)
+        .map(|(_, it)| it.clone())
+        .collect()
 }
 
 /// The agreement digest: sha256 hex of the sorted keys joined by `|`. Order-free.
@@ -51,7 +60,10 @@ pub enum Decision {
     /// A quorum (including me) proposed my set: seal it.
     Seal { set_hash: String },
     /// A quorum proposed a different set: adopt it from its member ids (stall until all member data is held).
-    Adopt { set_hash: String, member_ids: Option<Vec<String>> },
+    Adopt {
+        set_hash: String,
+        member_ids: Option<Vec<String>>,
+    },
     /// No set reached quorum: retain everything and retry. Never seal a set that was not agreed.
     Stall,
 }
@@ -81,13 +93,23 @@ pub fn decide_round(mine: Option<&Proposal>, peers: &[Proposal], quorum: usize) 
             win_count = *c;
         }
     }
-    let Some(win) = win else { return Decision::Stall };
+    let Some(win) = win else {
+        return Decision::Stall;
+    };
     if win_count < quorum {
         return Decision::Stall;
     }
     if mine.and_then(|m| m.hash()) == Some(win) {
-        return Decision::Seal { set_hash: win.to_string() };
+        return Decision::Seal {
+            set_hash: win.to_string(),
+        };
     }
-    let member_ids = proposals.iter().find(|p| p.hash() == Some(win)).and_then(|p| p.member_ids.clone());
-    Decision::Adopt { set_hash: win.to_string(), member_ids }
+    let member_ids = proposals
+        .iter()
+        .find(|p| p.hash() == Some(win))
+        .and_then(|p| p.member_ids.clone());
+    Decision::Adopt {
+        set_hash: win.to_string(),
+        member_ids,
+    }
 }
