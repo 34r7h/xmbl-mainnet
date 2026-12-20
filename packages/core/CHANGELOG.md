@@ -1,5 +1,24 @@
 # @xmbl/core
 
+## 0.1.32
+
+### Patch Changes
+
+- cf5c4ec: Node config gains `storage_writers`, `dial_timeout_ms`, `compute_slots` {slot_mem_mb, slot_cpus, reserve_mem_mb,
+  reserve_cpus, max_slots, max_ttl_ms} and `compute_lessees`. With the compute role and `slot_mem_mb > 0` the node serves
+  `/xmbl/compute/1.0.0`. The control socket's `xsc` op reports storage writers, down peers and ops served plus compute
+  slot capacity and leases; new op `compute_capacity`.
+- Updated dependencies [cf5c4ec]
+- Updated dependencies [cf5c4ec]
+  - @xmbl/networking@0.1.32
+  - @xmbl/storage-compute@0.1.32
+  - @xmbl/consensus@0.1.32
+  - @xmbl/contracts@0.1.32
+  - @xmbl/cubic-ledger@0.1.32
+  - @xmbl/identity@0.1.32
+  - @xmbl/state-machine@0.1.32
+  - @xmbl/zero-knowledge@0.1.32
+
 ## 0.1.31
 
 ### Patch Changes
