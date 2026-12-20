@@ -209,3 +209,100 @@ fn rust_opens_the_js_keystore() {
     assert!(js.verify(probe.as_bytes(), &sig, &rec.public_key));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `signTransaction` / `verifyTransaction` across the two nodes, over every wire text in the signing-message
+/// vectors: the same key signs the same tx to the same message in both, each verifies the other's, and the
+/// refusals (changed field, other key, wrong `from`, empty `sig`) and the acceptances JS makes (unpadded base64
+/// `sig`, a `publicKey` field, `sig` moved) agree.
+#[test]
+fn transactions_cross_sign_and_verify() {
+    use xmbl_identity::jsjson::{parse, stringify};
+    use xmbl_identity::tx::{sign_transaction, signing_message, verify_transaction};
+    let Some(mut js) = Js::start() else { return };
+    let k = js.call(json!({"op": "keygen"}));
+    let (jpk, jsk) = (
+        k["publicKey"].as_str().unwrap().to_string(),
+        k["privateKey"].as_str().unwrap().to_string(),
+    );
+    let (rpk, rsk) = mayo::keypair().unwrap();
+    let (rpk, rsk) = (b64(&rpk), b64(&rsk));
+    let v: Value = serde_json::from_str(include_str!("vectors/signing_message.json")).unwrap();
+    let mut verified = 0;
+    for c in v["cases"].as_array().unwrap() {
+        let input = c["input"].as_str().unwrap();
+        let tx = parse(input).unwrap();
+        // JS signs, Rust verifies.
+        let js_signed = js.call(json!({"op": "sign_tx", "tx": input, "pk": jpk, "sk": jsk}));
+        let js_text = js_signed["tx"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{input}: {js_signed}"));
+        let js_tx = parse(js_text).unwrap();
+        assert!(verify_transaction(&js_tx, &jpk, None), "{input}");
+        assert!(!verify_transaction(&js_tx, &rpk, None), "{input}");
+        // Rust signs with the same key: the same message as JS's (signatures are salted, messages are not).
+        let r_tx = sign_transaction(&tx, &jpk, &jsk).unwrap();
+        assert_eq!(
+            signing_message(&r_tx).unwrap(),
+            signing_message(&js_tx).unwrap(),
+            "{input}"
+        );
+        assert_eq!(stringify(&r_tx).len(), js_text.len(), "{input}");
+        // Rust signs with its own key, JS verifies.
+        let r_text = stringify(&sign_transaction(&tx, &rpk, &rsk).unwrap());
+        let ok = |js: &mut Js, t: &str, pk: &str| {
+            js.call(json!({"op": "verify_tx", "tx": t, "pk": pk}))["valid"] == json!(true)
+        };
+        assert!(ok(&mut js, &r_text, &rpk), "{input}");
+        assert!(!ok(&mut js, &r_text, &jpk), "{input}");
+        // Mutations judged the same on both sides.
+        let mut cases: Vec<(String, bool, Value)> = Vec::new();
+        let mut m = js_tx.clone();
+        m["extra"] = json!(1);
+        cases.push(("added field".into(), false, m));
+        let mut m = js_tx.clone();
+        m["from"] = json!(address_of(&rpk).unwrap().0);
+        cases.push(("other from".into(), false, m));
+        let mut m = js_tx.clone();
+        m["sig"] = json!("");
+        cases.push(("empty sig".into(), false, m));
+        let mut m = js_tx.clone();
+        m["sig"] = json!(m["sig"].as_str().unwrap().trim_end_matches('='));
+        cases.push(("unpadded sig".into(), true, m));
+        let mut m = js_tx.clone();
+        m["publicKey"] = json!(jpk);
+        cases.push(("publicKey field".into(), true, m));
+        let mut o = serde_json::Map::new();
+        o.insert("sig".into(), js_tx["sig"].clone());
+        for (k, x) in js_tx.as_object().unwrap() {
+            if k != "sig" {
+                o.insert(k.clone(), x.clone());
+            }
+        }
+        cases.push(("sig first".into(), true, Value::Object(o)));
+        for (what, expected, m) in cases {
+            let t = stringify(&m);
+            assert_eq!(
+                verify_transaction(&m, &jpk, None),
+                expected,
+                "rust, {input}: {what}"
+            );
+            assert_eq!(ok(&mut js, &t, &jpk), expected, "js, {input}: {what}");
+        }
+        verified += 1;
+    }
+    assert_eq!(verified, v["cases"].as_array().unwrap().len());
+    // Key order is signed: a body with its keys reordered does not verify on either side.
+    let t = js.call(json!({"op": "sign_tx", "tx": r#"{"type":1,"to":"xmbabc","amount":5}"#, "pk": jpk, "sk": jsk}));
+    let signed = parse(t["tx"].as_str().unwrap()).unwrap();
+    let o = signed.as_object().unwrap();
+    let mut re = serde_json::Map::new();
+    for k in ["amount", "to", "type", "from", "sig"] {
+        re.insert(k.into(), o[k].clone());
+    }
+    let re = Value::Object(re);
+    assert!(!verify_transaction(&re, &jpk, None));
+    assert!(
+        js.call(json!({"op": "verify_tx", "tx": stringify(&re), "pk": jpk}))["valid"]
+            == json!(false)
+    );
+}

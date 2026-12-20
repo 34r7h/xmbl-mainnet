@@ -1,0 +1,138 @@
+{
+ "cases": [
+  {
+   "input": "{}",
+   "message": "{}"
+  },
+  {
+   "input": "{\"type\":\"anchor\",\"to\":\"xmb0000000000000000000000000000000000000000\",\"amount\":1,\"ts\":7}",
+   "message": "{\"type\":\"anchor\",\"to\":\"xmb0000000000000000000000000000000000000000\",\"amount\":1,\"ts\":7}"
+  },
+  {
+   "input": "{\"sig\":\"AAAA\",\"type\":1,\"publicKey\":\"BBBB\",\"to\":\"xmbabc\",\"amount\":5}",
+   "message": "{\"type\":1,\"to\":\"xmbabc\",\"amount\":5}"
+  },
+  {
+   "input": "{\"type\":1,\"sig\":\"AAAA\",\"to\":\"xmbabc\",\"publicKey\":\"BBBB\"}",
+   "message": "{\"type\":1,\"to\":\"xmbabc\"}"
+  },
+  {
+   "input": "{\"type\":1,\"to\":\"xmbabc\",\"publicKey\":\"BBBB\",\"sig\":\"AAAA\"}",
+   "message": "{\"type\":1,\"to\":\"xmbabc\"}"
+  },
+  {
+   "input": "{\"type\":1,\"meta\":{\"sig\":\"nested\",\"publicKey\":\"nested\"},\"list\":[{\"sig\":1}]}",
+   "message": "{\"type\":1,\"meta\":{\"sig\":\"nested\",\"publicKey\":\"nested\"},\"list\":[{\"sig\":1}]}"
+  },
+  {
+   "input": "{\"b\":1,\"a\":2,\"1\":3,\"0\":4,\"10\":5,\"2\":6}",
+   "message": "{\"0\":4,\"1\":3,\"2\":6,\"10\":5,\"b\":1,\"a\":2}"
+  },
+  {
+   "input": "{\"01\":1,\"-1\":2,\"1.5\":3,\"4294967295\":4,\"4294967294\":5,\"00\":6,\"0\":7,\" 1\":8}",
+   "message": "{\"0\":7,\"4294967294\":5,\"01\":1,\"-1\":2,\"1.5\":3,\"4294967295\":4,\"00\":6,\" 1\":8}"
+  },
+  {
+   "input": "{\"a\":1,\"b\":2,\"a\":3}",
+   "message": "{\"a\":3,\"b\":2}"
+  },
+  {
+   "input": "{\"__proto__\":{\"x\":1},\"constructor\":2,\"toString\":3}",
+   "message": "{\"__proto__\":{\"x\":1},\"constructor\":2,\"toString\":3}"
+  },
+  {
+   "input": "{\"n\":[0,-0,1.0,1e0,1E2,-2.5,0.1,0.30000000000000004,1e21,1e20,123e18,1e-6,1e-7,1.5e-7,5e-324,1.7976931348623157e308]}",
+   "message": "{\"n\":[0,0,1,1,100,-2.5,0.1,0.30000000000000004,1e+21,100000000000000000000,123000000000000000000,0.000001,1e-7,1.5e-7,5e-324,1.7976931348623157e+308]}"
+  },
+  {
+   "input": "{\"big\":9007199254740993,\"bigger\":12345678901234567890,\"neg\":-9007199254740993,\"huge\":123456789012345678901234567890}",
+   "message": "{\"big\":9007199254740992,\"bigger\":12345678901234567000,\"neg\":-9007199254740992,\"huge\":1.2345678901234568e+29}"
+  },
+  {
+   "input": "{\"f\":[2.2250738585072014e-308,4.9406564584124654e-324,0.1e1,100e-2,3.14159265358979323846264338327950288]}",
+   "message": "{\"f\":[2.2250738585072014e-308,5e-324,1,1,3.141592653589793]}"
+  },
+  {
+   "input": "{\"s\":\"quote\\\" back\\\\ slash/ \\b\\f\\n\\r\\t \\u0000\\u0001\\u001f \\u007f \\u2028\\u2029 \\u00e9 é ✓ 😀 \\ud83d\\ude00\"}",
+   "message": "{\"s\":\"quote\\\" back\\\\ slash/ \\b\\f\\n\\r\\t \\u0000\\u0001\\u001f     é é ✓ 😀 😀\"}"
+  },
+  {
+   "input": "{\"e\":\"\",\"t\":true,\"f\":false,\"z\":null,\"arr\":[],\"obj\":{}}",
+   "message": "{\"e\":\"\",\"t\":true,\"f\":false,\"z\":null,\"arr\":[],\"obj\":{}}"
+  },
+  {
+   "input": "{ \"spaced\" : [ 1 , 2 ] ,\n\t\"x\" : { \"y\" : null } }",
+   "message": "{\"spaced\":[1,2],\"x\":{\"y\":null}}"
+  },
+  {
+   "input": "{\"o\":{\"z\":1,\"9\":2,\"y\":{\"3\":0,\"b\":0,\"1\":0}}}",
+   "message": "{\"o\":{\"9\":2,\"z\":1,\"y\":{\"1\":0,\"3\":0,\"b\":0}}}"
+  },
+  {
+   "input": "{\"chain\":\"xmbl\",\"from\":[\"alice\"],\"to\":[\"bob\"],\"asset\":\"USDC\",\"amount\":\"1.50\",\"seq\":0,\"prev\":\"\",\"unspent\":\"1.50\"}",
+   "message": "{\"chain\":\"xmbl\",\"from\":[\"alice\"],\"to\":[\"bob\"],\"asset\":\"USDC\",\"amount\":\"1.50\",\"seq\":0,\"prev\":\"\",\"unspent\":\"1.50\"}"
+  },
+  {
+   "input": "{\"from\":[\"06aa\"],\"to\":[\"06bb\"],\"how\":\"spend\"}",
+   "message": "{\"from\":[\"06aa\"],\"to\":[\"06bb\"],\"how\":\"spend\"}"
+  },
+  {
+   "input": "{\"type\":0,\"from\":\"xmb07179c81b266cb2228ba40b049f94ef6cea9174f\",\"to\":\"xmbd7b62af037ea6b6a78c74464125719873456fcb0\",\"amount\":0,\"fee\":\"0.001\",\"nonce\":0,\"timestamp\":1765000000000,\"data\":{\"k\":\"cb\"}}",
+   "message": "{\"type\":0,\"from\":\"xmb07179c81b266cb2228ba40b049f94ef6cea9174f\",\"to\":\"xmbd7b62af037ea6b6a78c74464125719873456fcb0\",\"amount\":0,\"fee\":\"0.001\",\"nonce\":0,\"timestamp\":1765000000000,\"data\":{\"k\":\"cb\"}}"
+  },
+  {
+   "input": "{\"type\":1,\"from\":\"xmba89110eeacb1827764e79fa1317c68c254223702\",\"to\":\"xmb9c60815ef236821e411b4c4b74c9f72a8d12366f\",\"amount\":1.25,\"fee\":\"0.001\",\"nonce\":1,\"timestamp\":1765000000001,\"data\":{\"k\":\"e72e\"}}",
+   "message": "{\"type\":1,\"from\":\"xmba89110eeacb1827764e79fa1317c68c254223702\",\"to\":\"xmb9c60815ef236821e411b4c4b74c9f72a8d12366f\",\"amount\":1.25,\"fee\":\"0.001\",\"nonce\":1,\"timestamp\":1765000000001,\"data\":{\"k\":\"e72e\"}}"
+  },
+  {
+   "input": "{\"type\":2,\"from\":\"xmbf00e38a62ed94a5c966b016d13d90f3a33909331\",\"to\":\"xmbeb76bce9a92cf4f16e48f2706a32855325409691\",\"amount\":2.5,\"fee\":\"0.001\",\"nonce\":2,\"timestamp\":1765000000002,\"data\":{\"k\":\"1eda6e\"}}",
+   "message": "{\"type\":2,\"from\":\"xmbf00e38a62ed94a5c966b016d13d90f3a33909331\",\"to\":\"xmbeb76bce9a92cf4f16e48f2706a32855325409691\",\"amount\":2.5,\"fee\":\"0.001\",\"nonce\":2,\"timestamp\":1765000000002,\"data\":{\"k\":\"1eda6e\"}}"
+  },
+  {
+   "input": "{\"type\":3,\"from\":\"xmbf7f60f8617d93f7b43b1f0c030d895f98be9435e\",\"to\":\"xmb796aff0300665959e099ed2c29476fd5f50adb17\",\"amount\":3.75,\"fee\":\"0.001\",\"nonce\":3,\"timestamp\":1765000000003,\"data\":{\"k\":\"79755179\"}}",
+   "message": "{\"type\":3,\"from\":\"xmbf7f60f8617d93f7b43b1f0c030d895f98be9435e\",\"to\":\"xmb796aff0300665959e099ed2c29476fd5f50adb17\",\"amount\":3.75,\"fee\":\"0.001\",\"nonce\":3,\"timestamp\":1765000000003,\"data\":{\"k\":\"79755179\"}}"
+  },
+  {
+   "input": "{\"type\":4,\"from\":\"xmb5a5e6bd3513742b0097e7380e8a8146856e9029f\",\"to\":\"xmb426de498cbeb00fa9d42a83672c0d12e267fa0ac\",\"amount\":5,\"fee\":\"0.001\",\"nonce\":4,\"timestamp\":1765000000004,\"data\":{\"k\":\"c0eb5d476d\"}}",
+   "message": "{\"type\":4,\"from\":\"xmb5a5e6bd3513742b0097e7380e8a8146856e9029f\",\"to\":\"xmb426de498cbeb00fa9d42a83672c0d12e267fa0ac\",\"amount\":5,\"fee\":\"0.001\",\"nonce\":4,\"timestamp\":1765000000004,\"data\":{\"k\":\"c0eb5d476d\"}}"
+  },
+  {
+   "input": "{\"type\":5,\"from\":\"xmbbbc4cf3a5b8011dec63034e32b25369b3a45099f\",\"to\":\"xmb8a50dc172aa78d13621e1a7ab5fde3368c7df575\",\"amount\":6.25,\"fee\":\"0.001\",\"nonce\":5,\"timestamp\":1765000000005,\"data\":{\"k\":\"cf34563b2c29\"}}",
+   "message": "{\"type\":5,\"from\":\"xmbbbc4cf3a5b8011dec63034e32b25369b3a45099f\",\"to\":\"xmb8a50dc172aa78d13621e1a7ab5fde3368c7df575\",\"amount\":6.25,\"fee\":\"0.001\",\"nonce\":5,\"timestamp\":1765000000005,\"data\":{\"k\":\"cf34563b2c29\"}}"
+  },
+  {
+   "input": "{\"type\":6,\"from\":\"xmbf58f501b11ebd1cbd557b02ee441541827a82280\",\"to\":\"xmb2b10a638ae40fc38fe958ec9ac57b245d012b9f9\",\"amount\":7.5,\"fee\":\"0.001\",\"nonce\":6,\"timestamp\":1765000000006,\"data\":{\"k\":\"c88d83a9344ff5\"}}",
+   "message": "{\"type\":6,\"from\":\"xmbf58f501b11ebd1cbd557b02ee441541827a82280\",\"to\":\"xmb2b10a638ae40fc38fe958ec9ac57b245d012b9f9\",\"amount\":7.5,\"fee\":\"0.001\",\"nonce\":6,\"timestamp\":1765000000006,\"data\":{\"k\":\"c88d83a9344ff5\"}}"
+  },
+  {
+   "input": "{\"type\":7,\"from\":\"xmb08e811be91e04591d49906a8ca59a11249e882c2\",\"to\":\"xmb46c30f34c75389c247b757e5a9ee4f07dd626e4c\",\"amount\":8.75,\"fee\":\"0.001\",\"nonce\":7,\"timestamp\":1765000000007,\"data\":{\"k\":\"114d03dd76e7e725\"}}",
+   "message": "{\"type\":7,\"from\":\"xmb08e811be91e04591d49906a8ca59a11249e882c2\",\"to\":\"xmb46c30f34c75389c247b757e5a9ee4f07dd626e4c\",\"amount\":8.75,\"fee\":\"0.001\",\"nonce\":7,\"timestamp\":1765000000007,\"data\":{\"k\":\"114d03dd76e7e725\"}}"
+  },
+  {
+   "input": "{\"type\":8,\"from\":\"xmbef112e437765feef9ca03931b59ea0d150b6a9bc\",\"to\":\"xmbb867a8ddc581ddcbfe637440e4da322e6fe3d5a5\",\"amount\":10,\"fee\":\"0.001\",\"nonce\":8,\"timestamp\":1765000000008,\"data\":{\"k\":\"1145744542fdf1bcd3\"}}",
+   "message": "{\"type\":8,\"from\":\"xmbef112e437765feef9ca03931b59ea0d150b6a9bc\",\"to\":\"xmbb867a8ddc581ddcbfe637440e4da322e6fe3d5a5\",\"amount\":10,\"fee\":\"0.001\",\"nonce\":8,\"timestamp\":1765000000008,\"data\":{\"k\":\"1145744542fdf1bcd3\"}}"
+  },
+  {
+   "input": "{\"type\":9,\"from\":\"xmbe9b40f700f2f6df72fc4cdef722a0ca6900693b4\",\"to\":\"xmbcaf5a22499735c0db687f74d2aabe96b14d5e61a\",\"amount\":11.25,\"fee\":\"0.001\",\"nonce\":9,\"timestamp\":1765000000009,\"data\":{\"k\":\"0361c4b48d9e0291e304\"}}",
+   "message": "{\"type\":9,\"from\":\"xmbe9b40f700f2f6df72fc4cdef722a0ca6900693b4\",\"to\":\"xmbcaf5a22499735c0db687f74d2aabe96b14d5e61a\",\"amount\":11.25,\"fee\":\"0.001\",\"nonce\":9,\"timestamp\":1765000000009,\"data\":{\"k\":\"0361c4b48d9e0291e304\"}}"
+  }
+ ],
+ "refused": [
+  {
+   "input": "{\"s\":\"\\ud800\"}",
+   "message": "{\"s\":\"\\ud800\"}"
+  },
+  {
+   "input": "{\"s\":\"\\udc00x\"}",
+   "message": "{\"s\":\"\\udc00x\"}"
+  },
+  {
+   "input": "{\"n\":1e400}",
+   "message": "{\"n\":null}"
+  },
+  {
+   "input": "{\"n\":-1e400}",
+   "message": "{\"n\":null}"
+  }
+ ]
+}

@@ -18,6 +18,9 @@ const ops = {
   },
   async sign({ msg, sk }) { return { sig: await sign(bytes(msg), sk) }; },
   async verify({ msg, sig, pk }) { return { valid: await verify(bytes(msg), sig, pk) }; },
+  // Transactions travel as JSON text, so the key order each side produced is the order the other side reads.
+  async sign_tx({ tx, pk, sk }) { return { tx: JSON.stringify(await new Identity(pk, sk).signTransaction(JSON.parse(tx))) }; },
+  async verify_tx({ tx, pk }) { return { valid: await Identity.verifyTransaction(JSON.parse(tx), pk) }; },
   async address({ pk }) { return { address: Identity.deriveAddress(pk) }; },
   async encrypt({ plaintext, master, agent_id }) {
     return { envelope: ks.encryptSecret(plaintext, Buffer.from(master, 'hex'), agent_id) };

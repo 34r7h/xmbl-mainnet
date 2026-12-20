@@ -89,10 +89,9 @@ pub fn verify(message: &[u8], signature: &[u8], public_key: &[u8]) -> bool {
     }
 }
 
-fn b64(s: &str, what: &str) -> Result<Vec<u8>, String> {
-    base64::engine::general_purpose::STANDARD
-        .decode(s.trim())
-        .map_err(|e| format!("mayo: {what} is not base64: {e}"))
+fn b64(s: &str, _what: &str) -> Result<Vec<u8>, String> {
+    // JS hands keys and signatures to MAYO through `Buffer.from(…, 'base64')`; read them the same way.
+    crate::keystore::base64_decode(s)
 }
 
 /// [`sign`] with the secret key and the signature in base64, as `signer.sign` takes and returns them.

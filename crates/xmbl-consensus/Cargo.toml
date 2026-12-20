@@ -17,3 +17,8 @@ serde.workspace = true
 serde_json.workspace = true
 xmbl-cubic-ledger = { version = "0.1.11", path = "../xmbl-cubic-ledger" }
 xmbl-identity = { version = "0.1.11", path = "../xmbl-identity" }
+
+[dev-dependencies]
+# MAYO keys for tests/signer_keys.rs (the same identities the JS suite makes).
+xmbl-identity = { path = "../xmbl-identity", features = ["mayo"] }
+base64 = "0.22"

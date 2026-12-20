@@ -13,29 +13,37 @@
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
-use base64::Engine as _;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 /// Bytes in the machine master key.
 pub const MASTER_KEY_BYTES: usize = 32;
 
-/// Decode base64 the way Node's `Buffer.from(s, 'base64')` reads a well-formed string: standard or URL-safe
-/// alphabet, padding optional, surrounding whitespace ignored.
+/// Node's `Buffer.from(s, 'base64')`, exactly: standard and URL-safe alphabets, every other character skipped,
+/// decoding stops at the first `=`, and a trailing partial byte is dropped. It never fails (the `Result` is kept for
+/// callers); what JS reads from a string, this reads too.
 pub fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
-    let t: String = s
-        .trim()
-        .trim_end_matches('=')
-        .chars()
-        .map(|c| match c {
-            '-' => '+',
-            '_' => '/',
-            c => c,
-        })
-        .collect();
-    base64::engine::general_purpose::STANDARD_NO_PAD
-        .decode(t)
-        .map_err(|e| format!("not base64: {e}"))
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for ch in s.bytes() {
+        let v = match ch {
+            b'A'..=b'Z' => ch - b'A',
+            b'a'..=b'z' => ch - b'a' + 26,
+            b'0'..=b'9' => ch - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' => break,
+            _ => continue,
+        };
+        acc = (acc << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    Ok(out)
 }
 
 /// A master key string: 64 hex digits, otherwise base64; either way 32 bytes.
@@ -245,6 +253,7 @@ mod tests {
     fn master_key_strings() {
         let hex64 = "00".repeat(31) + "ff";
         assert_eq!(decode_master_key(&hex64).unwrap()[31], 0xff);
+        use base64::Engine as _;
         let b = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
         assert_eq!(decode_master_key(&format!("{b}\n")).unwrap(), [7u8; 32]);
         assert!(decode_master_key("AAAA").is_err());
