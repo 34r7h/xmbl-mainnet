@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.45
+
+### Patch Changes
+
+- @xmbl/consensus@0.1.45
+- @xmbl/cubic-ledger@0.1.45
+- @xmbl/identity@0.1.45
+- @xmbl/networking@0.1.45
+- @xmbl/simulator@0.1.45
+- @xmbl/state-machine@0.1.45
+- @xmbl/storage-compute@0.1.45
+
 ## 0.1.44
 
 ### Patch Changes
