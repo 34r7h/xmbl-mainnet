@@ -10,7 +10,8 @@
 //! presence entry lists). The record's `epoch` goes up by one when a
 //! shard moves. A newer record replaces a tracked one; an older one is refused.
 //!
-//! The node puts a rebuilt shard as itself: a holder with a `storage_writers` list must name the node's peer id, and
+//! The node is a holder and a candidate like any other peer: a shard on it is checked, read and put in its own store
+//! (libp2p cannot dial itself). The node puts a rebuilt shard as itself: a holder with a `storage_writers` list must name the node's peer id, and
 //! the node holds the ref, not the client. Each shard the node placed is marked `placedBy: <its peer id>` in the
 //! record, and `placement_untrack` with `delete: true` drops the node's refs on those shards (the client drops its
 //! own with `Placement::delete`, as before). Records live in `<data_dir>/placements`, one file per object, written
@@ -24,7 +25,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use xmbl_consensus::gossip::{PeerRegistry, PRESENCE_TTL_MS};
 use xmbl_networking::net::{Multiaddr, NetNode, PeerId};
-use xmbl_storage_compute::net::{now_ms, Placement, PlacementOptions, ShardClient};
+use xmbl_storage_compute::net::{now_ms, Placement, PlacementOptions, ShardClient, SharedStore};
 
 /// How long a holder may be gone before its shard is rebuilt elsewhere, unless the track says otherwise.
 pub const DEFAULT_AFTER_MS: u64 = 600_000;
@@ -225,6 +226,8 @@ pub struct Repairer {
     pub tracker: Mutex<Tracker>,
     pass: Mutex<()>,
     node: NetNode,
+    /// This node's own shard store: it holds and takes shards like any peer.
+    store: SharedStore,
     registry: Arc<Mutex<PeerRegistry>>,
     pub interval_ms: u64,
 }
@@ -233,6 +236,7 @@ impl Repairer {
     pub fn new(
         dir: &Path,
         node: NetNode,
+        store: SharedStore,
         registry: Arc<Mutex<PeerRegistry>>,
         interval_ms: u64,
     ) -> Result<Arc<Repairer>, String> {
@@ -240,6 +244,7 @@ impl Repairer {
             tracker: Mutex::new(Tracker::open(dir)?),
             pass: Mutex::new(()),
             node,
+            store,
             registry,
             interval_ms,
         }))
@@ -286,7 +291,11 @@ impl Repairer {
                 .filter_map(|e| Some((e.peer_id.clone()?, e.multiaddrs.clone())))
                 .collect()
         };
-        for p in peers.iter().filter(|p| !connected.contains(*p)) {
+        let me = self.node.peer_id().to_string();
+        for p in peers
+            .iter()
+            .filter(|p| !connected.contains(*p) && **p != me)
+        {
             let Ok(id) = p.parse::<PeerId>() else {
                 continue;
             };
@@ -311,7 +320,7 @@ impl Repairer {
         after_ms: u64,
     ) -> Result<Placement, String> {
         Placement::new(
-            ShardClient::new(self.node.clone()),
+            ShardClient::new(self.node.clone()).with_local(self.store.clone()),
             PlacementOptions {
                 k: record["k"].as_u64().unwrap_or(1) as usize,
                 m: record["m"].as_u64().unwrap_or(1) as usize,
