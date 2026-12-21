@@ -1,6 +1,6 @@
 {
   "name": "@xmbl/core",
-  "version": "0.1.44",
+  "version": "0.1.45",
   "description": "XMBL node runtime — orchestrates every protocol module and ships the xmbl-node daemon (control socket, metrics, OTA).",
   "type": "module",
   "main": "index.js",
@@ -27,14 +27,14 @@
     "./package.json": "./package.json"
   },
   "dependencies": {
-    "@xmbl/consensus": "^0.1.44",
-    "@xmbl/contracts": "^0.1.44",
-    "@xmbl/cubic-ledger": "^0.1.44",
-    "@xmbl/identity": "^0.1.44",
-    "@xmbl/networking": "^0.1.44",
-    "@xmbl/state-machine": "^0.1.44",
-    "@xmbl/storage-compute": "^0.1.44",
-    "@xmbl/zero-knowledge": "^0.1.44",
+    "@xmbl/consensus": "^0.1.45",
+    "@xmbl/contracts": "^0.1.45",
+    "@xmbl/cubic-ledger": "^0.1.45",
+    "@xmbl/identity": "^0.1.45",
+    "@xmbl/networking": "^0.1.45",
+    "@xmbl/state-machine": "^0.1.45",
+    "@xmbl/storage-compute": "^0.1.45",
+    "@xmbl/zero-knowledge": "^0.1.45",
     "pino": "^10.1.0"
   },
   "scripts": {
