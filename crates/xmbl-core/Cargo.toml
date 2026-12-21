@@ -15,12 +15,12 @@ categories = ["cryptography::cryptocurrencies"]
 sha2.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
-xmbl-identity = { version = "0.1.45", path = "../xmbl-identity" }
-xmbl-networking = { version = "0.1.45", path = "../xmbl-networking" }
+xmbl-identity = { version = "0.1.46", path = "../xmbl-identity" }
+xmbl-networking = { version = "0.1.46", path = "../xmbl-networking" }
 xmbl-cubic-ledger = { version = "0.1.11", path = "../xmbl-cubic-ledger" }
 xmbl-state-machine = { version = "0.1.11", path = "../xmbl-state-machine" }
-xmbl-consensus = { version = "0.1.45", path = "../xmbl-consensus" }
-xmbl-storage-compute = { version = "0.1.45", path = "../xmbl-storage-compute" }
+xmbl-consensus = { version = "0.1.46", path = "../xmbl-consensus" }
+xmbl-storage-compute = { version = "0.1.46", path = "../xmbl-storage-compute" }
 futures = { version = "0.3", optional = true }
 tokio = { version = "1", optional = true, features = ["rt", "time", "signal", "macros", "sync"] }
 libc = { version = "0.2", optional = true }
