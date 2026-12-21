@@ -483,6 +483,7 @@ impl Daemon {
         let repairer = Repairer::new(
             &dir.join("placements"),
             node.clone(),
+            store.clone(),
             registry.clone(),
             interval,
         )?;

@@ -206,6 +206,8 @@ pub struct ShardClient {
     breaker: Arc<Mutex<PeerBreaker>>,
     /// The deadline of one call (dial, request and reply).
     pub call_timeout: Duration,
+    /// This node's own store: a call to this node's own peer id is answered from it (libp2p cannot dial itself).
+    local: Option<SharedStore>,
 }
 
 impl ShardClient {
@@ -214,7 +216,20 @@ impl ShardClient {
             node,
             breaker: Arc::new(Mutex::new(PeerBreaker::new(10_000))),
             call_timeout: Duration::from_millis(30_000),
+            local: None,
         }
+    }
+
+    /// Answer calls to this node's own peer id from `store` (the store this node serves), as itself: its own writer
+    /// rules apply. A [`Placement`] over such a client places on this node too.
+    pub fn with_local(mut self, store: SharedStore) -> Self {
+        self.local = Some(store);
+        self
+    }
+
+    /// Whether calls to this node's own peer id are answered from its own store.
+    pub fn serves_locally(&self) -> bool {
+        self.local.is_some()
     }
 
     /// Hold a failed peer down for `ms` (default 10 s).
@@ -253,6 +268,37 @@ impl ShardClient {
         payload: Option<Vec<u8>>,
     ) -> Result<(Value, Option<Vec<u8>>), CallError> {
         let key = peer.to_string();
+        if let Some(store) = self
+            .local
+            .as_ref()
+            .filter(|_| key == self.node.peer_id().to_string())
+        {
+            let mut st = lock(store);
+            let data = st
+                .wants_data(&key, &req)
+                .then(|| payload.ok_or_else(|| "put without data".to_string()));
+            let (reply, bytes) = st.serve(&key, &req, data);
+            if reply.get("ok") != Some(&Value::Bool(true)) {
+                let code = reply
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .unwrap_or("PEER_REFUSED");
+                return Err(call_err(
+                    code,
+                    &key,
+                    format!("peer {key}: {}", js::string(reply.get("error"))),
+                ));
+            }
+            let want_bytes = js::string(req.get("op")) == "get";
+            return Ok((
+                reply,
+                if want_bytes {
+                    Some(bytes.unwrap_or_default())
+                } else {
+                    None
+                },
+            ));
+        }
         if let Err(d) = lock(&self.breaker).check(&key, now_ms()) {
             return Err(call_err("PEER_DOWN", &key, d.to_string()));
         }
@@ -653,15 +699,21 @@ impl Placement {
     async fn peers(&self) -> Vec<String> {
         match &self.opts.peers {
             Some(p) => p.clone(),
-            None => self
-                .shards
-                .node()
-                .peers()
-                .await
-                .unwrap_or_default()
-                .iter()
-                .map(PeerId::to_string)
-                .collect(),
+            None => {
+                let mut v: Vec<String> = self
+                    .shards
+                    .node()
+                    .peers()
+                    .await
+                    .unwrap_or_default()
+                    .iter()
+                    .map(PeerId::to_string)
+                    .collect();
+                if self.shards.serves_locally() {
+                    v.push(self.shards.node().peer_id().to_string());
+                }
+                v
+            }
         }
     }
 
@@ -683,7 +735,11 @@ impl Placement {
             .peers()
             .await
             .into_iter()
-            .filter(|p| !exclude.contains(p) && *p != me && seen.insert(p.clone()))
+            .filter(|p| {
+                !exclude.contains(p)
+                    && (*p != me || self.shards.serves_locally())
+                    && seen.insert(p.clone())
+            })
             .collect();
         let stats = futures::future::join_all(ids.iter().map(|p| self.stat(p))).await;
         ids.into_iter()

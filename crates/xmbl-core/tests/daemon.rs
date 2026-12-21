@@ -1147,3 +1147,159 @@ fn repairs_tracked_placements(name: &str, with_peers: bool) {
     assert_eq!(run(&cfg_a, &lock_a, "stop").status.code(), Some(0));
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// The repairing node is a holder and a candidate like any peer: a pass with nothing missing is clean, a lost shard
+/// can be rebuilt onto the node itself, and a shard it holds is checked and read from its own store.
+#[test]
+fn daemon_repairs_onto_and_checks_itself() {
+    use xmbl_storage_compute::net::{Placement, PlacementOptions};
+    let root = scratch("rps");
+    let roles = json!({ "storage": true, "compute": true, "validate": false, "lead": false, "contracts": false, "relay": false });
+    let node = |name: &str| {
+        let r = root.join(name);
+        std::fs::create_dir_all(&r).unwrap();
+        let cfg = write_config(&r, "d", roles.clone());
+        (cfg, r.join("lock"), r.join("d/node.sock"))
+    };
+    let (cfg_a, lock_a, sock_a) = node("a");
+    let mut cmd = node_cmd(&cfg_a, &lock_a, "start");
+    cmd.env("XMBL_REPAIR_INTERVAL_MS", "300");
+    let _a = start_cmd(cmd, &sock_a);
+    let me = ok(&sock_a, json!({ "op": "status" }))["peer_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let addr_a = ok(&sock_a, json!({ "op": "addrs" }))["addrs"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut hs: Vec<_> = ["h0", "h1"]
+        .iter()
+        .map(|n| {
+            let (cfg, lock, sock) = node(n);
+            let run = start(&cfg, &lock, &sock);
+            let id = ok(&sock, json!({ "op": "status" }))["peer_id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let addr = ok(&sock, json!({ "op": "addrs" }))["addrs"][0]
+                .as_str()
+                .unwrap()
+                .to_string();
+            ok(&sock_a, json!({ "op": "connect", "address": addr }));
+            (cfg, lock, sock, Some(run), id, addr)
+        })
+        .collect();
+    let shards_on = |sock: &Path| {
+        ok(sock, json!({ "op": "xsc" }))["storage"]["shards"]
+            .as_u64()
+            .unwrap()
+    };
+    let client = NetNode::start(
+        Keypair::generate_ed25519(),
+        NodeOptions {
+            listen: vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
+            ..NodeOptions::default()
+        },
+    )
+    .unwrap();
+    for a in [&addr_a, &hs[0].5, &hs[1].5] {
+        block_on(client.dial(a.parse().unwrap())).unwrap();
+    }
+    let rt = client.runtime();
+    let place = |peers: Vec<String>| {
+        Placement::new(
+            ShardClient::new(client.clone()),
+            PlacementOptions {
+                k: 1,
+                m: 1,
+                peers: Some(peers),
+                ..PlacementOptions::default()
+            },
+        )
+        .unwrap()
+    };
+    let data: Vec<u8> = (0..3000u32).map(|i| (i * 13 % 251) as u8).collect();
+    let (p, d2) = (place(vec![hs[0].4.clone(), hs[1].4.clone()]), data.clone());
+    let record = block_on(rt.spawn(async move { p.put("obj-s", &d2, None).await }))
+        .unwrap()
+        .unwrap();
+    let all = vec![me.clone(), hs[0].4.clone(), hs[1].4.clone()];
+    ok(
+        &sock_a,
+        json!({ "op": "placement_track", "record": record, "after_ms": 300, "peers": all }),
+    );
+    let clean = |sock: &Path| {
+        let r = ok(sock, json!({ "op": "repair", "now": true, "after_ms": 0 }));
+        assert_eq!(
+            (r["errors"].clone(), r["reports"][0]["missing"].clone()),
+            (json!(0), json!(0)),
+            "{r}"
+        );
+    };
+    clean(&sock_a);
+
+    // h0 stops: the only fresh peer is a itself, so a rebuilds the shard into its own store.
+    let s_h0 = record["shards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["peer"] == json!(hs[0].4))
+        .unwrap()["i"]
+        .clone();
+    assert_eq!(shards_on(&sock_a), 0);
+    assert_eq!(run(&hs[0].0, &hs[0].1, "stop").status.code(), Some(0));
+    hs[0].3.take();
+    let until = Instant::now() + Duration::from_secs(30);
+    let repaired = loop {
+        let r = ok(
+            &sock_a,
+            json!({ "op": "placement_get", "objectId": "obj-s" }),
+        )["records"]["obj-s"]
+            .clone();
+        if r["epoch"] == json!(2) {
+            break r;
+        }
+        assert!(
+            Instant::now() < until,
+            "not repaired: {}",
+            ok(&sock_a, json!({ "op": "repair" }))
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    let s = repaired["shards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["i"] == s_h0)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (s["peer"].clone(), s["placedBy"].clone()),
+        (json!(me), json!(me)),
+        "{repaired}"
+    );
+    assert_eq!(shards_on(&sock_a), 1);
+    // a now holds a shard of the record: its own check of it finds it.
+    clean(&sock_a);
+
+    // h1 stops too: the object reads from a alone.
+    assert_eq!(run(&hs[1].0, &hs[1].1, "stop").status.code(), Some(0));
+    hs[1].3.take();
+    let (p, r2) = (place(all.clone()), repaired.clone());
+    assert_eq!(
+        block_on(rt.spawn(async move { p.get(&r2).await }))
+            .unwrap()
+            .unwrap(),
+        data
+    );
+
+    let u = ok(
+        &sock_a,
+        json!({ "op": "placement_untrack", "objectId": "obj-s", "delete": true }),
+    );
+    assert_eq!(u["deleted"][0]["deleted"], json!(1), "{u}");
+    assert_eq!(shards_on(&sock_a), 0);
+    assert_eq!(run(&cfg_a, &lock_a, "stop").status.code(), Some(0));
+    let _ = std::fs::remove_dir_all(&root);
+}
