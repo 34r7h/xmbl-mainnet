@@ -1303,3 +1303,168 @@ fn daemon_repairs_onto_and_checks_itself() {
     assert_eq!(run(&cfg_a, &lock_a, "stop").status.code(), Some(0));
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A ref the node holds on a shard it no longer lists is dropped once the holder is back: a shard the node placed
+/// moves twice (the holder it left was down), and a holder is down when the record is untracked with `delete`.
+#[test]
+fn daemon_drops_orphan_refs() {
+    use xmbl_storage_compute::net::{Placement, PlacementOptions};
+    type Holder = (PathBuf, PathBuf, PathBuf, Option<Running>, String, String);
+    let root = scratch("rpo");
+    let roles = json!({ "storage": true, "compute": true, "validate": false, "lead": false, "contracts": false, "relay": false });
+    let node = |name: &str| {
+        let r = root.join(name);
+        std::fs::create_dir_all(&r).unwrap();
+        let cfg = write_config(&r, "d", roles.clone());
+        (cfg, r.join("lock"), r.join("d/node.sock"))
+    };
+    let (cfg_a, lock_a, sock_a) = node("a");
+    let mut cmd = node_cmd(&cfg_a, &lock_a, "start");
+    cmd.env("XMBL_REPAIR_INTERVAL_MS", "300");
+    let _a = start_cmd(cmd, &sock_a);
+    let me = ok(&sock_a, json!({ "op": "status" }))["peer_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let addr_of = |sock: &Path| {
+        ok(sock, json!({ "op": "addrs" }))["addrs"][0]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let mut hs: Vec<_> = ["h0", "h1", "h2", "h3"]
+        .iter()
+        .map(|n| {
+            let (cfg, lock, sock) = node(n);
+            let run = start(&cfg, &lock, &sock);
+            let id = ok(&sock, json!({ "op": "status" }))["peer_id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let addr = addr_of(&sock);
+            ok(&sock_a, json!({ "op": "connect", "address": addr }));
+            (cfg, lock, sock, Some(run), id, addr)
+        })
+        .collect();
+    let ids: Vec<String> = hs.iter().map(|h| h.4.clone()).collect();
+    let at = |peer: &Value| ids.iter().position(|i| json!(i) == *peer).unwrap();
+    let shards_on = |sock: &Path| {
+        ok(sock, json!({ "op": "xsc" }))["storage"]["shards"]
+            .as_u64()
+            .unwrap()
+    };
+    let orphans = || ok(&sock_a, json!({ "op": "repair" }))["orphans"].clone();
+    let wait = |what: &str, done: &dyn Fn() -> bool| {
+        let until = Instant::now() + Duration::from_secs(30);
+        while !done() {
+            assert!(
+                Instant::now() < until,
+                "{what}: {}",
+                ok(&sock_a, json!({ "op": "repair" }))
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    let get = || {
+        ok(
+            &sock_a,
+            json!({ "op": "placement_get", "objectId": "obj-o" }),
+        )["records"]["obj-o"]
+            .clone()
+    };
+    let shard0 = |r: &Value| {
+        r["shards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["i"] == json!(0))
+            .unwrap()
+            .clone()
+    };
+    let client = NetNode::start(
+        Keypair::generate_ed25519(),
+        NodeOptions {
+            listen: vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
+            ..NodeOptions::default()
+        },
+    )
+    .unwrap();
+    for h in &hs {
+        block_on(client.dial(h.5.parse().unwrap())).unwrap();
+    }
+    let p = Placement::new(
+        ShardClient::new(client.clone()),
+        PlacementOptions {
+            k: 1,
+            m: 1,
+            peers: Some(ids.clone()),
+            ..PlacementOptions::default()
+        },
+    )
+    .unwrap();
+    let data: Vec<u8> = (0..3000u32).map(|i| (i * 11 % 251) as u8).collect();
+    let record = block_on(
+        client
+            .runtime()
+            .spawn(async move { p.put("obj-o", &data, None).await }),
+    )
+    .unwrap()
+    .unwrap();
+    ok(
+        &sock_a,
+        json!({ "op": "placement_track", "record": record, "after_ms": 300, "peers": ids }),
+    );
+    let stop = |hs: &mut [Holder], n: usize| {
+        assert_eq!(run(&hs[n].0, &hs[n].1, "stop").status.code(), Some(0));
+        hs[n].3.take();
+    };
+    let restart = |hs: &mut [Holder], n: usize| {
+        hs[n].3 = Some(start(&hs[n].0, &hs[n].1, &hs[n].2));
+        let addr = addr_of(&hs[n].2);
+        ok(&sock_a, json!({ "op": "connect", "address": addr }));
+    };
+
+    // Shard 0's holder stops: a rebuilds it on f1. f1 stops: a rebuilds it on f2, and its ref on f1 is an orphan.
+    stop(&mut hs, at(&shard0(&record)["peer"]));
+    wait("first move", &|| get()["epoch"] == json!(2));
+    let f1 = at(&shard0(&get())["peer"]);
+    assert_eq!(shard0(&get())["placedBy"], json!(me));
+    assert_eq!(shards_on(&hs[f1].2), 1);
+    stop(&mut hs, f1);
+    wait("second move", &|| get()["epoch"] == json!(3));
+    let f2 = at(&shard0(&get())["peer"]);
+    assert_ne!(f1, f2);
+    let o = orphans();
+    assert_eq!(
+        (o.as_array().unwrap().len(), o[0]["peer"].clone()),
+        (1, json!(ids[f1])),
+        "{o}"
+    );
+
+    // f1 comes back with the shard still in its store: the next pass drops a's ref, and the shard goes.
+    restart(&mut hs, f1);
+    wait("f1 orphan dropped", &|| shards_on(&hs[f1].2) == 0);
+    wait("orphan list empty", &|| orphans() == json!([]));
+
+    // f2 is down when the record is untracked with delete: its ref is an orphan until f2 is back.
+    stop(&mut hs, f2);
+    let u = ok(
+        &sock_a,
+        json!({ "op": "placement_untrack", "objectId": "obj-o", "delete": true }),
+    );
+    assert_eq!(u["untracked"], json!(["obj-o"]), "{u}");
+    let o = orphans();
+    assert_eq!(
+        (o.as_array().unwrap().len(), o[0]["peer"].clone()),
+        (1, json!(ids[f2])),
+        "{o}"
+    );
+    restart(&mut hs, f2);
+    wait("f2 orphan dropped", &|| shards_on(&hs[f2].2) == 0);
+    wait("orphan list empty", &|| orphans() == json!([]));
+    for h in hs.iter().filter(|h| h.3.is_some()) {
+        assert_eq!(run(&h.0, &h.1, "stop").status.code(), Some(0));
+    }
+    assert_eq!(run(&cfg_a, &lock_a, "stop").status.code(), Some(0));
+    let _ = std::fs::remove_dir_all(&root);
+}
