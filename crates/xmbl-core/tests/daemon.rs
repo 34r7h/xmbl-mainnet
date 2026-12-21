@@ -945,11 +945,23 @@ fn daemon_signs_as_the_identity_the_js_keystore_made() {
 
 /// A node repairs the placement records it is handed: a holder that stops has its shard rebuilt on a fresh peer by
 /// the node (epoch + 1, `placedBy` the node), the object still reads with a second holder gone, an older record is
-/// refused, and untracking with `delete` drops the node's ref on the shard it placed.
+/// refused, and untracking with `delete` drops the node's ref on the shard it placed. Tracked with the peers to
+/// re-place on.
 #[test]
 fn daemon_repairs_tracked_placements() {
+    repairs_tracked_placements("rep", true);
+}
+
+/// The same, tracked without `peers`: the node re-places on the storage peers it is connected to (these daemons
+/// announce no presence, so connected is all it has).
+#[test]
+fn daemon_repairs_tracked_placements_without_peers() {
+    repairs_tracked_placements("rpn", false);
+}
+
+fn repairs_tracked_placements(name: &str, with_peers: bool) {
     use xmbl_storage_compute::net::{Placement, PlacementOptions};
-    let root = scratch("rep");
+    let root = scratch(name);
     let roles = json!({ "storage": true, "compute": true, "validate": false, "lead": false, "contracts": false, "relay": false });
     // Each node: its own root (so its own identity), lock and socket.
     let node = |name: &str| {
@@ -1033,10 +1045,11 @@ fn daemon_repairs_tracked_placements() {
         .position(|i| !placed.contains(i))
         .expect("one holder holds nothing");
     assert_eq!(shards_on(&holders[fresh].2), 0);
-    let t = ok(
-        &sock_a,
-        json!({ "op": "placement_track", "record": record, "after_ms": 300, "peers": ids }),
-    );
+    let mut track = json!({ "op": "placement_track", "record": record, "after_ms": 300 });
+    if with_peers {
+        track["peers"] = json!(ids);
+    }
+    let t = ok(&sock_a, track);
     assert_eq!(
         (t["tracked"].clone(), t["by"].clone()),
         (json!(["obj-r"]), json!(me)),

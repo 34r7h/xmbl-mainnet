@@ -5,8 +5,9 @@
 //! repairers on one record would re-place the same shard twice. Every `interval_ms` (env `XMBL_REPAIR_INTERVAL_MS`,
 //! default 60 000; 0 = only on request) the node runs [`Placement::repair`] on each tracked record in turn: a holder
 //! that has not answered for the record's `afterMs` (default 600 000) has its shard rebuilt from the others and put
-//! on a fresh peer — the record's `peers` when it names them, otherwise every live presence peer with
-//! `roles.storage`, dialled at the addresses its presence entry lists. The record's `epoch` goes up by one when a
+//! on a fresh peer — the record's `peers` when it names them, otherwise any peer the node is connected to that takes
+//! shards durably and has room (every live presence peer with `roles.storage` is dialled first, at the addresses its
+//! presence entry lists). The record's `epoch` goes up by one when a
 //! shard moves. A newer record replaces a tracked one; an older one is refused.
 //!
 //! The node puts a rebuilt shard as itself: a holder with a `storage_writers` list must name the node's peer id, and
@@ -306,7 +307,7 @@ impl Repairer {
     fn placement(
         &self,
         record: &Value,
-        peers: Vec<String>,
+        peers: Option<Vec<String>>,
         after_ms: u64,
     ) -> Result<Placement, String> {
         Placement::new(
@@ -315,7 +316,7 @@ impl Repairer {
                 k: record["k"].as_u64().unwrap_or(1) as usize,
                 m: record["m"].as_u64().unwrap_or(1) as usize,
                 repair_after_ms: after_ms,
-                peers: Some(peers),
+                peers,
                 ..PlacementOptions::default()
             },
         )
@@ -339,8 +340,10 @@ impl Repairer {
         };
         let (mut repaired, mut failed, mut errors, mut reports) = (0, 0, 0, Vec::new());
         for (id, t) in todo {
-            let peers = t
-                .peers
+            // Without the record's own peers: dial the storage peers presence names, then place on every peer this
+            // node is connected to (the stat filter keeps those that take shards durably and have room).
+            let peers = t.peers.clone();
+            let dial = peers
                 .clone()
                 .unwrap_or_else(|| storage.iter().map(|(p, _)| p.clone()).collect());
             let holders: Vec<String> = t.record["shards"]
@@ -349,7 +352,7 @@ impl Repairer {
                 .flatten()
                 .filter_map(|s| s["peer"].as_str().map(String::from))
                 .collect();
-            let reach: Vec<String> = peers
+            let reach: Vec<String> = dial
                 .iter()
                 .chain(&holders)
                 .cloned()
@@ -446,7 +449,7 @@ impl Repairer {
             .collect();
         self.reach(&holders);
         rec["shards"] = json!(mine);
-        let p = match self.placement(&t.record, holders, t.after_ms) {
+        let p = match self.placement(&t.record, Some(holders), t.after_ms) {
             Ok(p) => p,
             Err(e) => return Some(json!({ "objectId": id, "error": e })),
         };
