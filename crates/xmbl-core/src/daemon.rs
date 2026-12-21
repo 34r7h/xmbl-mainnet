@@ -15,7 +15,9 @@
 //! daemon, and answers newline-delimited JSON on `<data_dir>/node.sock`: `status`, `release`, `roles`, `peers`,
 //! `addrs`, `connect`, `compute_capacity` (the slots and live leases, and the data dir's disk free and total
 //! bytes and whether `/dev/kvm` opens, for the host software that runs leased workloads; peers read the same in the
-//! `cap` reply), `xsc`, `store_shard` and `presence` (the peer registry presence gossip filled), with the JS replies. A
+//! `cap` reply), `xsc`, `store_shard` and `presence` (the peer registry presence gossip filled), with the JS replies, and the Rust-only
+//! `placement_track`, `placement_get`, `placement_untrack` and `repair` (see [`crate::repair`]: the node keeps the
+//! placement records it is handed in `<data_dir>/placements` and repairs them every `XMBL_REPAIR_INTERVAL_MS`). A
 //! socket some live process answers on is never unlinked.
 //!
 //! It speaks consensus gossip on `consensus:raw_tx` (floodsub-compatible, see xmbl-networking): it announces its
@@ -36,6 +38,7 @@
 //! op report the verdict: `can_sign`, `keypair_consistent`, `address_consistent`, `reason`. A node that cannot sign
 //! still serves storage and compute.
 use crate::node_config::{normalize_config, validate_config};
+use crate::repair::{Repairer, DEFAULT_AFTER_MS, DEFAULT_INTERVAL_MS};
 use serde_json::{json, Map, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -193,6 +196,8 @@ pub struct Daemon {
     pub shards: ShardClient,
     /// Every peer's presence, by xmbl address.
     pub registry: Arc<Mutex<PeerRegistry>>,
+    /// The placement records this node repairs (see [`crate::repair`]).
+    pub repairer: Arc<Repairer>,
     /// This node's presence, from the keystore record at `identity_path`; `None` when there is none to read.
     pub presence: Option<Presence>,
     /// When another node last announced this node's own address, and its peer id: while that is inside the
@@ -468,7 +473,21 @@ impl Daemon {
         let registry = Arc::new(Mutex::new(PeerRegistry::new(
             presence.as_ref().map(|p| p.address.clone()),
         )));
+        let interval = match std::env::var("XMBL_REPAIR_INTERVAL_MS") {
+            Ok(v) => v
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| format!("XMBL_REPAIR_INTERVAL_MS={v} is not a whole number of ms"))?,
+            Err(_) => DEFAULT_INTERVAL_MS,
+        };
+        let repairer = Repairer::new(
+            &dir.join("placements"),
+            node.clone(),
+            registry.clone(),
+            interval,
+        )?;
         let d = Daemon {
+            repairer,
             shards: ShardClient::new(node.clone()),
             cfg,
             dir,
@@ -484,6 +503,7 @@ impl Daemon {
         };
         d.gossip()?;
         d.bootstrap();
+        d.repairer.start()?;
         Ok(d)
     }
 
@@ -792,8 +812,131 @@ impl Daemon {
                     }
                 }
             }
+            "placement_track" => self.placement_track(req),
+            "placement_get" => {
+                let ids = ids_of(req);
+                let tr = self
+                    .repairer
+                    .tracker
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                match ids {
+                    None => {
+                        let objects: Vec<Value> = tr
+                            .records
+                            .iter()
+                            .map(|(id, t)| json!({ "objectId": id, "epoch": t.record["epoch"],
+                                "missing": t.record["shards"].as_array().map_or(0, |a| a.iter().filter(|s| !s["missingSince"].is_null()).count()) }))
+                            .collect();
+                        json!({ "ok": true, "objects": objects })
+                    }
+                    Some(ids) => {
+                        let mut records = Map::new();
+                        let mut missing = Vec::new();
+                        for id in ids {
+                            match tr.records.get(&id) {
+                                Some(t) => {
+                                    records.insert(id, t.record.clone());
+                                }
+                                None => missing.push(id),
+                            }
+                        }
+                        json!({ "ok": true, "records": records, "missing": missing })
+                    }
+                }
+            }
+            "placement_untrack" => {
+                let Some(ids) = ids_of(req) else {
+                    return json!({ "ok": false, "error": "placement_untrack needs objectId or objectIds" });
+                };
+                let delete = req["delete"] == json!(true);
+                let (mut untracked, mut missing, mut deleted) =
+                    (Vec::new(), Vec::new(), Vec::new());
+                for id in ids {
+                    match self.repairer.untrack(&id, delete) {
+                        Some(r) => {
+                            if delete {
+                                deleted.push(r);
+                            }
+                            untracked.push(id);
+                        }
+                        None => missing.push(id),
+                    }
+                }
+                json!({ "ok": true, "untracked": untracked, "missing": missing, "deleted": deleted })
+            }
+            "repair" => {
+                if req["now"] == json!(true) {
+                    let ids = ids_of(req);
+                    let mut out = self.repairer.pass(ids.as_deref(), req["after_ms"].as_u64());
+                    out["ok"] = json!(true);
+                    return out;
+                }
+                let tr = self
+                    .repairer
+                    .tracker
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                let mut records = Map::new();
+                for (id, t) in &tr.records {
+                    records.insert(
+                        id.clone(),
+                        json!({ "epoch": t.record["epoch"], "afterMs": t.after_ms, "peers": t.peers,
+                        "last": t.last, "lastAt": t.last_at }),
+                    );
+                }
+                json!({ "ok": true, "tracking": tr.records.len(), "interval_ms": self.repairer.interval_ms,
+                    "last_pass": tr.last_pass, "records": records })
+            }
             _ => json!({ "ok": false, "error": "unknown op" }),
         }
+    }
+
+    /// `placement_track`: `record` or `records`, with `after_ms` and `peers` for all of them.
+    fn placement_track(&self, req: &Value) -> Value {
+        let records: Vec<Value> = match (&req["records"], &req["record"]) {
+            (Value::Array(a), _) => a.clone(),
+            (_, r) if r.is_object() => vec![r.clone()],
+            _ => return json!({ "ok": false, "error": "placement_track needs record or records" }),
+        };
+        let after = match &req["after_ms"] {
+            Value::Null => DEFAULT_AFTER_MS,
+            v => match v.as_u64() {
+                Some(n) => n,
+                None => {
+                    return json!({ "ok": false, "error": "after_ms must be a whole number of ms" })
+                }
+            },
+        };
+        let peers = match &req["peers"] {
+            Value::Null => None,
+            Value::Array(a) => {
+                let ps: Vec<String> = a
+                    .iter()
+                    .filter_map(|p| p.as_str().map(String::from))
+                    .collect();
+                if ps.len() != a.len() || ps.iter().any(|p| p.parse::<PeerId>().is_err()) {
+                    return json!({ "ok": false, "error": "peers must be peer ids" });
+                }
+                Some(ps)
+            }
+            _ => return json!({ "ok": false, "error": "peers must be peer ids" }),
+        };
+        let mut tr = self
+            .repairer
+            .tracker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (mut tracked, mut unchanged, mut refused) = (Vec::new(), Vec::new(), Vec::new());
+        for r in &records {
+            let id = r["objectId"].clone();
+            match tr.track(r, after, peers.clone()) {
+                Ok(true) => tracked.push(id),
+                Ok(false) => unchanged.push(id),
+                Err(e) => refused.push(json!({ "objectId": id, "error": e })),
+            }
+        }
+        json!({ "ok": true, "tracked": tracked, "unchanged": unchanged, "refused": refused, "by": self.node.peer_id().to_string() })
     }
 
     /// Bind `<data_dir>/node.sock` (0600) and answer it on a thread per connection. Refuses a socket a live process
@@ -843,6 +986,18 @@ impl Daemon {
             }
         }
     }
+}
+
+/// The object ids a request names: `objectIds`, or `objectId`; `None` when it names none.
+fn ids_of(req: &Value) -> Option<Vec<String>> {
+    if let Some(a) = req["objectIds"].as_array() {
+        return Some(
+            a.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect(),
+        );
+    }
+    req["objectId"].as_str().map(|s| vec![s.to_string()])
 }
 
 /// One request/reply on a node's control socket.

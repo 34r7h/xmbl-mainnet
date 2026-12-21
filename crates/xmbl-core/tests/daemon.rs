@@ -942,3 +942,195 @@ fn daemon_signs_as_the_identity_the_js_keystore_made() {
     drop(run);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A node repairs the placement records it is handed: a holder that stops has its shard rebuilt on a fresh peer by
+/// the node (epoch + 1, `placedBy` the node), the object still reads with a second holder gone, an older record is
+/// refused, and untracking with `delete` drops the node's ref on the shard it placed.
+#[test]
+fn daemon_repairs_tracked_placements() {
+    use xmbl_storage_compute::net::{Placement, PlacementOptions};
+    let root = scratch("rep");
+    let roles = json!({ "storage": true, "compute": true, "validate": false, "lead": false, "contracts": false, "relay": false });
+    // Each node: its own root (so its own identity), lock and socket.
+    let node = |name: &str| {
+        let r = root.join(name);
+        std::fs::create_dir_all(&r).unwrap();
+        let cfg = write_config(&r, "d", roles.clone());
+        (cfg, r.join("lock"), r.join("d/node.sock"))
+    };
+    let (cfg_a, lock_a, sock_a) = node("a");
+    let mut cmd = node_cmd(&cfg_a, &lock_a, "start");
+    cmd.env("XMBL_REPAIR_INTERVAL_MS", "300");
+    let _a = start_cmd(cmd, &sock_a);
+    let me = ok(&sock_a, json!({ "op": "status" }))["peer_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let holders: Vec<_> = ["h0", "h1", "h2", "h3"]
+        .iter()
+        .map(|n| {
+            let (cfg, lock, sock) = node(n);
+            let run = start(&cfg, &lock, &sock);
+            let id = ok(&sock, json!({ "op": "status" }))["peer_id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let addr = ok(&sock, json!({ "op": "addrs" }))["addrs"][0]
+                .as_str()
+                .unwrap()
+                .to_string();
+            ok(&sock_a, json!({ "op": "connect", "address": addr }));
+            (cfg, lock, sock, Some(run), id, addr)
+        })
+        .collect();
+    let mut holders = holders;
+    let ids: Vec<String> = holders.iter().map(|h| h.4.clone()).collect();
+    let shards_on = |sock: &Path| {
+        ok(sock, json!({ "op": "xsc" }))["storage"]["shards"]
+            .as_u64()
+            .unwrap()
+    };
+
+    // A client places a k=2, m=1 object on three of the four holders and hands the record to a.
+    let client = NetNode::start(
+        Keypair::generate_ed25519(),
+        NodeOptions {
+            listen: vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
+            ..NodeOptions::default()
+        },
+    )
+    .unwrap();
+    for h in &holders {
+        block_on(client.dial(h.5.parse().unwrap())).unwrap();
+    }
+    let place = || {
+        Placement::new(
+            ShardClient::new(client.clone()),
+            PlacementOptions {
+                k: 2,
+                m: 1,
+                peers: Some(ids.clone()),
+                ..PlacementOptions::default()
+            },
+        )
+        .unwrap()
+    };
+    let data: Vec<u8> = (0..5000u32).map(|i| (i * 7 % 251) as u8).collect();
+    let rt = client.runtime();
+    let p = place();
+    let d2 = data.clone();
+    let record = block_on(rt.spawn(async move { p.put("obj-r", &d2, None).await }))
+        .unwrap()
+        .unwrap();
+    let placed: Vec<String> = record["shards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["peer"].as_str().unwrap().to_string())
+        .collect();
+    let fresh = ids
+        .iter()
+        .position(|i| !placed.contains(i))
+        .expect("one holder holds nothing");
+    assert_eq!(shards_on(&holders[fresh].2), 0);
+    let t = ok(
+        &sock_a,
+        json!({ "op": "placement_track", "record": record, "after_ms": 300, "peers": ids }),
+    );
+    assert_eq!(
+        (t["tracked"].clone(), t["by"].clone()),
+        (json!(["obj-r"]), json!(me)),
+        "{t}"
+    );
+    assert_eq!(ok(&sock_a, json!({ "op": "repair" }))["tracking"], json!(1));
+
+    // The holder of shard 0 stops: a rebuilds shard 0 on the fresh holder.
+    let gone = ids.iter().position(|i| *i == placed[0]).unwrap();
+    assert_eq!(
+        run(&holders[gone].0, &holders[gone].1, "stop")
+            .status
+            .code(),
+        Some(0)
+    );
+    holders[gone].3.take();
+    let until = Instant::now() + Duration::from_secs(30);
+    let repaired = loop {
+        let r = ok(
+            &sock_a,
+            json!({ "op": "placement_get", "objectId": "obj-r" }),
+        )["records"]["obj-r"]
+            .clone();
+        if r["epoch"] == json!(2) {
+            break r;
+        }
+        assert!(
+            Instant::now() < until,
+            "not repaired: {}",
+            ok(&sock_a, json!({ "op": "repair" }))
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    let s0 = &repaired["shards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["i"] == json!(0))
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (s0["peer"].as_str().unwrap(), &s0["placedBy"]),
+        (ids[fresh].as_str(), &json!(me)),
+        "{repaired}"
+    );
+    assert_eq!(shards_on(&holders[fresh].2), 1);
+    // The client's own (older) record no longer replaces a's.
+    let t = ok(
+        &sock_a,
+        json!({ "op": "placement_track", "record": record }),
+    );
+    assert!(
+        t["refused"][0]["error"].as_str().unwrap().contains("newer"),
+        "{t}"
+    );
+
+    // A second original holder stops: the object still reads from the repaired record.
+    let gone2 = ids.iter().position(|i| *i == placed[1]).unwrap();
+    assert_eq!(
+        run(&holders[gone2].0, &holders[gone2].1, "stop")
+            .status
+            .code(),
+        Some(0)
+    );
+    holders[gone2].3.take();
+    let p = place();
+    let r2 = repaired.clone();
+    assert_eq!(
+        block_on(rt.spawn(async move { p.get(&r2).await }))
+            .unwrap()
+            .unwrap(),
+        data
+    );
+
+    // Untrack with delete: a's ref on the shard it placed goes, and so does the shard.
+    let u = ok(
+        &sock_a,
+        json!({ "op": "placement_untrack", "objectId": "obj-r", "delete": true }),
+    );
+    assert_eq!(
+        (u["untracked"].clone(), u["deleted"][0]["deleted"].clone()),
+        (json!(["obj-r"]), json!(1)),
+        "{u}"
+    );
+    assert_eq!(shards_on(&holders[fresh].2), 0);
+    assert_eq!(ok(&sock_a, json!({ "op": "repair" }))["tracking"], json!(0));
+    let survivor = ids.iter().position(|i| *i == placed[2]).unwrap();
+    let p = place();
+    let del = block_on(rt.spawn(async move { p.delete(&record, None).await })).unwrap();
+    assert_eq!(del["deleted"], json!(1), "{del}");
+    assert_eq!(shards_on(&holders[survivor].2), 0);
+    for h in holders.iter().filter(|h| h.3.is_some()) {
+        assert_eq!(run(&h.0, &h.1, "stop").status.code(), Some(0));
+    }
+    assert_eq!(run(&cfg_a, &lock_a, "stop").status.code(), Some(0));
+    let _ = std::fs::remove_dir_all(&root);
+}

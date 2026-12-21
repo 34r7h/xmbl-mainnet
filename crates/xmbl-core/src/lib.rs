@@ -24,6 +24,8 @@
 pub mod daemon;
 pub mod modules;
 pub mod node_config;
+#[cfg(all(feature = "net", unix))]
+pub mod repair;
 
 pub use xmbl_consensus as consensus;
 pub use xmbl_cubic_ledger as cubic_ledger;
