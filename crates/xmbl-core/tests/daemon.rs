@@ -657,14 +657,33 @@ fn daemon_and_a_js_node_hear_each_others_presence() {
         raw["multiaddrs"].as_array().unwrap().contains(&json!(addr)),
         "{addr} in {raw}"
     );
+    // ...its failure domain and what it offers: the shard store's disk_mb and the compute slots it leases (the same
+    // total compute_capacity reports), and what it is built as, which is no `version`.
+    let total = ok(&sock, json!({ "op": "compute_capacity" }))["totalSlots"].clone();
+    assert!(total.as_u64().is_some_and(|t| t > 0), "{total}");
+    assert_eq!(raw["failureDomain"], json!("rack-a"), "{raw}");
+    assert_eq!(
+        raw["resourceCaps"],
+        json!({ "disk_mb": 64, "slots": total })
+    );
+    assert_eq!(
+        (
+            raw["implementation"].clone(),
+            raw["implementation_version"].clone()
+        ),
+        (json!("rust"), json!(env!("CARGO_PKG_VERSION")))
+    );
+    assert!(raw.get("version").is_none(), "{raw}");
     assert_eq!(js.call(json!({ "cmd": "can_batch" })), json!(true));
     // JS core's validation-leader selection over that registry: the Rust node (lead false) is never a leader.
     assert_eq!(js.call(json!({ "cmd": "live_leads" })), json!([js_addr]));
 
     // A presence that lies about where it is: the stated peer id is ignored (the signer's stands), an address for
     // another peer id is dropped, and one with no peer id is kept as the signer's.
+    // It also states a failure domain and resource caps, which the registry carries as stated.
     js.call(json!({ "cmd": "set_extra", "fields": { "peerId": rust_peer,
-        "multiaddrs": ["/ip4/10.9.9.9/tcp/9", format!("/ip4/10.8.8.8/tcp/8/p2p/{rust_peer}")] } }));
+        "multiaddrs": ["/ip4/10.9.9.9/tcp/9", format!("/ip4/10.8.8.8/tcp/8/p2p/{rust_peer}")],
+        "failureDomain": "dc-2", "resourceCaps": { "disk_mb": 512, "slots": 3, "cpus": 8 } } }));
     let stated = json!(format!("/ip4/10.9.9.9/tcp/9/p2p/{js_peer}"));
     let until = Instant::now() + Duration::from_secs(10);
     let mut p = json!({});
@@ -687,6 +706,15 @@ fn daemon_and_a_js_node_hear_each_others_presence() {
     assert_eq!(e["peerId"], json!(js_peer));
     assert!(!e["multiaddrs"].to_string().contains("10.8.8.8"), "{p}");
     assert!(has_all(&p), "identify's addresses stay: {p}");
+    assert_eq!(e["failureDomain"], json!("dc-2"), "{p}");
+    assert_eq!(e["resourceCaps"], json!({ "disk_mb": 512, "slots": 3 }));
+    assert_eq!(
+        (
+            e["implementation"].clone(),
+            e["implementationVersion"].clone()
+        ),
+        (Value::Null, Value::Null)
+    );
 
     // Another node announcing the Rust node's address: the Rust node stops announcing, names the peer, and JS stops
     // hearing it (that entry's lastSeen no longer moves; JS does not hear its own impostor broadcasts).

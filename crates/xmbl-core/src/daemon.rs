@@ -20,12 +20,12 @@
 //!
 //! It speaks consensus gossip on `consensus:raw_tx` (floodsub-compatible, see xmbl-networking): it announces its
 //! presence every 4 s and on each new connection — the address its `public_key` derives (as the JS `Identity` derives
-//! it, whatever `address` the record stores) and the `public_key` of the keystore record at `identity_path`, its `roles`, `caps: ["batch"]`, its libp2p `peerId` and the `multiaddrs` it listens on — and keeps the registry of
+//! it, whatever `address` the record stores) and the `public_key` of the keystore record at `identity_path`, its `roles`, `caps: ["batch"]`, its libp2p `peerId`, the `multiaddrs` it listens on, its `failureDomain` (when its config names one) and `resourceCaps` (`disk_mb`, what its shard store holds, and `slots`, the compute slots it leases, 0 without compute) — and keeps the registry of
 //! every peer's presence. Each entry's `peerId` is the peer id that signed that presence (never the one it states), and
 //! its `multiaddrs` are the stated ones for that peer id plus those identify listed for it ([`peer_addrs`]), so a
 //! `presence` reply says where to dial every live peer, a JS one included. Its presence
 //! carries no `version` (a JS node hands a newer version it hears to its OTA loop, and this is not a JS release); it
-//! names itself in `implementation` and `implementation_version` instead. Without a keystore record it listens but
+//! names itself in `implementation` and `implementation_version` instead (a registry entry's `implementationVersion`). Without a keystore record it listens but
 //! does not announce. It listens through one presence round before its first announce, and does not announce while
 //! another node announces its address (two nodes on one keystore would flip that address's roles for every peer). Roles this daemon does not run (`validate`, `lead`, `contracts`) make it refuse to start rather than
 //! run without them.
@@ -43,8 +43,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use xmbl_consensus::gossip::{
-    decode, encode_presence, Gossip, PeerRegistry, Presence, CAPS, MAX_PRESENCE_ADDRS,
-    PRESENCE_INTERVAL_MS, PRESENCE_TTL_MS, TOPIC,
+    decode, encode_presence, presence_domain, Gossip, PeerRegistry, Presence, ResourceCaps, CAPS,
+    MAX_PRESENCE_ADDRS, PRESENCE_INTERVAL_MS, PRESENCE_TTL_MS, TOPIC,
 };
 use xmbl_identity::keystore::{load_master_key, Record};
 use xmbl_identity::mayo;
@@ -419,6 +419,10 @@ impl Daemon {
             None
         };
 
+        let disk_mb = f(&caps["disk_mb"], 1024.0).max(0.0) as u64;
+        let total_slots = slots.as_ref().map_or(0, |s| {
+            s.lock().unwrap_or_else(|p| p.into_inner()).total_slots()
+        });
         let presence = match read_public_record(&identity) {
             Ok((address, public_key)) => Some(Presence {
                 address,
@@ -429,6 +433,16 @@ impl Daemon {
                 seen: None,
                 peer_id: Some(node.peer_id().to_string()),
                 multiaddrs: Vec::new(),
+                failure_domain: cfg["failure_domain"]
+                    .as_str()
+                    .filter(|s| presence_domain(&json!(s)).is_some())
+                    .map(String::from),
+                resource_caps: Some(ResourceCaps {
+                    disk_mb: Some(disk_mb),
+                    slots: Some(total_slots),
+                }),
+                implementation: Some("rust".into()),
+                implementation_version: Some(VERSION.into()),
             }),
             Err(e) => {
                 eprintln!("xmbl-node: no presence announced ({e}); listening to gossip only");
@@ -528,9 +542,6 @@ impl Daemon {
         };
         let node = self.node.clone();
         let conflict = self.address_conflict.clone();
-        let mut extra = Map::new();
-        extra.insert("implementation".into(), json!("rust"));
-        extra.insert("implementation_version".into(), json!(VERSION));
         std::thread::Builder::new()
             .name("xmbl-gossip-out".into())
             .spawn(move || {
@@ -571,7 +582,7 @@ impl Daemon {
                             .map(|a| a.to_string())
                             .collect();
                         let sent = futures::executor::block_on(
-                            node.publish(TOPIC, encode_presence(&me, now, Some(&extra))),
+                            node.publish(TOPIC, encode_presence(&me, now, None)),
                         );
                         last = if sent.is_ok() { now } else { 0 };
                     }

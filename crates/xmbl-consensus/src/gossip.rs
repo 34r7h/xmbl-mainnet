@@ -61,6 +61,58 @@ pub fn presence_addrs(v: &Value) -> Vec<String> {
     out
 }
 
+/// A failure domain as a presence states it: 1–64 bytes with no control character, and nothing else.
+pub fn presence_domain(v: &Value) -> Option<String> {
+    let s = v.as_str()?;
+    let ok = !s.is_empty() && s.len() <= 64 && !s.chars().any(char::is_control);
+    ok.then(|| s.to_string())
+}
+
+/// What a node offers, as its presence states it: `disk_mb`, the megabytes its shard store holds, and `slots`, the
+/// compute slots it leases (0 when it does not run compute).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ResourceCaps {
+    pub disk_mb: Option<u64>,
+    pub slots: Option<u64>,
+}
+
+impl ResourceCaps {
+    pub fn to_json(&self) -> Value {
+        let mut m = Map::new();
+        if let Some(d) = self.disk_mb {
+            m.insert("disk_mb".into(), json!(d));
+        }
+        if let Some(s) = self.slots {
+            m.insert("slots".into(), json!(s));
+        }
+        Value::Object(m)
+    }
+}
+
+/// The largest integer a JSON number carries exactly (2^53 − 1).
+const MAX_SAFE: u64 = (1 << 53) - 1;
+
+/// The resource caps a presence states: `disk_mb` and `slots`, each a whole number from 0 to 2^53 − 1. Any other
+/// key or value is dropped; `None` when neither is left.
+pub fn presence_caps(v: &Value) -> Option<ResourceCaps> {
+    let n = |k: &str| v.get(k)?.as_u64().filter(|n| *n <= MAX_SAFE);
+    let c = ResourceCaps {
+        disk_mb: n("disk_mb"),
+        slots: n("slots"),
+    };
+    (c != ResourceCaps::default()).then_some(c)
+}
+
+/// An implementation name as a presence states it (`rust`): 1–32 of a–z, 0–9, `-` and `_`.
+pub fn presence_implementation(v: &Value) -> Option<String> {
+    let s = v.as_str()?;
+    let ok = !s.is_empty()
+        && s.len() <= 32
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+    ok.then(|| s.to_string())
+}
+
 /// A node's presence: who it is, what it runs, and what it reads. `peer_id` and `multiaddrs` are where it can be
 /// dialled (a Rust node states them; a JS node does not, and a JS receiver ignores them).
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -73,6 +125,12 @@ pub struct Presence {
     pub seen: Option<String>,
     pub peer_id: Option<String>,
     pub multiaddrs: Vec<String>,
+    /// The failure domain it places shards and slots in (`failure_domain` in its config).
+    pub failure_domain: Option<String>,
+    pub resource_caps: Option<ResourceCaps>,
+    /// What it is built as (`rust`) and that build's version. A Rust node states these and no `version`.
+    pub implementation: Option<String>,
+    pub implementation_version: Option<String>,
 }
 
 /// One gossip message as a receiver handles it (a `batch` is already expanded).
@@ -149,6 +207,10 @@ fn handle(m: &Value, out: &mut Vec<Gossip>, top: bool) {
                 seen: presence_version(&m["seen"]),
                 peer_id: presence_peer_id(&m["peerId"]),
                 multiaddrs: presence_addrs(&m["multiaddrs"]),
+                failure_domain: presence_domain(&m["failureDomain"]),
+                resource_caps: presence_caps(&m["resourceCaps"]),
+                implementation: presence_implementation(&m["implementation"]),
+                implementation_version: presence_version(&m["implementation_version"]),
             }))
         }
         "batch" if top => {
@@ -186,8 +248,8 @@ fn handle(m: &Value, out: &mut Vec<Gossip>, top: bool) {
 
 /// The presence message this node publishes, as `broadcastPresence` builds it: the presence fields, `caps`, `ts`,
 /// and any `extra` fields (a JS receiver ignores fields it does not read). `version` and `seen` are left out when
-/// `None` — a JS node hands a newer version it hears to its OTA loop. `peerId` is left out when `None`, and
-/// `multiaddrs` when empty.
+/// `None` — a JS node hands a newer version it hears to its OTA loop. `peerId`, `failureDomain`, `resourceCaps`,
+/// `implementation` and `implementation_version` are left out when `None`, and `multiaddrs` when empty.
 pub fn encode_presence(p: &Presence, ts_ms: u64, extra: Option<&Map<String, Value>>) -> Vec<u8> {
     let mut m = Map::new();
     m.insert("type".into(), json!("presence"));
@@ -207,6 +269,18 @@ pub fn encode_presence(p: &Presence, ts_ms: u64, extra: Option<&Map<String, Valu
     }
     if !p.multiaddrs.is_empty() {
         m.insert("multiaddrs".into(), json!(p.multiaddrs));
+    }
+    if let Some(v) = &p.failure_domain {
+        m.insert("failureDomain".into(), json!(v));
+    }
+    if let Some(c) = &p.resource_caps {
+        m.insert("resourceCaps".into(), c.to_json());
+    }
+    if let Some(v) = &p.implementation {
+        m.insert("implementation".into(), json!(v));
+    }
+    if let Some(v) = &p.implementation_version {
+        m.insert("implementation_version".into(), json!(v));
     }
     if let Some(e) = extra {
         for (k, v) in e {
@@ -230,6 +304,10 @@ pub struct PeerEntry {
     pub last_seen: u64,
     pub peer_id: Option<String>,
     pub multiaddrs: Vec<String>,
+    pub failure_domain: Option<String>,
+    pub resource_caps: Option<ResourceCaps>,
+    pub implementation: Option<String>,
+    pub implementation_version: Option<String>,
 }
 
 /// The address → peer registry presence gossip fills (core/index.js `peerRegistry`).
@@ -262,6 +340,10 @@ impl PeerRegistry {
                 last_seen: now_ms,
                 peer_id: p.peer_id.clone(),
                 multiaddrs: p.multiaddrs.clone(),
+                failure_domain: p.failure_domain.clone(),
+                resource_caps: p.resource_caps,
+                implementation: p.implementation.clone(),
+                implementation_version: p.implementation_version.clone(),
             },
         );
         true
@@ -279,15 +361,18 @@ impl PeerRegistry {
         every_live_peer_has(self, cap, ttl_ms, now_ms)
     }
 
-    /// The registry as JSON, live peers only, keyed by address. `peerId` is null and `multiaddrs` empty for a peer
-    /// whose presence did not say.
+    /// The registry as JSON, live peers only, keyed by address. `peerId`, `failureDomain`, `resourceCaps`,
+    /// `implementation` and `implementationVersion` are null and `multiaddrs` empty for a peer whose presence did not
+    /// say.
     pub fn to_json(&self, ttl_ms: u64, now_ms: u64) -> Value {
         let mut m = Map::new();
         for (a, e) in self.live(ttl_ms, now_ms) {
             m.insert(
                 a.clone(),
                 json!({ "publicKey": e.public_key, "roles": e.roles, "caps": e.caps, "version": e.version,
-                        "lastSeen": e.last_seen, "peerId": e.peer_id, "multiaddrs": e.multiaddrs }),
+                        "lastSeen": e.last_seen, "peerId": e.peer_id, "multiaddrs": e.multiaddrs,
+                        "failureDomain": e.failure_domain, "resourceCaps": e.resource_caps.map(|c| c.to_json()),
+                        "implementation": e.implementation, "implementationVersion": e.implementation_version }),
             );
         }
         Value::Object(m)
@@ -403,6 +488,88 @@ mod tests {
             ),
             (Value::Null, json!([]))
         );
+    }
+
+    #[test]
+    fn presence_states_a_failure_domain_resource_caps_and_implementation() {
+        let p = Presence {
+            address: "xmbabc".into(),
+            failure_domain: Some("helen/rack-1".into()),
+            resource_caps: Some(ResourceCaps {
+                disk_mb: Some(2048),
+                slots: Some(0),
+            }),
+            implementation: Some("rust".into()),
+            implementation_version: Some("0.1.44".into()),
+            ..Presence::default()
+        };
+        let wire: Value = serde_json::from_slice(&encode_presence(&p, 1, None)).unwrap();
+        assert_eq!(wire["failureDomain"], json!("helen/rack-1"));
+        assert_eq!(wire["resourceCaps"], json!({ "disk_mb": 2048, "slots": 0 }));
+        assert_eq!(
+            (
+                wire["implementation"].clone(),
+                wire["implementation_version"].clone()
+            ),
+            (json!("rust"), json!("0.1.44"))
+        );
+        assert!(wire.get("version").is_none(), "{wire}");
+        let back = decode(&encode_presence(&p, 1, None));
+        assert!(
+            matches!(&back[..], [Gossip::Presence(q)] if *q == p),
+            "{back:?}"
+        );
+
+        let mut r = PeerRegistry::new(None);
+        r.observe(&p, 5);
+        let j = &r.to_json(10, 5)["xmbabc"];
+        assert_eq!(j["failureDomain"], json!("helen/rack-1"));
+        assert_eq!(j["resourceCaps"], json!({ "disk_mb": 2048, "slots": 0 }));
+        assert_eq!(
+            (
+                j["implementation"].clone(),
+                j["implementationVersion"].clone()
+            ),
+            (json!("rust"), json!("0.1.44"))
+        );
+
+        // Bad values are dropped, each on its own.
+        let raw = format!(
+            r#"{{"type":"presence","address":"xmbabc","failureDomain":"{}","resourceCaps":{{"disk_mb":-1,"slots":3.5,"cpus":4}},"implementation":"Rust!","implementation_version":"v1"}}"#,
+            "d".repeat(65)
+        );
+        let got = decode(raw.as_bytes());
+        assert!(
+            matches!(&got[..], [Gossip::Presence(q)] if q.failure_domain.is_none()
+                && q.resource_caps.is_none() && q.implementation.is_none() && q.implementation_version.is_none()),
+            "{got:?}"
+        );
+        assert_eq!(presence_domain(&json!("a\nb")), None);
+        assert_eq!(presence_domain(&json!("")), None);
+        assert_eq!(
+            presence_caps(&json!({ "disk_mb": 9007199254740992u64, "slots": 2 })),
+            Some(ResourceCaps {
+                disk_mb: None,
+                slots: Some(2)
+            })
+        );
+        let mut r = PeerRegistry::new(None);
+        r.observe(
+            &Presence {
+                address: "xmbdef".into(),
+                ..Presence::default()
+            },
+            5,
+        );
+        let j = &r.to_json(10, 5)["xmbdef"];
+        for k in [
+            "failureDomain",
+            "resourceCaps",
+            "implementation",
+            "implementationVersion",
+        ] {
+            assert_eq!(j[k], Value::Null, "{k}");
+        }
     }
 
     #[test]
