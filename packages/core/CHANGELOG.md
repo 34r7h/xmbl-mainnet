@@ -1,5 +1,25 @@
 # @xmbl/core
 
+## 0.1.46
+
+### Patch Changes
+
+- bbae7eb: xmbl-node (Rust): the repairing node is a holder and a candidate like any other peer. A shard it holds is checked,
+  read and put in its own store (libp2p cannot dial itself), so a record that names the node no longer fails every pass
+  with "only 0 qualify". `ShardClient::with_local(store)` answers calls to the node's own peer id from its store, and a
+  `Placement` over such a client places on the node too.
+- 3fcbbfb: xmbl-node (Rust): a placement record tracked without `peers` is now repaired onto any connected peer that takes
+  shards durably and has room (the storage peers presence names are dialled first). Before, it was repaired only onto
+  presence storage peers, so a node that had heard no presence could not repair it at all.
+  - @xmbl/consensus@0.1.46
+  - @xmbl/contracts@0.1.46
+  - @xmbl/cubic-ledger@0.1.46
+  - @xmbl/identity@0.1.46
+  - @xmbl/networking@0.1.46
+  - @xmbl/state-machine@0.1.46
+  - @xmbl/storage-compute@0.1.46
+  - @xmbl/zero-knowledge@0.1.46
+
 ## 0.1.45
 
 ### Patch Changes
