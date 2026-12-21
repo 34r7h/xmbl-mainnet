@@ -93,6 +93,7 @@ pub const NODE_CONFIG_SCHEMA: &[Field] = &[
     leaf("announce_addrs", FieldType::StringArray, || json!([])),
     leaf("failure_domain", FieldType::String, || json!("")),
     leaf("storage_writers", FieldType::StringArray, || json!([])),
+    leaf("storage_writer_authorities", FieldType::StringArray, || json!([])),
     leaf("dial_timeout_ms", FieldType::Number, || json!(0)),
     Field {
         name: "compute_slots",

@@ -7,7 +7,8 @@
 //!
 //! - `/xmbl/shard/1.0.0` from a durable shard store in `<data_dir>/xsc-shards` (never the JS LevelDB at
 //!   `<data_dir>/storage`), capacity `resource_caps.disk_mb`, taking peers' shards when `roles.storage` is on, from
-//!   `storage_writers` when that list is set;
+//!   `storage_writers` when that list is set, and from any peer presenting a grant signed by one of
+//!   `storage_writer_authorities` (see `xmbl_storage_compute::writer_grant`);
 //! - `/xmbl/compute/1.0.0` from `compute_slots` when `roles.compute` is on and `compute_slots.slot_mem_mb > 0`,
 //!   leasable by `compute_lessees` when that list is set.
 //!
@@ -388,6 +389,8 @@ impl Daemon {
                 .map(String::from),
             dir: Some(dir.join("xsc-shards")),
         });
+        let mut store = store;
+        store.set_writer_authorities(strs(&cfg["storage_writer_authorities"]).unwrap_or_default());
         if !store.durable() {
             return Err(format!(
                 "shard store at {} did not open: {}",
@@ -776,6 +779,7 @@ impl Daemon {
                     "enabled": true, "shards_stored": st.shards_stored, "capacity_bytes": cap, "used_bytes": used,
                     "used_pct": if cap > 0 { (used as f64 / cap as f64 * 1000.0).round() / 10.0 } else { 0.0 },
                     "accept_peer_puts": st.index.accept_peer_puts, "writers": self.cfg["storage_writers"].as_array().filter(|a| !a.is_empty()),
+                    "writer_authorities": st.writer_authorities(),
                     "down_peers": down, "ops_served": st.ops_served, "shards": st.index.len(),
                 });
                 drop(st);

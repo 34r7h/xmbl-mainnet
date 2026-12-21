@@ -11,6 +11,8 @@
 //! [`ShardStore::serve`] answers one decoded request the way the JS server does: the same ops, the same replies, the
 //! same refusal text. Who may do what: `get`, `stat`, `has` and `probe` are open to any peer; `put`, `unref` and
 //! `list` need peer puts on and the peer on the writer allowlist (when there is one), and act on that peer's refs only.
+//! With feature `net`, a peer off the allowlist is also admitted when its request carries a `grant` signed by one of
+//! the store's writer authorities ([`ShardStore::set_writer_authorities`], see [`crate::writer_grant`]).
 use crate::js;
 use crate::shard_index::{shard_id, Listing, Refs, ShardIndex, ShardMeta, Stored, Unref};
 use serde_json::{json, Map, Value};
@@ -46,6 +48,8 @@ pub struct ShardStore {
     pub ops_served: BTreeMap<String, u64>,
     /// Shards newly stored since open.
     pub shards_stored: u64,
+    /// Peer ids whose signed grants admit a writer off the allowlist (feature `net`).
+    writer_authorities: Vec<String>,
 }
 
 fn meta_file(meta: &ShardMeta, extra: &Map<String, Value>) -> Value {
@@ -115,6 +119,7 @@ impl ShardStore {
             meta: HashMap::new(),
             ops_served: BTreeMap::new(),
             shards_stored: 0,
+            writer_authorities: Vec::new(),
         };
         if let Some(dir) = s.dir.clone() {
             match s.load(&dir) {
@@ -342,11 +347,50 @@ impl ShardStore {
             "failureDomain": self.failure_domain, "acceptPeerPuts": self.index.accept_peer_puts, "durable": self.durable })
     }
 
+    /// Admit grants signed by these peer ids for writers off the allowlist (empty = no grants). Without feature `net`
+    /// a grant cannot be checked and is refused.
+    pub fn set_writer_authorities(&mut self, authorities: Vec<String>) {
+        self.writer_authorities = authorities;
+    }
+
+    pub fn writer_authorities(&self) -> &[String] {
+        &self.writer_authorities
+    }
+
+    /// May `peer` put, unref or list with `req`? The allowlist first, then the request's `grant`. A grant never
+    /// overrides peer puts being off.
+    pub fn admit_writer(&self, peer: &str, req: &Value) -> Result<(), String> {
+        let refused = match self.index.assert_writer(peer) {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        };
+        let grant = req.get("grant").filter(|g| !g.is_null());
+        let grant = match grant {
+            Some(g) if self.index.accept_peer_puts && !self.writer_authorities.is_empty() => g,
+            _ => return Err(refused),
+        };
+        self.check_grant(grant, peer)
+            .map_err(|e| format!("{refused} (grant refused: {e})"))
+    }
+
+    #[cfg(feature = "net")]
+    fn check_grant(&self, grant: &Value, peer: &str) -> Result<(), String> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        crate::writer_grant::verify_grant_json(grant, peer, &self.writer_authorities, now)
+    }
+
+    #[cfg(not(feature = "net"))]
+    fn check_grant(&self, _grant: &Value, _peer: &str) -> Result<(), String> {
+        Err("this build cannot check grants (feature net is off)".into())
+    }
+
     /// Does answering `req` from `peer` read a second frame (an allowed put)? The JS refuses a writer before it reads
     /// the bytes.
     pub fn wants_data(&self, peer: &str, req: &Value) -> bool {
-        req.get("op").and_then(Value::as_str) == Some("put")
-            && self.index.assert_writer(peer).is_ok()
+        req.get("op").and_then(Value::as_str) == Some("put") && self.admit_writer(peer, req).is_ok()
     }
 
     /// Answer one request from `peer`. `data` is the put's second frame (read when [`ShardStore::wants_data`] said
@@ -391,7 +435,7 @@ impl ShardStore {
             "has" => (json!({ "has": self.index.has(id()) }), None),
             "probe" => (Value::Object(self.respond_to_probe(req)), None),
             "put" => {
-                self.index.assert_writer(peer)?;
+                self.admit_writer(peer, req)?;
                 let data =
                     data.unwrap_or_else(|| Err("stream closed before the expected frame".into()))?;
                 let mut meta = req
@@ -406,7 +450,7 @@ impl ShardStore {
                 (json!({ "shardId": id, "from": peer }), None)
             }
             "unref" => {
-                self.index.assert_writer(peer)?;
+                self.admit_writer(peer, req)?;
                 let u = self.unref_local(id(), Some(peer), opt_str("ref").as_deref())?;
                 let mut v = json!({ "shardId": u.shard_id, "deleted": u.deleted, "refs": u.refs });
                 if u.missing {
@@ -415,7 +459,7 @@ impl ShardStore {
                 (v, None)
             }
             "list" => {
-                self.index.assert_writer(peer)?;
+                self.admit_writer(peer, req)?;
                 let after = js::truthy(req.get("after")).then(|| js::string(req.get("after")));
                 let limit = (!js::nullish(req.get("limit"))).then(|| js::number(req.get("limit")));
                 let l = self.list_local(
