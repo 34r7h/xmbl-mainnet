@@ -887,7 +887,7 @@ impl Daemon {
                     );
                 }
                 json!({ "ok": true, "tracking": tr.records.len(), "interval_ms": self.repairer.interval_ms,
-                    "last_pass": tr.last_pass, "records": records })
+                    "last_pass": tr.last_pass, "records": records, "orphans": tr.orphans })
             }
             _ => json!({ "ok": false, "error": "unknown op" }),
         }

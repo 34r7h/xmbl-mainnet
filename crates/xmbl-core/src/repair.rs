@@ -16,6 +16,12 @@
 //! record, and `placement_untrack` with `delete: true` drops the node's refs on those shards (the client drops its
 //! own with `Placement::delete`, as before). Records live in `<data_dir>/placements`, one file per object, written
 //! atomically, and are repaired again after a restart.
+//!
+//! A ref the node holds on a shard it no longer lists (a shard it placed that moved again, a holder that was down
+//! when `placement_untrack` with `delete` ran, a shard it placed for a record replaced while the pass ran) is an
+//! orphan: it is kept in `<data_dir>/placements/orphans.list`, and every pass tries to drop it again until the holder
+//! answers or [`ORPHAN_TTL_MS`] has gone by. One that a tracked record lists again is dropped from the list, not
+//! unref'd.
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -33,6 +39,9 @@ pub const DEFAULT_AFTER_MS: u64 = 600_000;
 pub const DEFAULT_INTERVAL_MS: u64 = 60_000;
 /// The most shards (k + m) a record may have.
 pub const MAX_SHARDS: u64 = 256;
+/// How long the node keeps trying to drop an orphan ref on a holder that does not answer.
+pub const ORPHAN_TTL_MS: u64 = 30 * 24 * 3_600_000;
+const ORPHANS: &str = "orphans.list";
 
 /// One tracked record and how to repair it.
 #[derive(Debug, Clone)]
@@ -114,6 +123,8 @@ pub struct Tracker {
     dir: PathBuf,
     pub records: BTreeMap<String, Tracked>,
     pub last_pass: Option<Value>,
+    /// Refs this node holds on shards no tracked record lists: `{ peer, shardId, ref, objectId, since }`.
+    pub orphans: Vec<Value>,
 }
 
 impl Tracker {
@@ -150,11 +161,59 @@ impl Tracker {
                 },
             );
         }
+        let orphans = std::fs::read(dir.join(ORPHANS))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Vec<Value>>(&b).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|o| o["peer"].is_string() && o["shardId"].is_string())
+            .collect();
         Ok(Tracker {
             dir: dir.to_path_buf(),
             records,
             last_pass: None,
+            orphans,
         })
+    }
+
+    fn save_orphans(&self) -> Result<(), String> {
+        let path = self.dir.join(ORPHANS);
+        let tmp = path.with_extension("list.tmp");
+        std::fs::write(&tmp, json!(self.orphans).to_string()).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    }
+
+    /// Add refs to the orphan list (one per holder and shard) and save it.
+    pub fn orphan(&mut self, add: Vec<Value>) {
+        if add.is_empty() {
+            return;
+        }
+        for o in add {
+            if !self
+                .orphans
+                .iter()
+                .any(|x| x["peer"] == o["peer"] && x["shardId"] == o["shardId"])
+            {
+                self.orphans.push(o);
+            }
+        }
+        if let Err(e) = self.save_orphans() {
+            eprintln!("xmbl-node: could not save the orphan ref list: {e}");
+        }
+    }
+
+    /// Every (holder, shard id) a tracked record lists.
+    fn listed(&self) -> HashSet<(String, String)> {
+        self.records
+            .values()
+            .flat_map(|t| t.record["shards"].as_array().cloned().unwrap_or_default())
+            .filter_map(|s| {
+                Some((
+                    s["peer"].as_str()?.to_string(),
+                    s["shardId"].as_str()?.to_string(),
+                ))
+            })
+            .collect()
     }
 
     fn file(&self, id: &str) -> PathBuf {
@@ -260,7 +319,11 @@ impl Repairer {
             .name("xmbl-repair".into())
             .spawn(move || loop {
                 std::thread::sleep(Duration::from_millis(me.interval_ms));
-                if !lock(&me.tracker).records.is_empty() {
+                let idle = {
+                    let t = lock(&me.tracker);
+                    t.records.is_empty() && t.orphans.is_empty()
+                };
+                if !idle {
                     me.pass(None, None);
                 }
             })
@@ -385,9 +448,31 @@ impl Repairer {
                 }
             };
             let mut record = record;
+            let reference = t.record["ref"].as_str().unwrap_or(&id).to_string();
+            let orphan = |s: &Value| json!({ "peer": s["peer"], "shardId": s["shardId"], "ref": reference, "objectId": id, "since": now_ms() });
+            // The node's refs on the shards it placed that moved: the old holder keeps them otherwise.
+            let mut moved: Vec<Value> = Vec::new();
+            // The shards this pass placed, should the record they went into not be written back.
+            let mut placed: Vec<Value> = Vec::new();
             let report = match result {
                 Ok(r) => {
+                    let shard = |rec: &Value, i: &Value| {
+                        rec["shards"]
+                            .as_array()
+                            .and_then(|a| a.iter().find(|s| s["i"] == *i))
+                            .cloned()
+                    };
                     for x in r["repaired"].as_array().into_iter().flatten() {
+                        if let (Some(old), Some(new)) =
+                            (shard(&t.record, &x["i"]), shard(&record, &x["i"]))
+                        {
+                            if old["placedBy"] == json!(me)
+                                && (old["peer"] != new["peer"] || old["shardId"] != new["shardId"])
+                            {
+                                moved.push(orphan(&old));
+                            }
+                            placed.push(orphan(&new));
+                        }
                         if let Some(s) = record["shards"]
                             .as_array_mut()
                             .and_then(|a| a.iter_mut().find(|s| s["i"] == x["i"]))
@@ -422,18 +507,90 @@ impl Repairer {
                         eprintln!("xmbl-node: could not save the placement record of {id}: {e}");
                     }
                 }
+            } else {
+                moved.extend(placed);
             }
+            tr.orphan(moved);
             reports.push(report);
         }
-        let summary = json!({ "at": now_ms(), "records": reports.len(), "repaired": repaired, "failed": failed, "errors": errors });
+        let (unrefd, orphans) = self.sweep();
+        let summary = json!({ "at": now_ms(), "records": reports.len(), "repaired": repaired, "failed": failed,
+            "errors": errors, "unrefd": unrefd, "orphans": orphans });
         lock(&self.tracker).last_pass = Some(summary.clone());
         let mut out = summary;
         out["reports"] = json!(reports);
         out
     }
 
-    /// Stop tracking `id`; with `delete`, first drop this node's refs on the shards it placed. Waits for a running
-    /// pass, so nothing is re-placed after. `None` when `id` is not tracked.
+    /// Try to drop each orphan ref again; returns how many went and how many are left. One a tracked record lists
+    /// again leaves the list without an unref; one whose holder has not answered for [`ORPHAN_TTL_MS`] is given up.
+    fn sweep(&self) -> (usize, usize) {
+        let (todo, listed) = {
+            let t = lock(&self.tracker);
+            if t.orphans.is_empty() {
+                return (0, 0);
+            }
+            (t.orphans.clone(), t.listed())
+        };
+        let (relisted, todo): (Vec<Value>, Vec<Value>) = todo.into_iter().partition(|o| {
+            listed.contains(&(
+                o["peer"].as_str().unwrap_or("").to_string(),
+                o["shardId"].as_str().unwrap_or("").to_string(),
+            ))
+        });
+        let peers: Vec<String> = todo
+            .iter()
+            .filter_map(|o| o["peer"].as_str().map(String::from))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        self.reach(&peers);
+        let client = ShardClient::new(self.node.clone()).with_local(self.store.clone());
+        let calls = todo.clone();
+        let job = async move {
+            futures::future::join_all(calls.iter().map(|o| {
+                client.unref_shard(
+                    o["peer"].as_str().unwrap_or(""),
+                    o["shardId"].as_str().unwrap_or(""),
+                    o["ref"].as_str(),
+                )
+            }))
+            .await
+            .into_iter()
+            .map(|r| r.is_ok())
+            .collect::<Vec<bool>>()
+        };
+        let done = futures::executor::block_on(self.node.runtime().spawn(job))
+            .unwrap_or_else(|_| vec![false; todo.len()]);
+        let now = now_ms();
+        let gone: Vec<&Value> = todo
+            .iter()
+            .zip(&done)
+            .filter(|(o, ok)| {
+                **ok || now.saturating_sub(o["since"].as_u64().unwrap_or(now)) >= ORPHAN_TTL_MS
+            })
+            .map(|(o, _)| o)
+            .chain(&relisted)
+            .collect();
+        let unrefd = done.iter().filter(|ok| **ok).count();
+        let mut t = lock(&self.tracker);
+        let before = t.orphans.len();
+        t.orphans.retain(|o| {
+            !gone
+                .iter()
+                .any(|g| g["peer"] == o["peer"] && g["shardId"] == o["shardId"])
+        });
+        if t.orphans.len() != before {
+            if let Err(e) = t.save_orphans() {
+                eprintln!("xmbl-node: could not save the orphan ref list: {e}");
+            }
+        }
+        (unrefd, t.orphans.len())
+    }
+
+    /// Stop tracking `id`; with `delete`, first drop this node's refs on the shards it placed (a holder that does not
+    /// answer keeps the ref on the orphan list). Waits for a running pass, so nothing is re-placed after. `None` when
+    /// `id` is not tracked.
     pub fn untrack(&self, id: &str, delete: bool) -> Option<Value> {
         let _one = lock(&self.pass);
         let t = lock(&self.tracker).untrack(id)?;
@@ -458,16 +615,29 @@ impl Repairer {
             .collect();
         self.reach(&holders);
         rec["shards"] = json!(mine);
+        let reference = t.record["ref"].as_str().unwrap_or(id).to_string();
+        let orphan = |s: &Value| json!({ "peer": s["peer"], "shardId": s["shardId"], "ref": reference, "objectId": id, "since": now_ms() });
         let p = match self.placement(&t.record, Some(holders), t.after_ms) {
             Ok(p) => p,
-            Err(e) => return Some(json!({ "objectId": id, "error": e })),
+            Err(e) => {
+                lock(&self.tracker).orphan(mine.iter().map(orphan).collect());
+                return Some(json!({ "objectId": id, "error": e }));
+            }
         };
         let job = async move { p.delete(&rec, None).await };
-        Some(
-            futures::executor::block_on(self.node.runtime().spawn(job)).unwrap_or_else(
-                |e| json!({ "objectId": id, "error": format!("delete task: {e}") }),
-            ),
-        )
+        let out = futures::executor::block_on(self.node.runtime().spawn(job))
+            .unwrap_or_else(|e| json!({ "objectId": id, "error": format!("delete task: {e}") }));
+        // The shards whose unref failed, or all of them when the delete did not run.
+        let left: Vec<Value> = match out["failed"].as_array() {
+            Some(f) => f
+                .iter()
+                .filter_map(|f| mine.iter().find(|s| s["i"] == f["i"]))
+                .map(orphan)
+                .collect(),
+            None => mine.iter().map(orphan).collect(),
+        };
+        lock(&self.tracker).orphan(left);
+        Some(out)
     }
 }
 
@@ -519,6 +689,30 @@ mod tests {
         let mut t3 = Tracker::open(&dir).unwrap();
         assert!(t3.untrack("obj").is_some());
         assert!(Tracker::open(&dir).unwrap().records.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orphans_are_kept_once_each_across_a_reopen_and_listed_shards_are_known() {
+        let dir =
+            std::env::temp_dir().join(format!("xmbl-orphans-{}-{}", std::process::id(), now_ms()));
+        let mut t = Tracker::open(&dir).unwrap();
+        let r = rec(1);
+        t.track(&r, 50, None).unwrap();
+        let o = |peer: &Value, id: &Value| json!({ "peer": peer, "shardId": id, "ref": "obj", "since": 1 });
+        t.orphan(vec![
+            o(&json!("p1"), &json!("s1")),
+            o(&json!("p1"), &json!("s1")),
+        ]);
+        t.orphan(vec![o(&json!("p2"), &json!("s1"))]);
+        let t2 = Tracker::open(&dir).unwrap();
+        assert_eq!(t2.orphans.len(), 2);
+        assert_eq!(t2.records.len(), 1, "orphans.list is not read as a record");
+        let s0 = &r["shards"][0];
+        assert!(t2.listed().contains(&(
+            s0["peer"].as_str().unwrap().to_string(),
+            s0["shardId"].as_str().unwrap().to_string()
+        )));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
