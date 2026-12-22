@@ -1913,4 +1913,255 @@ if (!CHECK && (SNP || !existsSync(snpFile))) {
   rmSync(dir, { recursive: true, force: true });
 } else if (!CHECK) console.log('kept  xmbl-identity/snp.json (pass --snp to re-mint the chain)');
 
+// THE CONSENSUS PIPELINE (rows 15–17): the real ConsensusWorkflow, ValidationWorker, LeadWorker and Ledger on temp
+// LevelDBs, driven the way core/index.js drives them (submit, the raw_tx and validation_report gossip handlers),
+// with Date.now and hrtime pinned per step. MAYO signing is randomised, so the signed transactions are minted once
+// and kept in the vector as fixtures; a rerun reuses them. Each step records the reply, the events, the gossip sent,
+// the workflow's memory and both keyspaces.
+{
+  const { ConsensusWorkflow } = await import('../packages/consensus/src/workflow.js');
+  const { ValidationWorker } = await import('../packages/consensus/src/validation-worker.js');
+  const { LeadWorker } = await import('../packages/core/lead-worker.js');
+  const { Ledger } = await import('../packages/cubic-ledger/src/ledger.js');
+  for (const k of Object.keys(process.env)) if (k.startsWith('XPC_')) delete process.env[k];
+  const DIGW = (s) => createHash('sha256').update(s).digest('hex');
+  const STATE_ROOT = DIGW('fixed xvsm root');
+  const file = join(ROOT, 'crates', 'xmbl-consensus', 'tests', 'vectors', 'workflow.json');
+  let fx = null;
+  try { fx = JSON.parse(readFileSync(file, 'utf8')).fixtures; } catch { fx = null; }
+  const ok = fx && await (async () => {
+    for (const t of fx.txs) if (t.sig && !(await Identity.verifyTransaction(t, fx.keys[t.from === fx.keys.A.address ? 'A' : t.from === fx.keys.B.address ? 'B' : 'C'].publicKey))) return t.bad === true;
+    return true;
+  })();
+  if (!ok) {
+    const ids = { A: await Identity.create(), B: await Identity.create(), C: await Identity.create() };
+    const keys = {};
+    for (const [n, i] of Object.entries(ids)) keys[n] = { address: i.address, publicKey: i.publicKey, secretKey: i.privateKey };
+    const anchor = (tag, i) => micromineTx({ type: 'anchor', event: ['message', 'task', 'file'][i % 3], hash: DIGW(`${tag}${i}`), ts: 1790000000 + i });
+    const txs = [];
+    for (let i = 0; i < 30; i++) txs.push(await ids.A.signTransaction(anchor('wa', i)));
+    for (let i = 0; i < 6; i++) txs.push(await ids.B.signTransaction(anchor('wb', i)));
+    txs.push(await ids.C.signTransaction(anchor('wc', 0)));                                  // 36: a signer no node knows
+    const forged = await ids.A.signTransaction(anchor('wf', 0));
+    txs.push({ ...forged, sig: txs[1].sig, bad: true });                                       // 37: A's address, a sig over another body
+    fx = { keys, txs };
+  }
+  const T = fx.txs.map((t) => { const { bad, ...rest } = t; return rest; });
+  const keys = fx.keys;
+  const A = keys.A.address, B = keys.B.address;
+  const resolve = (addr) => (addr === A ? keys.A.publicKey : addr === B ? keys.B.publicKey : null);
+  const unsignedAnchor = micromineTx({ type: 'anchor', event: 'task', hash: DIGW('unsigned-ca'), ts: 1790000500 });
+  const unsignedPlain = { type: 'utxo', from: A, to: B, amount: 1 };
+  const T0 = 1790000000000;
+  const realNow = Date.now, realHr = process.hrtime.bigint;
+  let clock = T0;
+  Date.now = () => clock;
+  process.hrtime.bigint = () => BigInt(clock) * 1000000n;
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const settle = async () => { for (let i = 0; i < 8; i++) await sleep(4); };
+  const dumpDb = async (db) => { const out = []; for await (const [k, v] of db.iterator()) out.push([k.toString(), v.toString()]); return out; };
+  const evSummary = (name, d) => {
+    if (name === 'raw_tx:added') return { leaderId: d.leaderId, rawTxId: d.rawTxId };
+    if (name === 'tx:finalized') return { txId: d.txId, validationTimestamp: d.validationTimestamp };
+    return d;
+  };
+  const root = mkdtempSync(join(tmpdir(), 'xmbl-wf-vec-'));
+  const mkNode = async (name, ident, live) => {
+    const dir = join(root, name);
+    const n = { name, address: ident.address, events: [], out: [], validations: [], sealed: 0, applied: new Set(), pending: new Map(), ingested: new Set(), myReports: new Map() };
+    n.led = new Ledger({ dbPath: join(dir, 'ledger'), bootCompact: false });
+    n.led.on('cube:complete', (e) => { e.cube.stateRoot = STATE_ROOT; });
+    await n.led.ready();
+    n.led.getPublicKeyByAddress = resolve;
+    n.lw = new LeadWorker({ xclt: n.led, onBatchSealed: (k) => { n.sealed += k; } });
+    n.wf = new ConsensusWorkflow({ dbPath: join(dir, 'xpc'), xid: { address: ident.address }, xclt: n.led,
+      batchSealer: (t, o) => n.lw.handleFinalizedTx(t, o), finalizes: true, getPublicKeyByAddress: resolve, getLiveLeaders: live });
+    const emit = n.wf.emit.bind(n.wf);
+    n.wf.emit = (ev, d) => { n.events.push([ev, evSummary(ev, d)]); return emit(ev, d); };
+    n.lw.start(n.wf);
+    n.ready = await n.wf.ready;
+    await settle();
+    n.vw = new ValidationWorker({ workflow: n.wf, identityAddress: ident.address, onValidationCompleted: (r) => n.validations.push(r) });
+    n.vw.on('validation:reported', ({ rawTxId, taskId, validatorId, timestamp }) => {
+      n.events.push(['validation:reported', { rawTxId, taskId, validatorId, timestamp }]);
+      n.applied.add(`${rawTxId}:${validatorId}`);
+      n.myReports.set(rawTxId, { rawTxId, taskId, validatorId, timestamp });
+      n.out.push({ type: 'validation_report', rawTxId, taskId, validatorId, timestamp });
+    });
+    n.vw.on('validation:rejected', (d) => n.events.push(['validation:rejected', d]));
+    n.vw.start();
+    await settle();
+    n.applyReport = async (rawTxId, taskId, timestamp, validatorId) => {
+      const key = `${rawTxId}:${validatorId}`;
+      if (n.applied.has(key)) return;
+      n.applied.add(key);
+      try { await n.wf.completeValidation(rawTxId, taskId, timestamp, null, validatorId); } catch { n.applied.delete(key); }
+    };
+    n.recv = async (m) => {
+      if (m.type === 'raw_tx') {
+        if (!m.tx || m.leaderId === n.address) return;
+        const dedup = `${m.leaderId}:${m.tx.xid || m.tx.sig || ''}`;
+        if (n.ingested.has(dedup)) return;
+        n.ingested.add(dedup);
+        try {
+          const id = await n.wf.ingestRemoteTransaction(m.leaderId, m.tx, m.leaders);
+          const q = n.pending.get(id);
+          if (q) { n.pending.delete(id); for (const r of q) n.applyReport(id, r.taskId, r.timestamp, r.validatorId); }
+        } catch { /* ignored, as core does */ }
+      } else if (m.type === 'validation_report') {
+        const { rawTxId, taskId, validatorId, timestamp } = m;
+        if (!rawTxId || !validatorId || validatorId === n.address) return;
+        if (n.applied.has(`${rawTxId}:${validatorId}`)) return;
+        if (n.wf.rawTxLeaders.has(rawTxId)) {
+          const leaders = n.wf.rawTxLeaders.get(rawTxId);
+          if (Array.isArray(leaders) && !leaders.includes(validatorId)) return;
+          n.applyReport(rawTxId, taskId, timestamp, validatorId);
+        } else {
+          const q = n.pending.get(rawTxId) || [];
+          q.push({ taskId, timestamp, validatorId });
+          n.pending.set(rawTxId, q);
+        }
+      }
+    };
+    n.submit = async (tx) => {
+      let id = null, error = null;
+      try { id = await n.wf.submitTransaction(n.address, tx); } catch (e) { error = e.message; }
+      const leaders = id ? n.wf.rawTxLeaders.get(id) : undefined;
+      const m = { type: 'raw_tx', leaderId: n.address, tx };
+      if (leaders !== undefined) m.leaders = leaders;
+      if (tx && tx.sig) m.signerKey = resolve(n.address);
+      if (!error) n.out.push(m);
+      return { id, error };
+    };
+    n.close = async () => { n.vw.stop(); n.wf.mempool.stopTxSweeper(); await settle(); await n.wf.mempool.db.close(); await n.led.close(); };
+    return n;
+  };
+  const memOf = (n) => ({
+    stats: n.wf.getMempoolStats(),
+    raw: [...n.wf.mempool.rawTx].map(([l, m]) => [l, [...m].map(([id, e]) => [id, e.validationTimestamps, e.txTimestamp, e.validationLeaders ?? null])]),
+    raw_tx_to_id: [...n.wf.rawTxToId],
+    raw_tx_leaders: [...n.wf.rawTxLeaders],
+    processed: [...n.wf._processedRawTxIds].sort(),
+    tasks: [...n.wf.taskManager.tasks].map(([l, m]) => [l, [...m.values()]]),
+    by_tx: [...n.wf.taskManager._byTx].map(([id, m]) => [id, [...m].map(([l, list]) => [l, list.map((t) => t.task)])]),
+    locked: [...n.wf.mempool.lockedUtxo],
+    final: [...n.wf.mempool.tx.keys()],
+    pending_reports: [...n.pending],
+    applied: [...n.applied].sort(),
+    validations: n.validations.splice(0),
+    sealed: n.sealed,
+    ledger: { blocks: n.led.blocks.size, pool: n.led._membershipPool.map((b) => b.id), cubes: n.led.cubes.size },
+  });
+  // Keyspaces are recorded as the change since the node's previous step ([key, value] put, [key, null] deleted), so the
+  // vector stays small; a reopened node continues from what its last step left on disk.
+  const lastDump = new Map();
+  const diff = (tag, rows) => {
+    const prev = lastDump.get(tag) || new Map();
+    const cur = new Map(rows);
+    const out = [];
+    for (const [k, v] of cur) if (prev.get(k) !== v) out.push([k, v]);
+    for (const k of prev.keys()) if (!cur.has(k)) out.push([k, null]);
+    lastDump.set(tag, cur);
+    return out.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  };
+  const steps = [];
+  // `outbox` is what the node has queued to gossip and not yet had delivered; a solo node has no peer, so its queue is
+  // dropped once recorded.
+  const record = async (step, nodes, solo = false) => {
+    step.nodes = {};
+    for (const n of nodes) {
+      step.nodes[n.name] = { events: n.events.splice(0).map((e) => JSON.stringify(e)).sort(), outbox: n.out.slice(), mem: memOf(n),
+        mempool: diff(`${n.name}/mempool`, await dumpDb(n.wf.mempool.db)), ledger: diff(`${n.name}/ledger`, await dumpDb(n.led.db)) };
+      if (solo) n.out.length = 0;
+    }
+    steps.push(step);
+  };
+  let stepNo = 0;
+  const tick = () => { clock = T0 + (++stepNo) * 1000; };
+  try {
+    // SOLO: one node, its own lead set (liveLeadsFrom with nobody else is [self]).
+    let a = await mkNode('A', { address: A }, () => [A]);
+    tick(); await record({ phase: 'solo', op: 'boot', clock, ready: a.ready }, [a], true);
+    for (let i = 0; i < 29; i++) { tick(); const r = await a.submit(T[i]); await settle(); await record({ phase: 'solo', op: 'submit', clock, tx: i, reply: r }, [a], true); }
+    for (const [label, tx] of [['dup', T[3]], ['unknown-signer', T[36]], ['forged-sig', T[37]], ['unsigned-ca', unsignedAnchor], ['unsigned-plain', unsignedPlain], ['not-object', 'nope']]) {
+      tick(); const r = await a.submit(tx); await settle(); await record({ phase: 'solo', op: 'submit', clock, label, input: tx, reply: r }, [a], true);
+    }
+    // a peer's tx A can only half-validate: P is an assigned leader that never reports, so it stays raw across the reboot
+    tick();
+    await a.recv({ type: 'raw_tx', leaderId: B, tx: T[30], leaders: [B, A] }); await settle();
+    await record({ phase: 'solo', op: 'recv', clock, msg: { type: 'raw_tx', leaderId: B, tx: 30, leaders: [B, A] } }, [a], true);
+    tick();
+    const stranded = Object.keys(Object.fromEntries(a.wf.rawTxToId))[0];
+    await a.recv({ type: 'validation_report', rawTxId: stranded, taskId: `${stranded}:xmbIntruder:validate`, validatorId: 'xmbIntruder', timestamp: clock }); await settle();
+    await record({ phase: 'solo', op: 'recv', clock, msg: { type: 'validation_report', rawTxId: stranded, taskId: `${stranded}:xmbIntruder:validate`, validatorId: 'xmbIntruder', timestamp: clock } }, [a], true);
+    await a.close();
+    tick();
+    a = await mkNode('A', { address: A }, () => [A]);
+    await record({ phase: 'solo', op: 'reopen', clock, ready: a.ready }, [a], true);
+    tick();
+    const late = { type: 'validation_report', rawTxId: stranded, taskId: `${stranded}:${B}:validate`, validatorId: B, timestamp: clock - 500 };
+    await a.recv(late); await settle();
+    await record({ phase: 'solo', op: 'recv', clock, msg: late }, [a], true);
+    tick(); { const r = await a.submit(T[29]); await settle(); await record({ phase: 'solo', op: 'submit', clock, tx: 29, reply: r }, [a], true); }
+    tick(); { const sw = await a.wf.mempool.sweepFinalizedTx(clock + 60001); await settle(); await record({ phase: 'solo', op: 'sweep_final', clock, now: clock + 60001, reply: sw }, [a], true); }
+    tick(); { const re = await a.wf.reapAbandonedRawTxs(1); await settle(); await record({ phase: 'solo', op: 'reap', clock, max_age: 1, reply: re }, [a], true); }
+    await a.close();
+
+    // PAIR: two leads that see each other. Every message is delivered in the order sent, unless a step says otherwise.
+    stepNo = 100;
+    const both = () => [A, B];
+    const na = await mkNode('PA', { address: A }, both);
+    const nb = await mkNode('PB', { address: B }, both);
+    const deliver = async (from, to, pick = () => true) => {
+      const keep = [], go = [];
+      for (const m of from.out) (pick(m) ? go : keep).push(m);
+      from.out = keep;
+      const sent = go.slice();
+      for (const m of go) { await to.recv(m); await settle(); }
+      return sent;
+    };
+    const pump = async (log) => {
+      for (let round = 0; round < 6 && (na.out.length || nb.out.length); round++) {
+        log.push({ from: 'PA', msgs: await deliver(na, nb) });
+        log.push({ from: 'PB', msgs: await deliver(nb, na) });
+      }
+    };
+    const pairStep = async (op, fn) => { tick(); const log = []; const extra = await fn(log); await record({ phase: 'pair', op, clock, ...extra, delivered: log }, [na, nb]); };
+    for (let i = 0; i < 4; i++) await pairStep('submit', async (log) => { const r = await na.submit(T[i]); await settle(); await pump(log); return { node: 'PA', tx: i, reply: r }; });
+    for (let i = 30; i < 33; i++) await pairStep('submit', async (log) => { const r = await nb.submit(T[i]); await settle(); await pump(log); return { node: 'PB', tx: i, reply: r }; });
+    // the report beats the raw tx to PB: PB buffers it, then applies it when the tx lands
+    await pairStep('report_first', async (log) => {
+      const r = await na.submit(T[4]); await settle();
+      log.push({ from: 'PA', msgs: await deliver(na, nb, (m) => m.type === 'validation_report') });
+      log.push({ from: 'PA', msgs: await deliver(na, nb) });
+      await pump(log);
+      return { node: 'PA', tx: 4, reply: r };
+    });
+    // a report from a validator outside the tx's leaders is refused
+    await pairStep('foreign_report', async (log) => {
+      const r = await na.submit(T[5]); await settle();
+      const own = na.out.find((m) => m.type === 'validation_report');
+      const foreign = { type: 'validation_report', rawTxId: own.rawTxId, taskId: `${own.rawTxId}:xmbIntruder:validate`, validatorId: 'xmbIntruder', timestamp: clock };
+      await na.recv(foreign); await settle();
+      log.push({ to: 'PA', msgs: [foreign] });
+      log.push({ from: 'PA', msgs: await deliver(na, nb, (m) => m.type === 'raw_tx') });
+      return { node: 'PA', tx: 5, reply: r };
+    });
+    await pairStep('drain', async (log) => { await pump(log); return {}; });
+    // the same raw tx gossiped twice is ingested once
+    await pairStep('regossip', async (log) => {
+      const m = { type: 'raw_tx', leaderId: A, tx: T[6], leaders: [A, B], signerKey: keys.A.publicKey };
+      await nb.recv(m); await settle(); await nb.recv(m); await settle();
+      log.push({ to: 'PB', msgs: [m, m] });
+      await pump(log);
+      return {};
+    });
+    await na.close(); await nb.close();
+  } finally {
+    Date.now = realNow; process.hrtime.bigint = realHr;
+    rmSync(root, { recursive: true, force: true });
+  }
+  put('xmbl-consensus', 'workflow', { fixtures: fx, extra: { unsignedAnchor, unsignedPlain, stateRoot: STATE_ROOT, t0: T0 }, steps });
+}
+
 if (CHECK && drift) { console.log(`\n${drift} vector file(s) drifted from the JS reference — run node scripts/gen-rust-vectors.mjs`); process.exit(1); }
