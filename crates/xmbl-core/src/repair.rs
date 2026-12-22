@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use xmbl_consensus::gossip::{PeerRegistry, PRESENCE_TTL_MS};
-use xmbl_networking::net::{Multiaddr, NetNode, PeerId};
+use xmbl_networking::net::{parse_addr, NetNode, PeerId};
 use xmbl_storage_compute::net::{now_ms, Placement, PlacementOptions, ShardClient, SharedStore};
 
 /// How long a holder may be gone before its shard is rebuilt elsewhere, unless the track says otherwise.
@@ -366,7 +366,7 @@ impl Repairer {
                 continue;
             }
             for a in known.get(p).into_iter().flatten() {
-                let Ok(addr) = a.parse::<Multiaddr>() else {
+                let Ok(addr) = parse_addr(a) else {
                     continue;
                 };
                 if futures::executor::block_on(self.node.dial(addr)).is_ok() {

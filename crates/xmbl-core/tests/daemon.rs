@@ -174,11 +174,15 @@ fn daemon_serves_storage_and_compute() {
         addr.contains("/tcp/") && addr.ends_with(&format!("/p2p/{peer_id}")),
         "{addr}"
     );
-    assert!(!addrs["addrs"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|a| a.as_str().unwrap().contains("/ws")));
+    // The `/ws` listen address is listened on too.
+    assert!(
+        addrs["addrs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a.as_str().unwrap().ends_with(&format!("/ws/p2p/{peer_id}"))),
+        "{addrs}"
+    );
     let cap = ok(&sock, json!({ "op": "compute_capacity" }));
     assert_eq!(cap["totalSlots"], json!(4), "{cap}");
     assert_eq!(cap["leases"], json!([]));
@@ -543,10 +547,15 @@ struct JsGossip {
 
 impl JsGossip {
     fn spawn(script: &Path, address: &str) -> JsGossip {
+        Self::spawn_with(script, address, &[])
+    }
+
+    fn spawn_with(script: &Path, address: &str, env: &[(&str, &str)]) -> JsGossip {
         use std::io::BufRead;
         let mut child = Command::new("node")
             .arg(script)
             .env("JS_ADDRESS", address)
+            .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -3695,5 +3704,232 @@ fn daemon_pubsub_and_compute_jobs_with_a_js_node() {
     assert!(x["compute"]["jobs_run"].as_u64().unwrap() >= 1, "{x}");
     drop(js);
     drop(a);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Wait up to `secs` for `sock`'s peers to include `peer`.
+fn sees_peer(sock: &Path, peer: &Value, secs: u64) -> bool {
+    let until = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < until {
+        if ok(sock, json!({ "op": "peers" }))["peers"]
+            .as_array()
+            .unwrap()
+            .contains(peer)
+        {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
+/// The port of the first `/ws` address in `addrs`.
+fn ws_port(addrs: &Value) -> u16 {
+    let a = addrs
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|a| a.as_str())
+        .find(|a| a.contains("/ws"))
+        .unwrap_or_else(|| panic!("no /ws address in {addrs}"));
+    let i = a.find("/tcp/").unwrap() + 5;
+    a[i..].split('/').next().unwrap().parse().unwrap()
+}
+
+/// A throwaway CA and a `localhost` server certificate it signed (CA, leaf key, leaf cert), or `None` without openssl
+/// — a failure under XMBL_INTEROP_REQUIRED=1.
+fn test_certs(dir: &Path) -> Option<(PathBuf, PathBuf, PathBuf)> {
+    let p = |f: &str| dir.join(f).display().to_string();
+    std::fs::write(
+        dir.join("leaf.ext"),
+        "subjectAltName=DNS:localhost\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n",
+    )
+    .unwrap();
+    let steps: [Vec<String>; 3] = [
+        [
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .chain(["-keyout".into(), p("ca.key"), "-out".into(), p("ca.pem")])
+        .chain(["-days", "2", "-subj", "/CN=xmbl-test-ca"].map(String::from))
+        .collect(),
+        [
+            "req",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .chain([
+            "-keyout".into(),
+            p("leaf.key"),
+            "-out".into(),
+            p("leaf.csr"),
+        ])
+        .chain(["-subj", "/CN=localhost"].map(String::from))
+        .collect(),
+        [
+            "x509",
+            "-req",
+            "-in",
+            &p("leaf.csr"),
+            "-CA",
+            &p("ca.pem"),
+            "-CAkey",
+            &p("ca.key"),
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .chain(["-CAcreateserial".into(), "-out".into(), p("leaf.pem")])
+        .chain(["-days".into(), "2".into(), "-extfile".into(), p("leaf.ext")])
+        .collect(),
+    ];
+    for args in steps {
+        let ran = Command::new("openssl")
+            .args(&args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if !matches!(ran, Ok(s) if s.success()) {
+            if std::env::var("XMBL_INTEROP_REQUIRED").as_deref() == Ok("1") {
+                panic!("XMBL_INTEROP_REQUIRED=1 but openssl {args:?} failed: {ran:?}");
+            }
+            eprintln!("skipping: openssl is missing or failed");
+            return None;
+        }
+    }
+    Some((
+        dir.join("ca.pem"),
+        dir.join("leaf.key"),
+        dir.join("leaf.pem"),
+    ))
+}
+
+/// The broker path a NAT'd coordinator takes: a Rust daemon dials `/dns4/localhost/tcp/<443>/tls/ws/http-path/xmbl-p2p/
+/// p2p/<id>` (the JS `/http-path` form) through a TLS WebSocket reverse proxy to another daemon's `/ws` listener,
+/// checking the proxy's certificate; and a JS node and the daemons reach each other over plain `/ws`, both ways.
+#[test]
+fn daemon_dials_tls_ws_http_path_and_listens_on_ws() {
+    let Some(script) = js_gossip_peer() else {
+        return;
+    };
+    let root = scratch("wss");
+    let Some((ca, leaf_key, leaf)) = test_certs(&root) else {
+        let _ = std::fs::remove_dir_all(&root);
+        return;
+    };
+    let roles = json!({ "storage": true, "compute": true, "validate": false, "lead": false, "contracts": false });
+    let (lock_a, lock_b) = (root.join("a.lock"), root.join("b.lock"));
+    let cfg_a = write_config(&root, "a", roles.clone());
+    let mut cfg: Value = serde_json::from_str(
+        &std::fs::read_to_string(write_config(&root, "b", roles.clone())).unwrap(),
+    )
+    .unwrap();
+    cfg["identity_path"] = json!(root.join("keys-b/identity.json").display().to_string());
+    let cfg_b = root.join("b.json");
+    std::fs::write(&cfg_b, cfg.to_string()).unwrap();
+    let (sock_a, sock_b) = (root.join("a/node.sock"), root.join("b/node.sock"));
+    // a trusts the test CA; b trusts only the webpki roots.
+    let mut cmd_a = node_cmd(&cfg_a, &lock_a, "start");
+    cmd_a.env("XMBL_TLS_CA_FILE", &ca);
+    let a = start_cmd(cmd_a, &sock_a);
+    let mut cmd_b = node_cmd(&cfg_b, &lock_b, "start");
+    cmd_b.env_remove("XMBL_TLS_CA_FILE");
+    let b = start_cmd(cmd_b, &sock_b);
+    let (id_a, id_b) = (
+        ok(&sock_a, json!({ "op": "status" }))["peer_id"].clone(),
+        ok(&sock_b, json!({ "op": "status" }))["peer_id"].clone(),
+    );
+    // Both listen on the /ws address in their listen_addrs.
+    let (ws_a, ws_b) = (
+        ws_port(&ok(&sock_a, json!({ "op": "addrs" }))["addrs"]),
+        ws_port(&ok(&sock_b, json!({ "op": "addrs" }))["addrs"]),
+    );
+
+    let mut proxy = Command::new("node")
+        .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/wss_proxy.mjs"))
+        .args([&leaf_key, &leaf])
+        .arg(json!({ "/xmbl-p2p": ws_b, "/to-a": ws_a }).to_string())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(proxy.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let port = serde_json::from_str::<Value>(&line).unwrap()["port"]
+        .as_u64()
+        .unwrap();
+
+    // b does not trust the proxy's certificate: its dial fails, and a and b stay apart.
+    let to_a = format!(
+        "/dns4/localhost/tcp/{port}/tls/ws/http-path/to-a/p2p/{}",
+        id_a.as_str().unwrap()
+    );
+    let r = ask(&sock_b, json!({ "op": "connect", "address": to_a })).unwrap();
+    assert_eq!(
+        r["ok"],
+        json!(false),
+        "an untrusted certificate is refused: {r}"
+    );
+    assert!(
+        r["error"].as_str().unwrap().contains("UnknownIssuer"),
+        "refused for its certificate: {r}"
+    );
+    assert!(!sees_peer(&sock_a, &id_b, 1));
+
+    // a does: the JS mesh_join form reaches b's /ws listener through the proxy.
+    let to_b = format!(
+        "/dns4/localhost/tcp/{port}/tls/ws/http-path/xmbl-p2p/p2p/{}",
+        id_b.as_str().unwrap()
+    );
+    assert_eq!(
+        ok(&sock_a, json!({ "op": "connect", "address": to_b }))["address"],
+        json!(to_b)
+    );
+    assert!(sees_peer(&sock_a, &id_b, 15), "a reached b over tls/ws");
+    assert!(sees_peer(&sock_b, &id_a, 15), "b sees a over tls/ws");
+    let _ = proxy.kill();
+    let _ = proxy.wait();
+
+    // A JS node listening on /ws only: it dials a's /ws listener, and b dials its /ws listener.
+    let mut js = JsGossip::spawn_with(
+        &script,
+        "xmbjsws000000000000000000000000000000000",
+        &[("JS_LISTEN", "/ip4/127.0.0.1/tcp/0/ws")],
+    );
+    let js_peer = js.ready["peer"].clone();
+    let js_ws = js.ready["addrs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|a| a.as_str())
+        .find(|a| a.contains("/ws"))
+        .unwrap_or_else(|| panic!("js node has no /ws address: {}", js.ready))
+        .to_string();
+    js.call(json!({ "cmd": "connect", "addr": format!("/ip4/127.0.0.1/tcp/{ws_a}/ws/p2p/{}", id_a.as_str().unwrap()) }));
+    assert!(sees_peer(&sock_a, &js_peer, 15), "js reached a over /ws");
+    assert_eq!(
+        ok(&sock_b, json!({ "op": "connect", "address": js_ws }))["address"],
+        json!(js_ws)
+    );
+    assert!(sees_peer(&sock_b, &js_peer, 15), "b reached js over /ws");
+    drop(js);
+
+    for (cfg, lock, n) in [(&cfg_b, &lock_b, b), (&cfg_a, &lock_a, a)] {
+        assert_eq!(run(cfg, lock, "stop").status.code(), Some(0));
+        assert_eq!(n.exit_code(Duration::from_secs(1)), Some(0));
+    }
     let _ = std::fs::remove_dir_all(&root);
 }

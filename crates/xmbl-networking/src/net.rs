@@ -19,8 +19,13 @@
 //! `discoverRelays: 1`), and the `/p2p-circuit` address that gives is one of [`NetNode::addrs`]; a dial to such an
 //! address goes through the relay, and dcutr tries to turn a relayed connection into a direct one.
 //!
-//! NOT here: websockets, kad-dht and mdns. A Rust node reaches a peer it has an address for (dialled, or learned
-//! through identify) and nothing else.
+//! WebSockets, as the JS node runs them: a `/ws` address in [`NodeOptions::listen`] opens a WebSocket listener, and
+//! the node dials `/ws`, `/wss` and `/tls/ws` addresses, by IP or by DNS name (the TLS server name is the DNS name,
+//! checked against the webpki roots and any certificate in the PEM file `XMBL_TLS_CA_FILE`). [`parse_addr`] reads the
+//! JS `/http-path/<path>` form, e.g. a broker's `/dns4/h/tcp/443/tls/ws/http-path/xmbl-p2p/p2p/<id>`.
+//!
+//! NOT here: kad-dht and mdns. A Rust node reaches a peer it has an address for (dialled, or learned through identify)
+//! and nothing else.
 use futures::StreamExt;
 use libp2p::core::transport::ListenerId;
 use libp2p::swarm::behaviour::toggle::Toggle;
@@ -146,6 +151,144 @@ fn relay_data_limit() -> Option<u64> {
     v.parse().ok()
 }
 
+/// Parse a multiaddr, reading the `/http-path/<url-encoded path>` the JS node writes after `/ws` or `/wss` (e.g.
+/// `/dns4/h/tcp/443/tls/ws/http-path/xmbl-p2p/p2p/<id>`) as the WebSocket path it names: this multiaddr has no
+/// `http-path`, its WebSocket protocols carry the path themselves.
+pub fn parse_addr(s: &str) -> Result<Multiaddr, String> {
+    const HP: &str = "/http-path/";
+    let Some(at) = s.find(HP) else {
+        return s.parse().map_err(|e| format!("{s}: {e}"));
+    };
+    let (head, rest) = (&s[..at], &s[at + HP.len()..]);
+    let (enc, tail) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let path = format!("/{}", percent_decode(enc)?.trim_start_matches('/'));
+    let mut addr: Multiaddr = head.parse().map_err(|e| format!("{s}: {e}"))?;
+    match addr.pop() {
+        Some(Protocol::Ws(_)) => addr.push(Protocol::Ws(path.into())),
+        Some(Protocol::Wss(_)) => addr.push(Protocol::Wss(path.into())),
+        _ => return Err(format!("{s}: http-path must follow /ws or /wss")),
+    }
+    if !tail.is_empty() {
+        let tail: Multiaddr = tail.parse().map_err(|e| format!("{s}: {e}"))?;
+        tail.iter().for_each(|p| addr.push(p));
+    }
+    Ok(addr)
+}
+
+fn percent_decode(s: &str) -> Result<String, String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let h = s
+                .get(i + 1..i + 3)
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+                .ok_or_else(|| format!("{s}: bad percent escape"))?;
+            out.push(h);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|e| format!("{s}: {e}"))
+}
+
+/// The TLS client config for `/wss` and `/tls/ws` dials: the webpki roots, and every certificate in the PEM file
+/// `XMBL_TLS_CA_FILE` when it is set.
+fn ws_tls() -> std::io::Result<libp2p::websocket::tls::Config> {
+    let Some(file) = std::env::var_os("XMBL_TLS_CA_FILE").filter(|f| !f.is_empty()) else {
+        return Ok(libp2p::websocket::tls::Config::client());
+    };
+    let pem = std::fs::read_to_string(&file)
+        .map_err(|e| std::io::Error::new(e.kind(), format!("XMBL_TLS_CA_FILE: {e}")))?;
+    let mut b = libp2p::websocket::tls::Config::builder();
+    let mut n = 0;
+    for der in pem_certs(&pem) {
+        b.add_trust(&libp2p::websocket::tls::Certificate::new(der))
+            .map_err(|e| std::io::Error::other(format!("XMBL_TLS_CA_FILE: {e}")))?;
+        n += 1;
+    }
+    if n == 0 {
+        return Err(std::io::Error::other(
+            "XMBL_TLS_CA_FILE: no CERTIFICATE in it",
+        ));
+    }
+    Ok(b.finish())
+}
+
+/// WebSockets (with the [`ws_tls`] client config) over DNS-resolving TCP, authenticated by noise and multiplexed by
+/// yamux, as the TCP transport is.
+fn ws_transport(
+    key: &Keypair,
+) -> std::io::Result<
+    impl libp2p::Transport<
+            Output = (
+                PeerId,
+                impl libp2p::core::muxing::StreamMuxer<
+                        Substream = impl Send,
+                        Error = impl Send + Sync,
+                    > + Send,
+            ),
+            Error = impl std::error::Error + Send + Sync + 'static,
+            Dial = impl Send,
+            ListenerUpgrade = impl Send,
+        > + Send
+        + Unpin
+        + 'static,
+> {
+    use libp2p::Transport as _;
+    let tcp = libp2p::tcp::tokio::Transport::new(tcp::Config::default().nodelay(true));
+    let mut ws = libp2p::websocket::WsConfig::new(libp2p::dns::tokio::Transport::system(tcp)?);
+    ws.set_tls_config(ws_tls()?);
+    let noise = noise::Config::new(key).map_err(std::io::Error::other)?;
+    Ok(ws
+        .upgrade(libp2p::core::upgrade::Version::V1Lazy)
+        .authenticate(noise)
+        .multiplex(yamux::Config::default()))
+}
+
+/// The DER bytes of each `CERTIFICATE` block of a PEM text.
+fn pem_certs(pem: &str) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut body: Option<String> = None;
+    for line in pem.lines().map(str::trim) {
+        if line == "-----BEGIN CERTIFICATE-----" {
+            body = Some(String::new());
+        } else if line == "-----END CERTIFICATE-----" {
+            if let Some(der) = body.take().and_then(|b| base64_decode(&b)) {
+                out.push(der);
+            }
+        } else if let Some(b) = body.as_mut() {
+            b.push_str(line);
+        }
+    }
+    out
+}
+
+fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0);
+    for c in s.bytes().filter(|c| *c != b'=') {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        acc = (acc << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
 /// The largest pubsub message, as the JS node reads it (libp2p's 4 MiB frame).
 pub const MAX_PUBSUB_BYTES: usize = 4 << 20;
 
@@ -181,7 +324,11 @@ pub struct NetNode {
     control: Control,
     rt: tokio::runtime::Handle,
     inbox: broadcast::Sender<PubsubMessage>,
+    /// Set once the node's runtime is shut down: every connection and task of the node gone.
+    stopped: Stopped,
 }
+
+type Stopped = std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>;
 
 /// The peer id at the end of a multiaddr (`…/p2p/<id>`), if there is one.
 pub fn peer_of(addr: &Multiaddr) -> Option<PeerId> {
@@ -203,6 +350,8 @@ impl NetNode {
     /// Blocks the calling thread for that long; from async code call it on a blocking thread.
     pub fn start(key: Keypair, opts: NodeOptions) -> Result<NetNode, String> {
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let stopped: Stopped = Default::default();
+        let done = stopped.clone();
         std::thread::Builder::new()
             .name("xmbl-net".into())
             .spawn(move || {
@@ -219,7 +368,12 @@ impl NetNode {
                     }
                 };
                 let handle = rt.handle().clone();
-                rt.block_on(run(key, opts, handle, ready_tx));
+                rt.block_on(run(key, opts, handle, stopped, ready_tx));
+                // Drop every task, and with them the connections, before telling `shutdown` the node is gone; a
+                // blocking task still running is not waited for past a second.
+                rt.shutdown_timeout(Duration::from_secs(1));
+                *done.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                done.1.notify_all();
             })
             .map_err(|e| e.to_string())?;
         ready_rx
@@ -296,7 +450,7 @@ impl NetNode {
         protocol: &'static str,
     ) -> Result<(Stream, PeerId), String> {
         let peer = if target.starts_with('/') {
-            let addr: Multiaddr = target.parse().map_err(|e| format!("{target}: {e}"))?;
+            let addr = parse_addr(target)?;
             self.dial(addr).await?
         } else {
             let peer: PeerId = target
@@ -341,9 +495,13 @@ impl NetNode {
         self.inbox.subscribe()
     }
 
-    /// Stop the node: close every connection and end its thread.
+    /// Stop the node: close every connection and end its thread. Returns once the node is gone (at most a few
+    /// seconds), so a peer's next stream to it fails.
     pub fn shutdown(&self) {
         let _ = self.cmd.send(Cmd::Shutdown);
+        let (lock, cv) = &*self.stopped;
+        let g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = cv.wait_timeout_while(g, Duration::from_secs(5), |stopped| !*stopped);
     }
 }
 
@@ -351,11 +509,13 @@ async fn run(
     key: Keypair,
     opts: NodeOptions,
     rt: tokio::runtime::Handle,
+    stopped: Stopped,
     ready: std::sync::mpsc::Sender<Result<NetNode, String>>,
 ) {
     let fail = |e: String| {
         let _ = ready.send(Err(e));
     };
+    let ws_key = key.clone();
     let swarm = libp2p::SwarmBuilder::with_existing_identity(key)
         .with_tokio()
         .with_tcp(
@@ -366,6 +526,16 @@ async fn run(
     let swarm = match swarm {
         Ok(s) => s,
         Err(e) => return fail(e.to_string()),
+    };
+    // WebSockets over DNS-resolving TCP: the DNS name stays in the address the WebSocket transport sees, so it is
+    // the TLS server name of a `/wss` or `/tls/ws` dial.
+    let ws = match ws_transport(&ws_key) {
+        Ok(t) => t,
+        Err(e) => return fail(format!("websocket transport: {e}")),
+    };
+    let swarm = match swarm.with_other_transport(move |_| ws) {
+        Ok(s) => s,
+        Err(e) => return fail(format!("websocket transport: {e}")),
     };
     let swarm = match swarm.with_relay_client(noise::Config::new, yamux::Config::default) {
         Ok(s) => s,
@@ -443,6 +613,7 @@ async fn run(
         control: swarm.behaviour().stream.new_control(),
         rt,
         inbox: inbox.clone(),
+        stopped,
     };
     if ready.send(Ok(node)).is_err() {
         return;
@@ -584,5 +755,45 @@ async fn run(
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_js_http_path_form() {
+        let id = PeerId::random();
+        let a = parse_addr(&format!(
+            "/dns4/relay.example.org/tcp/443/tls/ws/http-path/xmbl-p2p/p2p/{id}"
+        ))
+        .unwrap();
+        let p: Vec<Protocol> = a.iter().collect();
+        assert_eq!(
+            p,
+            vec![
+                Protocol::Dns4("relay.example.org".into()),
+                Protocol::Tcp(443),
+                Protocol::Tls,
+                Protocol::Ws("/xmbl-p2p".into()),
+                Protocol::P2p(id),
+            ]
+        );
+        let a = parse_addr("/ip4/1.2.3.4/tcp/80/wss/http-path/%2Fa%2Fb").unwrap();
+        assert_eq!(a.iter().last(), Some(Protocol::Wss("/a/b".into())));
+        assert!(parse_addr("/ip4/1.2.3.4/tcp/80/http-path/x").is_err());
+        assert!(parse_addr("/ip4/1.2.3.4/tcp/80/ws/http-path/%zz").is_err());
+        assert_eq!(
+            parse_addr("/ip4/1.2.3.4/tcp/80/ws").unwrap(),
+            "/ip4/1.2.3.4/tcp/80/ws".parse::<Multiaddr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn reads_pem_certificates() {
+        let pem = "junk\n-----BEGIN CERTIFICATE-----\nAAEC\nAw==\n-----END CERTIFICATE-----\n\
+                   -----BEGIN CERTIFICATE-----\naGk=\n-----END CERTIFICATE-----\n";
+        assert_eq!(pem_certs(pem), vec![vec![0, 1, 2, 3], b"hi".to_vec()]);
     }
 }

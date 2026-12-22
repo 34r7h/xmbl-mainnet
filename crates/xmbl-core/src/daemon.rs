@@ -65,7 +65,7 @@ use xmbl_consensus::gossip::{
 use xmbl_identity::keystore::{load_master_key, Record};
 use xmbl_identity::mayo;
 use xmbl_networking::net::{
-    load_or_create_peer_key, peer_of, Multiaddr, NetNode, NodeOptions, PeerId, Protocol,
+    load_or_create_peer_key, parse_addr, peer_of, Multiaddr, NetNode, NodeOptions, PeerId, Protocol,
 };
 use xmbl_storage_compute::compute_slots::{ComputeSlots, SlotConfig};
 use xmbl_storage_compute::host_memory::LiveHost;
@@ -318,7 +318,7 @@ fn f(v: &Value, d: f64) -> f64 {
 pub fn peer_addrs(announced: &[String], peer: PeerId, known: &[Multiaddr]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let stated = announced.iter().filter_map(|a| {
-        let a: Multiaddr = a.parse().ok()?;
+        let a = parse_addr(a).ok()?;
         match peer_of(&a) {
             None => Some(a.with(Protocol::P2p(peer))),
             Some(p) if p == peer => Some(a),
@@ -440,7 +440,8 @@ pub fn settlement_chains() -> Value {
         "note": "key release gated by an XMBL authorization — the settling chain verifies nothing about XMBL" })
 }
 
-/// The TCP addresses of `addrs` this node can listen on, and those it cannot (no WebSocket or relay transport).
+/// The TCP and WebSocket (`/ws`) addresses of `addrs` this node can listen on, and those it cannot (`/wss` needs a
+/// server certificate; `/p2p-circuit` is the relay client's own).
 pub fn split_listen(addrs: &[String]) -> (Vec<Multiaddr>, Vec<String>) {
     let (mut ok, mut skipped) = (Vec::new(), Vec::new());
     for a in addrs {
@@ -449,7 +450,11 @@ pub fn split_listen(addrs: &[String]) -> (Vec<Multiaddr>, Vec<String>) {
                 if m.iter().all(|p| {
                     matches!(
                         p,
-                        Protocol::Ip4(_) | Protocol::Ip6(_) | Protocol::Tcp(_) | Protocol::P2p(_)
+                        Protocol::Ip4(_)
+                            | Protocol::Ip6(_)
+                            | Protocol::Tcp(_)
+                            | Protocol::Ws(_)
+                            | Protocol::P2p(_)
                     )
                 }) =>
             {
@@ -489,12 +494,10 @@ impl Daemon {
         let (listen, skipped) = split_listen(&listen);
         // `/p2p-circuit` is the relay client's own listener: it opens on the first relay this node reaches.
         for s in skipped.iter().filter(|s| s.as_str() != "/p2p-circuit") {
-            eprintln!(
-                "xmbl-node: not listening on {s}: this daemon has TCP and circuit relay only"
-            );
+            eprintln!("xmbl-node: not listening on {s}: this daemon listens on TCP and /ws only");
         }
         if listen.is_empty() {
-            return Err("no TCP address in listen_addrs to listen on".into());
+            return Err("no TCP or /ws address in listen_addrs to listen on".into());
         }
         let announce = strs(&cfg["announce_addrs"]).unwrap_or_default();
         let listed = strs(&cfg["listen_addrs"]).unwrap_or_default();
@@ -1128,7 +1131,11 @@ impl Daemon {
     fn bootstrap(&self) {
         let peers: Vec<Multiaddr> = self.cfg["bootstrap_peers"]
             .as_array()
-            .map(|a| a.iter().filter_map(|s| s.as_str()?.parse().ok()).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|s| parse_addr(s.as_str()?).ok())
+                    .collect()
+            })
             .unwrap_or_default();
         if peers.is_empty() {
             return;
@@ -1302,7 +1309,7 @@ impl Daemon {
                 let Some(addr) = req["address"].as_str() else {
                     return json!({ "ok": false, "error": "connect requires an address (multiaddr)" });
                 };
-                let a: Multiaddr = match addr.parse() {
+                let a = match parse_addr(addr) {
                     Ok(a) => a,
                     Err(e) => return json!({ "ok": false, "error": format!("bad multiaddr: {e}") }),
                 };
@@ -1790,17 +1797,20 @@ mod tests {
     }
 
     #[test]
-    fn listens_on_tcp_only() {
+    fn listens_on_tcp_and_ws() {
         let (ok, skipped) = split_listen(&[
             "/ip4/0.0.0.0/tcp/4001".into(),
             "/ip4/0.0.0.0/tcp/4002/ws".into(),
+            "/ip4/0.0.0.0/tcp/4003/wss".into(),
+            "/p2p-circuit".into(),
             "nonsense".into(),
         ]);
-        assert_eq!(ok.len(), 1);
+        assert_eq!(ok.len(), 2);
         assert_eq!(
             skipped,
             vec![
-                "/ip4/0.0.0.0/tcp/4002/ws".to_string(),
+                "/ip4/0.0.0.0/tcp/4003/wss".to_string(),
+                "/p2p-circuit".to_string(),
                 "nonsense".to_string()
             ]
         );
