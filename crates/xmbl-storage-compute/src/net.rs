@@ -26,7 +26,7 @@ use crate::shard_store::ShardStore;
 use crate::{js, ReedSolomon};
 use futures::{AsyncWriteExt, StreamExt};
 use serde_json::{json, Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -1252,6 +1252,81 @@ impl Placement {
             lock(&self.records).insert(id.to_string(), record.clone());
         }
         Ok(report)
+    }
+
+    /// Drop the refs this writer still holds on shards a repair moved away: the copy left on a holder that was
+    /// unreachable when its shard was re-placed and has come back. A repair cannot drop that ref itself (the holder
+    /// does not answer), and node repair cannot drop it at all (the ref is the client's, not the node's), so without
+    /// a sweep a returning holder keeps one replica's worth of bytes for good.
+    ///
+    /// `records` must be every live record held under each ref they carry (`ref`, else `objectId`); `peers` the
+    /// holders to look on. On each peer, for each ref, the shards this writer holds under that ref are listed, and
+    /// the ref is dropped from each one whose id a record lists on another peer but not on this one. A shard id no
+    /// record lists is never touched (a put in flight, another object's shard), so a sweep is safe alongside puts.
+    /// Run it after a repair under the same ref, not during one. A shard a [`Placement::delete`] could not drop (its
+    /// holder was down) is not a sweep's to find: keep that record while the delete reports the shard in `failed`,
+    /// and delete it again later (a ref already gone is not a failure). Returns
+    /// `{ checked, dropped: [{ peer, shardId, ref }], failed: [{ peer, ref, error }] }`.
+    pub async fn sweep(&self, records: &[Value], peers: &[String]) -> Value {
+        // Per ref: the shard ids its records list, and each (shard id, peer) they list it on.
+        type Live = (HashSet<String>, HashSet<(String, String)>);
+        let mut live: BTreeMap<String, Live> = BTreeMap::new();
+        for rec in records {
+            let r = rec["ref"]
+                .as_str()
+                .or_else(|| rec["objectId"].as_str())
+                .unwrap_or("")
+                .to_string();
+            let e = live.entry(r).or_default();
+            for (_, id, peer) in Self::shard_list(rec) {
+                e.0.insert(id.clone());
+                e.1.insert((id, peer));
+            }
+        }
+        let (mut checked, mut dropped, mut failed) = (0u64, Vec::new(), Vec::new());
+        for peer in peers {
+            for (r, (ids, at)) in &live {
+                let mut after: Option<String> = None;
+                let mut stale = Vec::new();
+                loop {
+                    match self
+                        .shards
+                        .list_peer_shards(peer, Some(r), after.as_deref(), Some(1000))
+                        .await
+                    {
+                        Ok(v) => {
+                            for s in v["shards"].as_array().into_iter().flatten() {
+                                let Some(id) = s["shardId"].as_str() else {
+                                    continue;
+                                };
+                                checked += 1;
+                                if ids.contains(id) && !at.contains(&(id.to_string(), peer.clone()))
+                                {
+                                    stale.push(id.to_string());
+                                }
+                            }
+                            match v["next"].as_str() {
+                                Some(n) => after = Some(n.to_string()),
+                                None => break,
+                            }
+                        }
+                        Err(e) => {
+                            failed.push(json!({ "peer": peer, "ref": r, "error": e.message }));
+                            break;
+                        }
+                    }
+                }
+                for id in stale {
+                    match self.shards.unref_shard(peer, &id, Some(r)).await {
+                        Ok(_) => dropped.push(json!({ "peer": peer, "shardId": id, "ref": r })),
+                        Err(e) => failed.push(
+                            json!({ "peer": peer, "ref": r, "shardId": id, "error": e.message }),
+                        ),
+                    }
+                }
+            }
+        }
+        json!({ "checked": checked, "dropped": dropped, "failed": failed })
     }
 
     /// [`Placement::repair`] every chunk of a stored object, writing the updated records back into its placements.

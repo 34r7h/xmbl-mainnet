@@ -717,6 +717,88 @@ fn repair_heals_in_place_when_no_fresh_peer_qualifies() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A holder that was down when its shard was re-placed comes back still holding the old copy under the client's
+/// ref: `sweep` drops exactly that ref, keeps every shard a record still lists there, and never touches a shard of
+/// the same ref that no record it was given lists (a put in flight).
+#[test]
+fn sweep_drops_refs_a_returning_holder_kept_for_moved_shards() {
+    let root = scratch("sweep");
+    let me = rust_peer(None);
+    let peers: Vec<RustPeer> = (0..4)
+        .map(|i| rust_peer_in(Some(&format!("rack-{i}")), Some(root.join(format!("r{i}")))))
+        .collect();
+    let ids: Vec<String> = peers.iter().map(RustPeer::id).collect();
+    for p in &peers {
+        block_on(me.node.dial(p.addr().parse().unwrap())).unwrap();
+    }
+    let p = Placement::new(
+        ShardClient::new(me.node.clone()).with_timeout(Duration::from_secs(5)),
+        PlacementOptions {
+            k: 2,
+            m: 1,
+            peers: Some(ids.clone()),
+            stat_cache_ms: 0,
+            ..PlacementOptions::default()
+        },
+    )
+    .unwrap();
+    let data = bytes(11, 150_007);
+    let mut rec = block_on(p.put("obj-sw", &data, Some("box"))).expect("put");
+    let in_flight = block_on(p.put("obj-new", &bytes(12, 90_001), Some("box"))).expect("put 2");
+    let total = |peers: &[RustPeer]| peers.iter().map(RustPeer::count).sum::<usize>();
+    assert_eq!(total(&peers), 6);
+
+    // Shard 0 was re-placed onto a fresh peer while its holder was away; the holder is back with its copy.
+    let old = rec["shards"][0].clone();
+    let old_peer = old["peer"].as_str().unwrap().to_string();
+    let id0 = old["shardId"].as_str().unwrap().to_string();
+    let used: Vec<String> = rec["shards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["peer"].as_str().unwrap().to_string())
+        .collect();
+    let fresh = ids.iter().find(|i| !used.contains(i)).unwrap().clone();
+    let (_, shard) = block_on(p.shards.fetch_shard(&old_peer, &id0)).expect("fetch");
+    let meta: Map<String, Value> = [("objectId".to_string(), json!("obj-sw"))]
+        .into_iter()
+        .collect();
+    let moved = block_on(
+        p.shards
+            .push_shard(&fresh, old["i"].clone(), shard, meta, Some("box")),
+    )
+    .expect("push");
+    assert_eq!(moved, id0, "a re-placed shard keeps its id");
+    rec["shards"][0]["peer"] = json!(fresh);
+    rec["epoch"] = json!(2);
+    let holder = peers.iter().find(|r| r.id() == old_peer).unwrap();
+    let before = holder.count();
+    assert_eq!(
+        total(&peers),
+        7,
+        "the returning holder still holds the moved shard"
+    );
+
+    let rep = block_on(p.sweep(&[rec.clone()], &ids));
+    assert_eq!(rep["failed"], json!([]), "{rep}");
+    assert_eq!(
+        rep["dropped"],
+        json!([{ "peer": old_peer, "shardId": id0, "ref": "box" }]),
+        "{rep}"
+    );
+    assert_eq!(holder.count(), before - 1, "the stale copy is gone");
+    assert_eq!(total(&peers), 6);
+    assert_eq!(block_on(p.get(&rec)).unwrap(), data);
+    assert_eq!(
+        block_on(p.get(&in_flight)).unwrap(),
+        bytes(12, 90_001),
+        "a shard of the same ref no record given lists is kept"
+    );
+    let again = block_on(p.sweep(&[rec.clone()], &ids));
+    assert_eq!(again["dropped"], json!([]), "{again}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// One failed stat does not drop a live peer: k = 2, m = 1 over exactly three Rust peers, the third unreachable for
 /// the first put (which must fail: only two qualify, and that failure is cached and holds the peer down), then
 /// reachable. The very next put, inside the stat cache window and the breaker's 10 s, places on all three.
