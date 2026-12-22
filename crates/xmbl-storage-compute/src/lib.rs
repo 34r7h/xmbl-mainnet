@@ -13,7 +13,9 @@
 //! streamed), [`chunk_crypto`], [`object_store`] (encrypted objects: streamed put, get, base reuse, drop),
 //! [`placement`] (choice, preferred peers, spares), [`shard_index`] (a storage node's writer refs, capacity,
 //! listing, writer allowlist, and the peer circuit breaker), [`compute_slots`] (leasable compute slots with
-//! fencing epochs), [`host_memory`] (available memory), [`probe_proof`].
+//! fencing epochs), [`host_memory`] (available memory), [`probe_proof`], and [`lng`]: the LNG contract
+//! language's lexer, parser, on-chain determinism gate and WASM (XCL) compiler, whose modules are
+//! byte-identical to `@xmbl/lng`'s `compile` (so a contract has the same content-addressed id on either node).
 //!
 //! With feature `net` (Rust 1.88+): [`net`] — the `/xmbl/shard/1.0.0` and `/xmbl/compute/1.0.0` stream protocols,
 //! server and client, wire-compatible with the JS nodes (tests/interop.rs drives a JS peer both ways), and
@@ -31,6 +33,7 @@ pub mod compute_slots;
 pub mod frames;
 pub mod host_memory;
 pub mod js;
+pub mod lng;
 #[cfg(feature = "net")]
 pub mod net;
 pub mod object_store;

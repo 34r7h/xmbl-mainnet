@@ -44,6 +44,9 @@ import { SUPPORTED_CHAINS } from '../packages/identity/src/settlement.js';
 import { ComputeSlots } from '../packages/storage-compute/src/compute-slots.js';
 import { StorageNode, PeerDownError } from '../packages/storage-compute/src/storage-node.js';
 import { parseVmStat, parseMemAvailable } from '../packages/storage-compute/src/host-memory.js';
+import { lex as lngLex } from '../packages/lng/src/lng.js';
+import { checkDeterminism as lngCheckDeterminism, assertDeterministic as lngAssertDeterministic } from '../packages/lng/src/typecheck.js';
+import { compile as lngCompile, contractFields as lngContractFields } from '../packages/lng/src/compile-wasm.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const CHECK = process.argv.includes('--check');
@@ -2213,6 +2216,152 @@ if (!CHECK && (SNP || !existsSync(snpFile))) {
     rmSync(root, { recursive: true, force: true });
   }
   put('xmbl-consensus', 'workflow', { fixtures: fx, extra: { unsignedAnchor, unsignedPlain, stateRoot: STATE_ROOT, t0: T0 }, steps });
+}
+
+// ── storage-compute: the LNG contract compiler (lex, determinism gate, WASM/XCL compile, contractFields) ──
+// A contract's id is sha256 of its compiled bytes, so the Rust compiler must emit EXACTLY the bytes @xmbl/lng does
+// or a contract deployed from LNG source gets a different id on a Rust node. The corpus is every LNG contract source
+// in the JS test suites (frozen into the vector file, so a Rust run needs no JS) plus hand-written edge cases, each
+// compiled under every option set; refusals must match the JS error text exactly.
+{
+  const lngLiterals = (t) => {
+    const out = []; let i = 0;
+    while (i < t.length) {
+      const c = t[i];
+      if (c === '/' && t[i + 1] === '/') { while (i < t.length && t[i] !== '\n') i++; continue; }
+      if (c === '/' && t[i + 1] === '*') { i = t.indexOf('*/', i + 2); if (i < 0) break; i += 2; continue; }
+      if (c === "'" || c === '"' || c === '`') {
+        let j = i + 1;
+        while (j < t.length && t[j] !== c) { if (t[j] === '\\') j++; else if (c !== '`' && t[j] === '\n') break; j++; }
+        const lit = t.slice(i, j + 1);
+        if (!(c === '`' && lit.includes('${'))) { try { out.push(new Function('return ' + lit)()); } catch {} }
+        i = j + 1; continue;
+      }
+      i++;
+    }
+    return out;
+  };
+  const lngDir = join(ROOT, 'packages/lng/src');
+  const files = readdirSync(lngDir).filter((f) => f.endsWith('.test.mjs')).sort().map((f) => join(lngDir, f))
+    .concat(['packages/contracts/src/xcl/contract-compose-lng.test.mjs', 'packages/contracts/src/xcl/contract-host.test.mjs', 'packages/core/contract-ops.test.mjs'].map((f) => join(ROOT, f)));
+  const C = (body, state = '') => '~contract `E { ' + (state ? '~state { ~public { ' + state + ' } } ' : '') + body + ' }';
+  const edges = [
+    C('~on `constructor() { return 1 } ~on `toString(`a ~u256) { return `a }'),
+    C('~on `valueOf() { return 1 } ~on `valueOf(`a ~u256) { return `a } ~on `hasOwnProperty(`a ~u256, `b ~u256) { return `b }'),
+    C('~on `__proto__() { return 2 }'),
+    C('~on `f() { return 1 } ~on `f(`a ~u256) { return `a } ~on `f__1(`a ~u256) { return `a }'),
+    C('~on `f(`a ~u256) { return `a } ~on `f(`a ~u256) { return `a + 1 }'),
+    C('~on `g() { return `a }', '`a ~u256 1 `a ~u256 2'),
+    C('~on `f() { return 115792089237316195423570985008687907853269984665640564039457584007913129639935 }'),
+    C('~on `f() { return 115792089237316195423570985008687907853269984665640564039457584007913129639936 }'),
+    C('~on `f() { return 1000000000000000000000 + 4294967296 + 18446744073709551616 + 9007199254740993 }'),
+    C('~on `f() { return 0 + 1 + 255 + 256 + 65535 + 65536 }'),
+    C("~on `f() { return `xmbl.mayo.verify('0x123') }"),
+    C("~on `f() { return `xmbl.mayo.verify('0x') }"),
+    C("~on `f() { return `xmbl.mayo.verify('héllo ✓') }"),
+    C("~on `f() { return `xmbl.mayo.verify('0xABCDEF') + `xmbl.mayo.verify('0xabcdef') }"),
+    C('~on `f() { return (1.5 ~is ~decimal) }'),
+    C('~on `f() { return `zz }'),
+    C('~on `f() { return `foo(1) }'),
+    C('~on `f() { return `xmbl.foo() }'),
+    C('~on `f() { return `xmbl() }'),
+    C('~on `f() { return `xmbl.coord.read(0) }'),
+    C('~on `f() { `xmbl.coord.send(0) }'),
+    C("~on `f() { return `xmbl.cubic.verify('0x01') }"),
+    C("~on `f() { return `xmbl.cubic.verify('0x01', '0x02') }"),
+    C('~on `f() { return `xmbl.utxo.count(1) }'),
+    C('~on `f() { return `xmbl.utxo.count() }'),
+    C('~on `f() { return `xmbl.utxo.amount() }'),
+    C("~on `f() { return `xmbl.utxo.amount('0x0a') }"),
+    C('~on `f() { return `xmbl.utxo.amount(`xmbl.utxo.input_id(1)) }'),
+    C("~on `f() { return `xmbl.utxo.create('0x0a') }"),
+    C("~on `f(`n ~u256) { return `xmbl.utxo.create('0x0a', `n) }"),
+    C('~on `f() { return `xmbl.utxo.spend(`xmbl.utxo.input_id()) }'),
+    C('~on `f() { return `xmbl.utxo.spend(5) }'),
+    C('~on `f() { return `xmbl.utxo.bogus() }'),
+    C('~on `f() { return 1 }', '`b ~bytes 0'),
+    C('~on `f(`b ~bytes) { return 1 }'),
+    C('~on `f(`a ~i64) { return `a }'),
+    C('~on `f(`a ~decimal) { return 1 }'),
+    C('~on `f(`a ~u8, `b ~u16, `c ~u32, `d ~u64, `e ~u128, `g ~address, `h ~bool) { return `a + `b + `c + `d + `e }'),
+    C('~on `f(`x ~u256) { `y ~u256 `x !> 1 ? { 5 } | { `x }; return `y }'),
+    C('~on `f(`x ~u256) { `y ~u256 `x !> 1 ? { `z ~u256 1 } | { 2 }; return `y }'),
+    C('~on `f(`x ~u256) { return `x !> 1 ? 1 | `x !> 2 ? 2 | `x !> 3 ? 3 | 4 }'),
+    C('~on `f(`x ~u256) { `x !> 1 ? { `v = 1 } | `x !> 2 ? { `v = 2 } | { `v = 3 }; return `v }', '`v ~u256 0'),
+    C('~on `f(`x ~u256) { `x > 1 ? { `v = 1 }; return `v }', '`v ~u256 0'),
+    C('~on `f(`a ~u256, `b ~u256) { return (`a == `b) + (`a !== `b) + (`a > `b) + (`a < `b) + (`a !> `b) + (`a !< `b) }'),
+    C('~on `f(`a ~u256, `b ~u256) { return (`a & `b) + (`a | `b) + !`a + -`a + b~`a }'),
+    C('~on `f(`a ~u256, `b ~u256) { return `a b< 3 + `a b> `b }'),
+    C('~on `f(`a ~u256) { `s ~u256 0; ~for `i `a 10 { `s = `s + `i; ~for `j 1 `i { `s = `s + `j } }; return `s }'),
+    C("~event `Moved(`who ~address, `n ~u256) ~on `f(`n ~u256) { ~emit `Moved(1, `n); ~emit `Moved(2, `n); ~e 'nope ✓'; return `n }"),
+    C('~on `f() { ~e }'),
+    C('~on `f() { ~p 1 }'),
+    C('~on `f() { ~exit 1 }'),
+    C('~on `f() { `d ~deploy `E(); return 1 }'),
+    C('~on `f() { return { `a: 1 } }'),
+    C('~on `f() { return [1, 2] }'),
+    C("~on `f() { return 'str' }"),
+    C('~on `f() { return t }'),
+    C('~on `f() { return n }'),
+    C('~on `f() { ~fn `g() { return 1 } return 1 }'),
+    C('~on `f() { return `a.b }'),
+    C('~on `f() { return }'),
+    C('~on `f() { }'),
+    C(''),
+    C('~on `f() { return 1 }', '`a ~u256 7 `b ~u8 (3 + 4) `c ~bool t `d ~address 0'),
+    C('~on `f() { return 1 }', '`r ~decimal 1.05'),
+    C('~on `f() { return 1 }', '`x ~number 1'),
+    C('~on `f() { return 1 }', '`x ~i256 0'),
+    C('~on `f(`x ~number) { return 1 }'),
+    C('~on `f() { return `rand.next() + `clock.now() + `http.get(1) }'),
+    C('~on `f() { return `fs.x + `ai[1] }'),
+    C('~onsignal(`s) { ~p `s; `q ~number 1.25 }'),
+    C("~state { ~public { `a ~u256 1 } ~private { `b ~u256 2 } } ~perm `f ~rules 'ok' ~on `f() { return `a + `b }"),
+    '~contract `Two { ~on `f() { return 1 } }\n~contract `Three { ~on `g() { return 2 } }',
+    '`x ~u256 1\n~p `x',
+    '',
+    '~contract',
+    '~contract `X {',
+    C('~on `f() { return 1 ^ 2 }'),
+    C('~on `f() { return "dq" }'),
+    C('~on `f() { return ~ }'),
+    C("~on `f() { return 'unterminated }"),
+    C('~on `f(`a ~u256) { return `a\n}\n'),
+    '\n\n' + C('~on `f() {\n  return 1.5\n}') + '\n',
+    C("~on `f() { return `xmbl.utxo.create('BENEF01', `xmbl.utxo.amount(`xmbl.utxo.input_id(0))) + `xmbl.utxo.count() }"),
+    C('~on `f() { return `xmbl.coord.read(1, 2) + `xmbl.coord.read(4294967295, 0) }'),
+    C('~on `f(`a ~u256) { `xmbl.coord.send(1, `a, `a, `a, `a) }'),
+  ];
+  const corpus = new Set();
+  for (const f of files) for (const s of lngLiterals(readFileSync(f, 'utf8'))) if (typeof s === 'string' && s.includes('~contract')) corpus.add(s);
+  for (const e of edges) corpus.add(e);
+  const opts = [{}, { hostState: true }, { compose: true }, { crypto: true }, { utxo: true }, { hostState: true, compose: true, crypto: true, utxo: true }];
+  const tryIt = (f) => { try { return { ok: f() }; } catch (e) { return { error: e.message }; } };
+  // full bytes for a few modules (a byte diff then shows WHERE the port diverges); the rest carry sha256 + length
+  const fullHex = new Set([edges[0], edges[3], edges[44], edges[edges.length - 3]]);
+  const cases = [...corpus].map((src) => {
+    const compiled = opts.map((o) => {
+      const r = tryIt(() => lngCompile(src, o));
+      if (r.error !== undefined) return { error: r.error };
+      const b = Buffer.from(r.ok);
+      const out = { sha256: createHash('sha256').update(b).digest('hex'), len: b.length };
+      if (fullHex.has(src)) out.hex = b.toString('hex');
+      return out;
+    });
+    const lexed = tryIt(() => lngLex(src).map((t) => {
+      const o = { type: t.type, value: t.value, line: t.line };
+      if (t.space !== undefined) o.space = t.space;
+      return o;
+    }));
+    const det = tryIt(() => lngCheckDeterminism(src));
+    const gate = tryIt(() => { lngAssertDeterministic(src, 'WASM backend'); return true; });
+    const fields = tryIt(() => lngContractFields(src));
+    return { src, compiled, lex: lexed.error !== undefined ? { error: lexed.error } : { ok: lexed.ok },
+      determinism: det.error !== undefined ? { error: det.error } : { ok: det.ok },
+      gate: gate.error !== undefined ? { error: gate.error } : { ok: true },
+      fields: fields.error !== undefined ? { error: fields.error } : { ok: fields.ok } };
+  });
+  put('xmbl-storage-compute', 'lng', { opts, cases });
 }
 
 if (CHECK && drift) { console.log(`\n${drift} vector file(s) drifted from the JS reference — run node scripts/gen-rust-vectors.mjs`); process.exit(1); }
