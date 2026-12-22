@@ -1,6 +1,6 @@
 {
   "name": "@xmbl/cli",
-  "version": "0.1.51",
+  "version": "0.1.52",
   "type": "module",
   "main": "index.js",
   "description": "XMBL Command Line",
@@ -8,13 +8,13 @@
     "test": "NODE_OPTIONS=--experimental-vm-modules npx jest --runInBand --forceExit"
   },
   "dependencies": {
-    "@xmbl/consensus": "^0.1.51",
-    "@xmbl/cubic-ledger": "^0.1.51",
-    "@xmbl/identity": "^0.1.51",
-    "@xmbl/networking": "^0.1.51",
-    "@xmbl/simulator": "^0.1.51",
-    "@xmbl/state-machine": "^0.1.51",
-    "@xmbl/storage-compute": "^0.1.51",
+    "@xmbl/consensus": "^0.1.52",
+    "@xmbl/cubic-ledger": "^0.1.52",
+    "@xmbl/identity": "^0.1.52",
+    "@xmbl/networking": "^0.1.52",
+    "@xmbl/simulator": "^0.1.52",
+    "@xmbl/state-machine": "^0.1.52",
+    "@xmbl/storage-compute": "^0.1.52",
     "chalk": "^5.6.2",
     "commander": "^14.0.2",
     "inquirer": "^13.0.1",
