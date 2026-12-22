@@ -3423,13 +3423,12 @@ fn daemon_answers_every_js_control_op() {
         ]
     );
     for r in rows {
-        if r["name"] != "relay" {
-            assert_eq!(
-                (&r["enabled"], &r["live"], &r["ok"]),
-                (&json!(true), &json!(true), &json!(true)),
-                "{r}"
-            );
-        }
+        // every row live, relay included: roles.relay runs the circuit-relay server (JS `xn.relayServer`)
+        assert_eq!(
+            (&r["enabled"], &r["live"], &r["ok"]),
+            (&json!(true), &json!(true), &json!(true)),
+            "{r}"
+        );
     }
     let z = ok(&sock_a, json!({ "op": "zk" }));
     assert_eq!(
@@ -3615,6 +3614,19 @@ fn daemon_pubsub_and_compute_jobs_with_a_js_node() {
         .env("XMBL_MDNS", "0")
         .env_remove("HANDOFF_XMBL_MASTER_KEY");
     let a = start_cmd(c, &sock);
+    // no roles.relay and only a loopback address: no relay server, and the relay row says so
+    let m = ok(&sock, json!({ "op": "modules" }));
+    let relay = m["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "relay")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        relay,
+        json!({ "name": "relay", "kind": "optional", "enabled": false, "live": false, "ok": true })
+    );
     let mut js = JsGossip::spawn(&script, "xmbjs0000000000000000000000000000000000000");
     let addr = ok(&sock, json!({ "op": "addrs" }))["addrs"][0]
         .as_str()
