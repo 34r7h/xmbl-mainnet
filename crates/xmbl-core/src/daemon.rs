@@ -46,6 +46,7 @@
 //! `xmbl-signing-self-test:<address>` with MAYO-1, as the JS `Identity.verifySigning` does. `status` and the `signing`
 //! op report the verdict: `can_sign`, `keypair_consistent`, `address_consistent`, `reason`. A node that cannot sign
 //! still serves storage and compute.
+use crate::compute_ops::{self, ComputeJobs};
 use crate::consensus_ops::{self, Consensus};
 use crate::contract_ops::{self, Contracts};
 use crate::ledger_ops::{self, LedgerOps, Signer};
@@ -228,6 +229,8 @@ pub struct Daemon {
     pub consensus: Option<Arc<Consensus>>,
     /// The contracts role (see [`crate::contract_ops`]), when `roles.contracts` is on.
     pub contracts: Option<Arc<Contracts>>,
+    /// The compute role's job runner (see [`crate::compute_ops`]), when `roles.compute` is on.
+    pub compute: Option<Arc<ComputeJobs>>,
 }
 
 /// The public half of the keystore record at `identity_path` (`<dir>/<agent_id>/xmbl.json`): the address its
@@ -653,6 +656,8 @@ impl Daemon {
         } else {
             None
         };
+        let compute =
+            (roles["compute"] == json!(true)).then(|| Arc::new(ComputeJobs::from_config(&cfg)));
         let interval = match std::env::var("XMBL_REPAIR_INTERVAL_MS") {
             Ok(v) => v
                 .trim()
@@ -685,11 +690,319 @@ impl Daemon {
             ledger,
             consensus,
             contracts,
+            compute,
         };
         d.gossip()?;
+        d.serve_compute_jobs()?;
         d.bootstrap();
         d.repairer.start()?;
         Ok(d)
+    }
+
+    /// `ComputeNode`'s pubsub half: each job heard on `compute:job_request` (one with a `jobId`) is run and its reply
+    /// published on `compute:job_response`.
+    fn serve_compute_jobs(&self) -> Result<(), String> {
+        let Some(jobs) = self.compute.clone() else {
+            return Ok(());
+        };
+        let mut rx = self.node.messages();
+        futures::executor::block_on(self.node.subscribe(compute_ops::REQUEST_TOPIC))?;
+        let net = self.node.clone();
+        std::thread::Builder::new()
+            .name("xmbl-compute-in".into())
+            .spawn(move || loop {
+                use tokio::sync::broadcast::error::RecvError;
+                match futures::executor::block_on(rx.recv()) {
+                    Ok(m) if m.topic == compute_ops::REQUEST_TOPIC => {
+                        let Ok(job) = serde_json::from_slice::<Value>(&m.data) else {
+                            continue;
+                        };
+                        if !xmbl_consensus::js::truthy(job.get("jobId")) {
+                            continue;
+                        }
+                        let (jobs, net) = (jobs.clone(), net.clone());
+                        let _ = std::thread::Builder::new()
+                            .name("xmbl-compute-req".into())
+                            .spawn(move || {
+                                let reply = jobs.run(&job);
+                                if let Ok(bytes) = serde_json::to_vec(&reply) {
+                                    let _ = futures::executor::block_on(
+                                        net.publish(compute_ops::RESPONSE_TOPIC, bytes),
+                                    );
+                                }
+                            });
+                    }
+                    Ok(_) | Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => return,
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// The `publish` op: `req.data` (`{}` when absent) as JSON onto pubsub `topic`. No subscribed peer is not an
+    /// error (the JS floodsub sends to none and returns).
+    fn publish(&self, req: &Value) -> Value {
+        let Some(topic) = req["topic"].as_str().filter(|t| !t.is_empty()) else {
+            return json!({ "ok": false, "error": "publish requires a topic" });
+        };
+        let data = match &req["data"] {
+            Value::Null => json!({}),
+            d => d.clone(),
+        };
+        let Ok(bytes) = serde_json::to_vec(&data) else {
+            return json!({ "ok": false, "error": "publish data is not JSON" });
+        };
+        let (n, t) = (self.node.clone(), topic.to_string());
+        let r = futures::executor::block_on(self.node.runtime().spawn(async move {
+            tokio::time::timeout(Duration::from_secs(5), n.publish(&t, bytes)).await
+        }));
+        match r {
+            Ok(Ok(Ok(()))) => json!({ "ok": true, "topic": topic }),
+            Ok(Ok(Err(e))) if e.ends_with("InsufficientPeers") => {
+                json!({ "ok": true, "topic": topic })
+            }
+            Ok(Ok(Err(e))) => json!({ "ok": false, "error": e }),
+            _ => json!({ "ok": false, "error": "publish timed out" }),
+        }
+    }
+
+    /// The `subscribe` op, which holds its connection: `{event:'subscribed'}`, then one `{event:'message', topic,
+    /// data}` line per message heard on `topic` (its JSON-parsed payload; one that does not parse is dropped) until
+    /// the client goes away. The topic stays subscribed, as the JS leaves it.
+    fn subscribe(
+        &self,
+        req: &Value,
+        w: Arc<Mutex<UnixStream>>,
+        gone: Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        use std::sync::atomic::Ordering;
+        let write = |v: Value| -> bool {
+            let mut w = w.lock().unwrap_or_else(|p| p.into_inner());
+            writeln!(w, "{v}").is_ok()
+        };
+        let Some(topic) = req["topic"]
+            .as_str()
+            .filter(|t| !t.is_empty())
+            .map(String::from)
+        else {
+            write(json!({ "ok": false, "error": "subscribe requires a topic" }));
+            return;
+        };
+        let mut rx = self.node.messages();
+        if let Err(e) = futures::executor::block_on(self.node.subscribe(&topic)) {
+            write(json!({ "ok": false, "error": e }));
+            return;
+        }
+        if !write(json!({ "ok": true, "event": "subscribed", "topic": topic })) {
+            return;
+        }
+        let _ = std::thread::Builder::new()
+            .name("xmbl-subscribe".into())
+            .spawn(move || {
+                use tokio::sync::broadcast::error::TryRecvError;
+                while !gone.load(Ordering::Relaxed) {
+                    match rx.try_recv() {
+                        Ok(m) if m.topic == topic => {
+                            let Ok(data) = serde_json::from_slice::<Value>(&m.data) else {
+                                continue;
+                            };
+                            let line = json!({ "ok": true, "event": "message", "topic": topic, "data": data });
+                            let mut w = w.lock().unwrap_or_else(|p| p.into_inner());
+                            if writeln!(w, "{line}").is_err() {
+                                return;
+                            }
+                        }
+                        Ok(_) | Err(TryRecvError::Lagged(_)) => {}
+                        Err(TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(20)),
+                        Err(TryRecvError::Closed) => return,
+                    }
+                }
+            });
+    }
+
+    /// The `leaders` op: the live lead set a validation task goes to, both quorum numbers, the allowlist in force
+    /// and the presence registry behind them.
+    fn leaders(&self) -> Value {
+        let me = self.presence.as_ref().map(|p| p.address.clone());
+        let live = self.consensus.as_ref().map(|c| c.live_leaders());
+        let reg = self.registry.lock().unwrap_or_else(|p| p.into_inner());
+        let registry: Vec<Value> = reg
+            .peers
+            .iter()
+            .map(|(addr, p)| {
+                json!({ "address": addr, "self": Some(addr) == me.as_ref(),
+                    "lead": p.roles.get("lead").is_some_and(|v| xmbl_consensus::js::truthy(Some(v))),
+                    "validate": p.roles.get("validate").is_some_and(|v| xmbl_consensus::js::truthy(Some(v))),
+                    "last_seen": p.last_seen })
+            })
+            .collect();
+        drop(reg);
+        let allow = self
+            .consensus
+            .as_ref()
+            .and_then(|_| Consensus::lead_allowlist());
+        json!({ "ok": true, "self": me,
+            "live_leaders": live,
+            "live_lead_count": live.as_ref().map(|l| l.len()),
+            "required_validations": self.consensus.as_ref().map(|c| c.required_validations()),
+            "seal_quorum": live.as_ref().map(|l| l.len().max(1) / 2 + 1),
+            "lead_allowlist_active": allow.is_some(),
+            "lead_allowlist": allow,
+            "peer_registry_count": registry.len(),
+            "peer_registry": registry })
+    }
+
+    /// The `list_cube_keys` op: every persisted cube's `{id, merkleRoot}`, sorted by id, and a sha256 over the set
+    /// to compare across nodes.
+    fn list_cube_keys(&self) -> Value {
+        use sha2::{Digest, Sha256};
+        use xmbl_cubic_ledger::tx_validator::js_string;
+        let cubes = match self.ledger.cube_keys() {
+            Ok(c) => c,
+            Err(e) => return json!({ "ok": false, "error": format!("cube scan failed: {e}") }),
+        };
+        let joined = cubes
+            .iter()
+            .map(|(id, root)| format!("{}:{}", js_string(id), js_string(root)))
+            .collect::<Vec<_>>()
+            .join("|");
+        let digest: String = Sha256::digest(joined.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let list: Vec<Value> = cubes
+            .into_iter()
+            .map(|(id, root)| json!({ "id": id, "merkleRoot": root }))
+            .collect();
+        json!({ "ok": true, "count": list.len(), "cubes": list, "set_digest": digest })
+    }
+
+    /// The `earnings` op: paper units per role from the counters those roles keep (`collectEarnings`).
+    fn earnings(&self) -> Value {
+        let roles = &self.cfg["roles"];
+        let on = |r: &str| roles[r] == json!(true);
+        let shards = if on("storage") {
+            self.store
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .shards_stored
+        } else {
+            0
+        };
+        let units = [
+            ("validate", self.ledger.validations_completed(), 1u64),
+            ("storage", shards, 1),
+            (
+                "compute",
+                self.compute.as_ref().map_or(0, |c| c.jobs_run()),
+                1,
+            ),
+            ("lead", self.ledger.faces_sealed(), 5),
+        ];
+        let mut by_role = Map::new();
+        let mut total = 0u64;
+        for (role, n, rate) in units {
+            by_role.insert(
+                role.into(),
+                json!({ "units": n, "rate": rate, "earned": n * rate }),
+            );
+            total += n * rate;
+        }
+        json!({ "ok": true, "currency": "paper", "by_role": by_role, "total_earned": total })
+    }
+
+    /// The `modules` op (`moduleStatus`): each module, whether the config enables it and whether it is live here.
+    fn modules(&self) -> Value {
+        let live = |name: &str| -> bool {
+            match name {
+                "identity" => self.presence.is_some(),
+                "networking" | "cubic-ledger" | "state-machine" => true,
+                "consensus" => self.consensus.is_some(),
+                "storage" => {
+                    self.store
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .index
+                        .accept_peer_puts
+                }
+                "compute" => self.compute.is_some(),
+                "contracts" => self.contracts.is_some(),
+                "validate" | "lead" => {
+                    self.consensus.is_some() && self.cfg["roles"][name] == json!(true)
+                }
+                // the Rust node is no relay server
+                _ => false,
+            }
+        };
+        let rows: Vec<Value> = crate::modules::list_modules(&self.cfg)
+            .iter()
+            .map(|r| {
+                let (name, enabled) = (r.module.name, r.enabled);
+                let l = live(name);
+                let ok = if name == "relay" { !enabled || l } else { enabled == l };
+                json!({ "name": name, "kind": r.module.kind.as_str(), "enabled": enabled, "live": l, "ok": ok })
+            })
+            .collect();
+        json!({ "ok": true, "modules": rows })
+    }
+
+    /// The `identity_status` op: the present-field check and a real sign→verify of
+    /// `xmbl-signing-self-test:<address>` with the key this node signs with. Never returns key material.
+    fn identity_status(&self) -> Value {
+        let Some(p) = &self.presence else {
+            return json!({ "ok": false, "error": "identity not initialized" });
+        };
+        let mut missing = Vec::new();
+        if p.public_key.is_none() {
+            missing.push("publicKey");
+        }
+        if self.secret_key.is_none() {
+            missing.push("privateKey");
+        }
+        let mut m = Map::new();
+        m.insert("ok".into(), json!(true));
+        m.insert("can_sign".into(), json!(missing.is_empty()));
+        m.insert("missing".into(), json!(missing));
+        m.insert("address".into(), json!(p.address));
+        m.insert("scheme".into(), json!("mayo"));
+        m.insert(
+            "verify_only".into(),
+            json!(p.public_key.is_some() && self.secret_key.is_none()),
+        );
+        match (&p.public_key, &self.secret_key) {
+            (Some(pk), Some(sk)) => {
+                let probe = format!("xmbl-signing-self-test:{}", p.address);
+                match mayo::sign_b64(probe.as_bytes(), sk) {
+                    Ok(sig) if mayo::verify_b64(probe.as_bytes(), &sig, pk) => {
+                        m.insert("keypair_consistent".into(), json!(true));
+                        m.insert("reason".into(), Value::Null);
+                    }
+                    Ok(_) => {
+                        m.insert("can_sign".into(), json!(false));
+                        m.insert("keypair_consistent".into(), json!(false));
+                        m.insert("reason".into(), json!("publicKey and privateKey are not from the same keypair — signatures will be refused as bad_signature while the address still resolves"));
+                    }
+                    Err(e) => {
+                        m.insert("can_sign".into(), json!(false));
+                        m.insert("keypair_consistent".into(), json!(false));
+                        m.insert(
+                            "reason".into(),
+                            json!(format!("signing self-test threw: {e}")),
+                        );
+                    }
+                }
+            }
+            _ => {
+                m.insert("keypair_consistent".into(), Value::Null);
+                m.insert(
+                    "reason".into(),
+                    json!(format!("cannot sign: missing {}", missing.join(", "))),
+                );
+            }
+        }
+        m.insert("source".into(), json!("identity.verifySigning()"));
+        Value::Object(m)
     }
 
     /// Subscribe to consensus gossip, record every presence heard, and announce this node's own.
@@ -1025,7 +1338,7 @@ impl Daemon {
                 drop(st);
                 let compute = match &self.slots {
                     Some(s) => {
-                        json!({ "enabled": true, "jobs_run": 0, "slots": Self::slots_json(s) })
+                        json!({ "enabled": true, "jobs_run": self.compute.as_ref().map_or(0, |c| c.jobs_run()), "slots": Self::slots_json(s) })
                     }
                     None => {
                         json!({ "enabled": false, "reason": "roles.compute is false on this node, or compute_slots.slot_mem_mb is 0" })
@@ -1134,6 +1447,24 @@ impl Daemon {
                     "last_pass": tr.last_pass, "records": records, "orphans": tr.orphans })
             }
             "settlement_chains" => settlement_chains(),
+            "wallet" => match &self.presence {
+                Some(p) => json!({ "ok": true, "address": p.address, "public_key": p.public_key }),
+                None => json!({ "ok": false, "error": "identity not initialized" }),
+            },
+            "leaders" => self.leaders(),
+            "list_cube_keys" => self.list_cube_keys(),
+            "earnings" => self.earnings(),
+            "modules" => self.modules(),
+            "identity_status" => self.identity_status(),
+            // zk commitments (`XZK_COMMIT`) are a JS-node feature: the Rust node makes none
+            "zk" => {
+                json!({ "ok": true, "enabled": false, "count": 0, "verified": 0, "recent": [] })
+            }
+            "publish" => self.publish(req),
+            "compute_job" => match &self.compute {
+                Some(c) => c.op(req),
+                None => json!({ "ok": false, "error": compute_ops::COMPUTE_OFF }),
+            },
             op if contract_ops::OPS.contains(&op) => match &self.contracts {
                 Some(c) => c.handle(req),
                 None => json!({ "ok": false, "error": CONTRACTS_OFF }),
@@ -1221,20 +1552,30 @@ impl Daemon {
     }
 
     fn conn(&self, c: UnixStream) {
-        let Ok(mut w) = c.try_clone() else { return };
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let Ok(w) = c.try_clone() else { return };
+        let w = Arc::new(Mutex::new(w));
+        // set when the client goes away, to end this connection's `subscribe` streams
+        let gone = Arc::new(AtomicBool::new(false));
         for line in BufReader::new(c).lines() {
-            let Ok(line) = line else { return };
+            let Ok(line) = line else { break };
             if line.trim().is_empty() {
                 continue;
             }
             let Ok(req) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
+            if req["op"] == "subscribe" {
+                self.subscribe(&req, w.clone(), gone.clone());
+                continue;
+            }
             let reply = self.handle(&req);
+            let mut w = w.lock().unwrap_or_else(|p| p.into_inner());
             if writeln!(w, "{reply}").is_err() {
-                return;
+                break;
             }
         }
+        gone.store(true, Ordering::Relaxed);
     }
 }
 

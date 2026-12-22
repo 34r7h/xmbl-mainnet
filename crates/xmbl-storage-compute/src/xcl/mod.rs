@@ -14,7 +14,7 @@ pub mod js;
 mod run;
 
 pub use js::{JsOut, JsVal};
-pub use run::{Limits, FUEL_PER_MS};
+pub use run::{run_job, JobError, JobRun, Limits, FUEL_PER_MS};
 
 use num_bigint::BigInt;
 use num_traits::Zero;

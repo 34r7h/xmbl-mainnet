@@ -787,3 +787,122 @@ pub(crate) fn execute(
     };
     Ok((result, std::mem::take(&mut store.data_mut().writes)))
 }
+
+/// A compute job's metered run: `ComputeRuntime.execute(code, fn, args, { meter: true })` with no host bindings and
+/// no allowed imports (what `ComputeNode.runJob` hands it).
+#[derive(Debug)]
+pub struct JobRun {
+    pub result: JsOut,
+    /// CPU time of the call on its thread, by `cpu_clock`.
+    pub cpu_ms: f64,
+    pub wall_ms: f64,
+    /// The guest's exported memory after the call (0 when it exports none).
+    pub peak_mem_bytes: u64,
+}
+
+/// Why a job did not return.
+#[derive(Debug, PartialEq, Eq)]
+pub enum JobError {
+    /// It ran out of fuel: the worker's time limit.
+    Killed,
+    /// Any other failure, worded as the worker words it.
+    Failed(String),
+}
+
+/// Run export `fn_name` of `bytes` with `args`: the module's own memory section checked against `max_memory_bytes`,
+/// every import denied (in declared order), the call metered by `cpu_clock` (ms) and the wall clock, and
+/// fuel worth `max_time_ms` (see [`FUEL_PER_MS`]); running out of it is [`JobError::Killed`].
+pub fn run_job(
+    bytes: &[u8],
+    fn_name: &str,
+    args: &[JsVal],
+    max_memory_bytes: u64,
+    max_time_ms: u64,
+    cpu_clock: &dyn Fn() -> f64,
+) -> Result<JobRun, JobError> {
+    let fail = JobError::Failed;
+    let limits = Limits::new(max_memory_bytes, max_time_ms);
+    let engine = engine();
+    let module = compile(&engine, bytes).map_err(fail)?;
+    if let Some((count, min, max, shared)) = memory_limits(bytes) {
+        if count > 1 {
+            return Err(fail("module declares multiple memories; rejected".into()));
+        }
+        if shared {
+            return Err(fail("module declares shared memory; rejected".into()));
+        }
+        let Some(max) = max else {
+            return Err(fail(
+                "module memory is unbounded (no maximum); rejected".into(),
+            ));
+        };
+        if max > limits.max_pages {
+            return Err(fail(format!(
+                "module memory maximum {max} pages exceeds limit {}",
+                limits.max_pages
+            )));
+        }
+        if min > limits.max_pages {
+            return Err(fail("module memory minimum exceeds limit".into()));
+        }
+    }
+    if let Some(imp) = module.imports().next() {
+        return Err(fail(format!(
+            "denied import: {}.{}",
+            imp.module(),
+            imp.name()
+        )));
+    }
+    let state = HostState {
+        stage: Stage::default(),
+        writes: Vec::new(),
+        spent: HashSet::new(),
+        ready: false,
+        err: None,
+        limits: StoreLimitsBuilder::new()
+            .memory_size((limits.max_pages * PAGE) as usize)
+            .build(),
+    };
+    let mut store = Store::new(&engine, state);
+    store.limiter(|s| &mut s.limits);
+    store
+        .set_fuel(limits.fuel)
+        .map_err(|e| fail(e.to_string()))?;
+    let killed = |e: &wasmi::Error| e.as_trap_code() == Some(TrapCode::OutOfFuel);
+    let linker = <Linker<HostState>>::new(&engine);
+    let instance = match linker.instantiate_and_start(&mut store, &module) {
+        Ok(i) => i,
+        Err(e) if killed(&e) => return Err(JobError::Killed),
+        Err(e) => return Err(fail(failure(&mut store, e))),
+    };
+    store.data_mut().ready = true;
+    let memory = instance.get_memory(&store, "memory");
+    if let Some(m) = memory {
+        if m.data_size(&store) as u64 > limits.max_pages * PAGE {
+            return Err(fail("exported memory exceeds limit".into()));
+        }
+    }
+    let Some(entry) = instance.get_func(&store, fn_name) else {
+        return Err(fail(format!("Function {fn_name} not found")));
+    };
+    let ty = entry.ty(&store);
+    let mut ins = Vec::with_capacity(ty.params().len());
+    for (i, p) in ty.params().iter().enumerate() {
+        ins.push(to_wasm(args.get(i).unwrap_or(&JsVal::Undefined), p).map_err(fail)?);
+    }
+    let mut outs: Vec<Val> = ty.results().iter().map(zero).collect();
+    let (c0, t0) = (cpu_clock(), std::time::Instant::now());
+    let r = entry.call(&mut store, &ins, &mut outs);
+    let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let cpu_ms = cpu_clock() - c0;
+    match r {
+        Ok(()) => Ok(JobRun {
+            result: out_of(&outs),
+            cpu_ms,
+            wall_ms,
+            peak_mem_bytes: memory.map_or(0, |m| m.data_size(&store) as u64),
+        }),
+        Err(e) if killed(&e) => Err(JobError::Killed),
+        Err(e) => Err(fail(failure(&mut store, e))),
+    }
+}

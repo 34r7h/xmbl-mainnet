@@ -190,3 +190,16 @@ every row below is done. Each row is an op or role those callers depend on, the 
 | 26 | `settlement_seal` (broker xop) | sealed key | done (every chain, the JS refusals, the receipt anchored) |
 | 27 | role `relay` (circuit relay server) and the relay client | reserve, `/p2p-circuit` addrs | done (forced, `roles.relay` or self-elected on a public own address, as `node.js`; every node reserves on a relay it meets, plus dcutr) |
 | 28 | `XPC_CONSENSUS_V2=1` (the launcher always sets it): no local seal on a count; L1 and L2 seal rounds agree the face and cube sets over `seal_proposal` gossip (`sealAgreedBlocks`, `sealAgreedCube`, `pool:pendingfaces`, agreed faces replayed at boot), and the validation retry sweep | seal stamps `k: 'a'`, `c` | done (quorum a strict majority of `XPC_LEAD_ALLOWLIST`, one when unset; the agreed keyspace byte-identical to the JS ledger's; an agreed face does not count in `faces_sealed_since_boot`, as JS) |
+| 29 | every op of `packages/core/control-socket.js` (35 `case` ops and `subscribe`) | no `unknown op` | done (`daemon_answers_every_js_control_op` reads the op list from the JS source; also `wallet`, `leaders`, `list_cube_keys`, `earnings`, `modules`, `identity_status`, `zk`, `publish`, `subscribe` and `compute_job` with the JS replies) |
+
+Rows 29's ops, as the JS node answers them: `wallet` (address, public key); `identity_status` (a real MAYO sign and
+verify, no key material); `leaders` (live leads, `seal_quorum`, `required_validations` from `XPC_VALIDATIONS`,
+`XPC_LEAD_ALLOWLIST`); `list_cube_keys` (sorted cube ids and merkle roots, `set_digest` the sha256 of `id:root`
+joined by `|`); `earnings` (paper rates validate 1, storage 1, compute 1, lead 5); `modules` (the manifest with live
+probes); `publish` (no subscribed peer is `ok`, as floodsub); `subscribe` (a stream of `message` lines; closing it
+drops the listener, not the topic, as JS); `compute_job` and the `compute:job_request` / `compute:job_response`
+topics (`ComputeNode.runJob`: wasm on the XCL engine, metered to `resource_caps.compute_cpu_ms` and
+`compute_mem_mb`, no imports, a killed job billed, the market price). Not on the Rust node: zk commitments (`zk`
+reports `enabled: false`), the circuit relay as a `modules` row reports `live: false`, and the zk / he / fhe / air
+contract host ABIs. Pubsub with a JS node is gossipsub with floodsub support (`xmbl-networking`), tested Rust to
+Rust only; the validation retry sweep matches JS by reading, with no test of its own.

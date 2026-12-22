@@ -23,6 +23,8 @@
 //! state machine (the JS `block:added`). NOT ported: the zk / he / fhe / air contract host ABIs.
 
 #[cfg(all(feature = "net", unix))]
+pub mod compute_ops;
+#[cfg(all(feature = "net", unix))]
 pub mod consensus_ops;
 #[cfg(all(feature = "net", unix))]
 pub mod contract_ops;

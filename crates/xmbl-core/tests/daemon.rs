@@ -3076,3 +3076,518 @@ fn daemon_runs_every_role_the_coordinator_turns_on() {
     drop(node);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Consensus v2 across two leads: with both in `XPC_LEAD_ALLOWLIST` the quorum is two, so neither seals alone;
+/// anchors submitted to one are agreed by both, and both hold the same faces and cube.
+#[test]
+fn daemon_v2_two_leads_agree_each_seal() {
+    let Some(mut js) = js_identity() else { return };
+    let root = scratch("v2two");
+    let master = "5a".repeat(32);
+    let roles = json!({ "storage": false, "compute": false, "validate": true, "lead": true, "contracts": false });
+    let mut made = Vec::new();
+    for name in ["a", "b"] {
+        let id = root.join(format!("keys/{name}/xmbl.json"));
+        made.push(js.call(json!({ "op": "ensure_at_path", "path": id, "master": master })));
+    }
+    let allow = format!(
+        "{},{}",
+        made[0]["address"].as_str().unwrap(),
+        made[1]["address"].as_str().unwrap()
+    );
+    let node = |name: &str, extra: Value| -> (PathBuf, PathBuf) {
+        let mut cfg: Value = serde_json::from_str(
+            &std::fs::read_to_string(write_config(&root, name, roles.clone())).unwrap(),
+        )
+        .unwrap();
+        cfg["identity_path"] = json!(root
+            .join(format!("keys/{name}/xmbl.json"))
+            .display()
+            .to_string());
+        for (k, v) in extra.as_object().unwrap() {
+            cfg[k] = v.clone();
+        }
+        let p = root.join(format!("{name}.json"));
+        std::fs::write(&p, cfg.to_string()).unwrap();
+        (p, root.join(format!("{name}/node.sock")))
+    };
+    let cmd = |cfg: &Path, lock: &str| {
+        let mut c = node_cmd(cfg, &root.join(lock), "start");
+        c.env("HOME", &root)
+            .env("HANDOFF_XMBL_MASTER_KEY", &master)
+            .env("XMBL_MDNS", "0")
+            .env("XPC_CONSENSUS_V2", "1")
+            .env("XPC_SEAL_ROUND_MS", "500")
+            .env("XPC_LEAD_ALLOWLIST", &allow);
+        c
+    };
+    let (cfg_a, sock_a) = node("a", json!({}));
+    let a = start_cmd(cmd(&cfg_a, "a.lock"), &sock_a);
+    let anchor = |i: usize| {
+        use sha2::Digest;
+        let hash: String = sha2::Sha256::digest(format!("v2two-{i}").as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        json!({ "type": "anchor", "event": "task.created", "hash": hash, "ts": i })
+    };
+
+    let addr_a = ok(&sock_a, json!({ "op": "addrs" }))["addrs"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (cfg_b, sock_b) = node("b", json!({ "bootstrap_peers": [addr_a] }));
+    let b = start_cmd(cmd(&cfg_b, "b.lock"), &sock_b);
+    let st_a = ok(&sock_a, json!({ "op": "status" }));
+    let until = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < until
+        && !ok(&sock_b, json!({ "op": "peers" }))["peers"]
+            .as_array()
+            .unwrap()
+            .contains(&st_a["peer_id"])
+    {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_secs(3));
+    let txs: Vec<Value> = (0..27).map(anchor).collect();
+    let r = ok(
+        &sock_a,
+        json!({ "op": "submit_batch", "params": { "txs": txs } }),
+    );
+    assert_eq!(r["accepted"], json!(27), "{r}");
+    let done = |c: &Value| {
+        c["cube_curve"]["cubes_in_memory"].as_u64() >= Some(1)
+            && c["cube_curve"]["pooled_blocks"].as_u64() == Some(0)
+    };
+    let ca = chain_until(&sock_a, 90, done);
+    let cb = chain_until(&sock_b, 30, done);
+    for c in [&ca, &cb] {
+        assert_eq!(c["cube_curve"]["cubes_in_memory"], json!(1), "{c}");
+        assert_eq!(c["cube_curve"]["faces_in_memory"], json!(3), "{c}");
+        assert_eq!(c["cube_curve"]["blocks_persisted"], json!(27), "{c}");
+        assert_eq!(c["cube_curve"]["faces_sealed_since_boot"], json!(0), "{c}");
+    }
+    assert_eq!(ca["state_root"], cb["state_root"]);
+    for (cfg, lock, n) in [(&cfg_b, "b.lock", b), (&cfg_a, "a.lock", a)] {
+        assert_eq!(run(cfg, &root.join(lock), "stop").status.code(), Some(0));
+        assert_eq!(n.exit_code(Duration::from_secs(5)), Some(0));
+    }
+    // both ledgers hold the same rows: the same blocks, faces, seal log and cube
+    let rows = |dir: &Path| {
+        use rusty_leveldb::{LdbIterator, Options, DB};
+        let mut db = DB::open(dir, Options::default()).unwrap();
+        let mut it = db.new_iter().unwrap();
+        let mut out = Vec::new();
+        while let Some((k, v)) = it.next() {
+            out.push((
+                String::from_utf8_lossy(&k).to_string(),
+                String::from_utf8_lossy(&v).to_string(),
+            ));
+        }
+        out
+    };
+    let (ra, rb) = (rows(&root.join("a/ledger")), rows(&root.join("b/ledger")));
+    assert!(ra.iter().any(|(k, _)| k.starts_with("cube")), "{ra:?}");
+    assert_eq!(ra, rb);
+
+    // a lead alone has half the quorum: nine more validate and pool on a, and nothing seals
+    let a = start_cmd(cmd(&cfg_a, "a.lock"), &sock_a);
+    let txs: Vec<Value> = (27..36).map(anchor).collect();
+    let r = ok(
+        &sock_a,
+        json!({ "op": "submit_batch", "params": { "txs": txs } }),
+    );
+    assert_eq!(r["accepted"], json!(9), "{r}");
+    chain_until(&sock_a, 60, |c| {
+        c["cube_curve"]["pooled_blocks"].as_u64() == Some(9)
+    });
+    std::thread::sleep(Duration::from_secs(3));
+    let c = ok(&sock_a, json!({ "op": "chain" }));
+    assert_eq!(c["cube_curve"]["pooled_blocks"], json!(9), "{c}");
+    assert_eq!(c["cube_curve"]["faces_in_memory"], json!(3), "{c}");
+    assert_eq!(c["cube_curve"]["cubes_in_memory"], json!(1), "{c}");
+    assert_eq!(
+        run(&cfg_a, &root.join("a.lock"), "stop").status.code(),
+        Some(0)
+    );
+    assert_eq!(a.exit_code(Duration::from_secs(5)), Some(0));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Every op the JS control socket answers (`case '<op>'` in packages/core/control-socket.js, and `subscribe`).
+fn js_control_ops() -> Vec<String> {
+    let src = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../packages/core/control-socket.js"),
+    )
+    .unwrap();
+    let mut ops: Vec<String> = src
+        .split("case '")
+        .skip(1)
+        .filter_map(|s| s.split('\'').next())
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
+        .map(String::from)
+        .collect();
+    ops.push("subscribe".into());
+    ops.sort();
+    ops.dedup();
+    ops
+}
+
+fn b64(b: &[u8]) -> String {
+    const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::new();
+    for c in b.chunks(3) {
+        let n = (u32::from(c[0]) << 16)
+            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*c.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            if i <= c.len() {
+                s.push(A[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                s.push('=');
+            }
+        }
+    }
+    s
+}
+
+/// `(func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add)`
+const ADD_WASM: &[u8] = &[
+    0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 1, 7, 1, 0x60, 2, 0x7f, 0x7f, 1, 0x7f, 3, 2, 1, 0, 7, 7, 1, 3,
+    b'a', b'd', b'd', 0, 0, 0x0a, 9, 1, 7, 0, 0x20, 0, 0x20, 1, 0x6a, 0x0b,
+];
+/// `(func (export "spin") (loop br 0))`
+const SPIN_WASM: &[u8] = &[
+    0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 1, 4, 1, 0x60, 0, 0, 3, 2, 1, 0, 7, 8, 1, 4, b's', b'p', b'i',
+    b'n', 0, 0, 0x0a, 9, 1, 7, 0, 3, 0x40, 0x0c, 0, 0x0b, 0x0b,
+];
+/// `(import "env" "f" (func))`
+const IMPORT_WASM: &[u8] = &[
+    0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 1, 4, 1, 0x60, 0, 0, 2, 9, 1, 3, b'e', b'n', b'v', 1, b'f', 0,
+    0,
+];
+
+/// A `subscribe` stream: its lines, read on a thread.
+fn subscribe(sock: &Path, topic: &str) -> std::sync::mpsc::Receiver<Value> {
+    let mut s = std::os::unix::net::UnixStream::connect(sock).unwrap();
+    writeln!(s, "{}", json!({ "op": "subscribe", "topic": topic })).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(s).lines() {
+            let Ok(line) = line else { return };
+            if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                if tx.send(v).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    let first = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(
+        first,
+        json!({ "ok": true, "event": "subscribed", "topic": topic })
+    );
+    rx
+}
+
+/// Publish `data` on `topic` from `sock` every 300 ms until `rx` hears a message whose data passes `want`.
+fn publish_until(
+    sock: &Path,
+    topic: &str,
+    data: &Value,
+    rx: &std::sync::mpsc::Receiver<Value>,
+    want: impl Fn(&Value) -> bool,
+) -> Value {
+    let until = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < until {
+        let r = ok(
+            sock,
+            json!({ "op": "publish", "topic": topic, "data": data }),
+        );
+        assert_eq!(r["topic"], json!(topic), "{r}");
+        while let Ok(m) = rx.recv_timeout(Duration::from_millis(300)) {
+            assert_eq!(m["event"], json!("message"), "{m}");
+            if want(&m["data"]) {
+                return m;
+            }
+        }
+    }
+    panic!("no message on {topic}");
+}
+
+/// The Rust node answers every op the JS control socket does, with the JS replies: the coordinator's ops and the
+/// mesh instruments, `compute_job` (a metered wasm run, a kill, a refusal), and `publish`/`subscribe` between two
+/// nodes, which also carries a compute job over `compute:job_request`.
+#[test]
+fn daemon_answers_every_js_control_op() {
+    let Some(mut js) = js_identity() else { return };
+    let root = scratch("ops");
+    let master = "5a".repeat(32);
+    let id = root.join("keys/xmbl/xmbl.json");
+    let made = js.call(json!({ "op": "ensure_at_path", "path": id, "master": master }));
+    let me = made["address"].as_str().unwrap().to_string();
+    let roles = json!({ "validate": true, "relay": true, "storage": true, "lead": true, "compute": true, "contracts": true });
+    let mut cfg: Value =
+        serde_json::from_str(&std::fs::read_to_string(write_config(&root, "a", roles)).unwrap())
+            .unwrap();
+    cfg["identity_path"] = json!(id.display().to_string());
+    cfg["resource_caps"] = json!({ "disk_mb": 64, "compute_cpu_ms": 400, "compute_mem_mb": 64 });
+    let cfg_a = root.join("a.json");
+    std::fs::write(&cfg_a, cfg.to_string()).unwrap();
+    let sock_a = root.join("a/node.sock");
+    let mut c = node_cmd(&cfg_a, &root.join("a.lock"), "start");
+    c.args(["--ppid", &std::process::id().to_string()])
+        .env("HOME", &root)
+        .env("HANDOFF_XMBL_MASTER_KEY", &master)
+        .env("XMBL_MDNS", "0")
+        .env("XPC_CONSENSUS_V2", "1")
+        .env_remove("XPC_LEAD_ALLOWLIST")
+        .env_remove("XPC_VALIDATIONS");
+    let a = start_cmd(c, &sock_a);
+
+    // the sweep: no JS op is unknown here
+    let ops = js_control_ops();
+    assert!(ops.len() >= 36, "{ops:?}");
+    let mut answered = 0;
+    for op in &ops {
+        if op == "subscribe" || op == "detach" {
+            continue;
+        }
+        let r = ask(&sock_a, json!({ "op": op })).unwrap();
+        assert_ne!(r["error"], json!("unknown op"), "{op}: {r}");
+        answered += 1;
+    }
+    let _ = subscribe(&sock_a, "sweep");
+    answered += 1;
+    assert_eq!(ok(&sock_a, json!({ "op": "detach" }))["ok"], json!(true));
+    answered += 1;
+    assert_eq!(answered, ops.len());
+    eprintln!("js control ops answered: {answered} of {}", ops.len());
+
+    let w = ok(&sock_a, json!({ "op": "wallet" }));
+    assert_eq!(w["address"], json!(me), "{w}");
+    assert!(
+        w["public_key"].as_str().is_some_and(|k| !k.is_empty()),
+        "{w}"
+    );
+    let s = ok(&sock_a, json!({ "op": "identity_status" }));
+    assert_eq!(
+        (
+            &s["can_sign"],
+            &s["keypair_consistent"],
+            &s["missing"],
+            &s["verify_only"]
+        ),
+        (&json!(true), &json!(true), &json!([]), &json!(false)),
+        "{s}"
+    );
+    assert_eq!(s["address"], json!(me), "{s}");
+    assert!(
+        !s.to_string().contains("secret") && !s.to_string().contains("private_key"),
+        "{s}"
+    );
+    let l = ok(&sock_a, json!({ "op": "leaders" }));
+    assert_eq!(l["self"], json!(me), "{l}");
+    assert_eq!(l["live_leaders"], json!([me]), "{l}");
+    assert_eq!(
+        (
+            &l["live_lead_count"],
+            &l["seal_quorum"],
+            &l["required_validations"]
+        ),
+        (&json!(1), &json!(1), &json!(3)),
+        "{l}"
+    );
+    assert_eq!(
+        (&l["lead_allowlist"], &l["lead_allowlist_active"]),
+        (&Value::Null, &json!(false)),
+        "{l}"
+    );
+    let m = ok(&sock_a, json!({ "op": "modules" }));
+    let rows = m["modules"].as_array().unwrap();
+    let names: Vec<&str> = rows.iter().map(|r| r["name"].as_str().unwrap()).collect();
+    assert_eq!(
+        names,
+        [
+            "identity",
+            "networking",
+            "cubic-ledger",
+            "state-machine",
+            "consensus",
+            "storage",
+            "compute",
+            "contracts",
+            "validate",
+            "lead",
+            "relay"
+        ]
+    );
+    for r in rows {
+        if r["name"] != "relay" {
+            assert_eq!(
+                (&r["enabled"], &r["live"], &r["ok"]),
+                (&json!(true), &json!(true), &json!(true)),
+                "{r}"
+            );
+        }
+    }
+    let z = ok(&sock_a, json!({ "op": "zk" }));
+    assert_eq!(
+        (&z["enabled"], &z["count"]),
+        (&json!(false), &json!(0)),
+        "{z}"
+    );
+    let k = ok(&sock_a, json!({ "op": "list_cube_keys" }));
+    assert_eq!(k["count"], json!(0), "{k}");
+    assert_eq!(
+        k["set_digest"],
+        json!("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+        "{k}"
+    );
+
+    // compute_job: a metered run, a kill at compute_cpu_ms, refusals
+    let r = ok(
+        &sock_a,
+        json!({ "op": "compute_job", "job": { "jobId": "j-add", "wasmCode": b64(ADD_WASM), "functionName": "add", "args": [2, 3] } }),
+    );
+    assert_eq!(
+        (&r["jobId"], &r["result"]),
+        (&json!("j-add"), &json!(5)),
+        "{r}"
+    );
+    assert_eq!(r["metrics"]["killed"], json!(false), "{r}");
+    assert!(
+        r["price"].as_f64().is_some() && r["metrics"]["cpuMs"].as_f64().is_some(),
+        "{r}"
+    );
+    let t0 = Instant::now();
+    let r = ask(
+        &sock_a,
+        json!({ "op": "compute_job", "job": { "jobId": "j-spin", "wasmCode": b64(SPIN_WASM), "functionName": "spin" } }),
+    )
+    .unwrap();
+    assert_eq!(
+        (&r["ok"], &r["killed"], &r["billed"], &r["error"]),
+        (
+            &json!(false),
+            &json!(true),
+            &json!(true),
+            &json!("Execution time limit exceeded")
+        ),
+        "{r}"
+    );
+    assert!(t0.elapsed() < Duration::from_secs(4), "{:?}", t0.elapsed());
+    let r = ask(
+        &sock_a,
+        json!({ "op": "compute_job", "job": { "jobId": "j-imp", "wasmCode": b64(IMPORT_WASM), "functionName": "f" } }),
+    )
+    .unwrap();
+    assert_eq!(
+        r,
+        json!({ "jobId": "j-imp", "ok": false, "error": "denied import: env.f" })
+    );
+    let r = ask(
+        &sock_a,
+        json!({ "op": "compute_job", "job": { "jobId": "x" } }),
+    )
+    .unwrap();
+    assert_eq!(
+        r["error"],
+        json!("runJob requires wasmCode and functionName"),
+        "{r}"
+    );
+    let r = ask(&sock_a, json!({ "op": "compute_job" })).unwrap();
+    assert_eq!(
+        r["error"],
+        json!("compute_job requires a job object"),
+        "{r}"
+    );
+    let x = ok(&sock_a, json!({ "op": "xsc" }));
+    assert_eq!(x["compute"]["jobs_run"], json!(2), "{x}");
+    let e = ok(&sock_a, json!({ "op": "earnings" }));
+    let keys: Vec<&String> = e["by_role"].as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["validate", "storage", "compute", "lead"], "{e}");
+    assert_eq!(e["currency"], json!("paper"), "{e}");
+    assert_eq!(
+        e["by_role"]["compute"],
+        json!({ "units": 2, "rate": 1, "earned": 2 }),
+        "{e}"
+    );
+    assert_eq!(e["by_role"]["lead"]["rate"], json!(5), "{e}");
+
+    // publish with no subscribed peer is not an error
+    let r = ok(
+        &sock_a,
+        json!({ "op": "publish", "topic": "nobody", "data": { "x": 1 } }),
+    );
+    assert_eq!(r, json!({ "ok": true, "topic": "nobody" }));
+    let r = ask(&sock_a, json!({ "op": "publish" })).unwrap();
+    assert_eq!(
+        r,
+        json!({ "ok": false, "error": "publish requires a topic" })
+    );
+
+    // a second node: publish/subscribe both ways, and a compute job over pubsub
+    let mut cfg_b: Value = serde_json::from_str(
+        &std::fs::read_to_string(write_config(&root, "b", json!({ "storage": true }))).unwrap(),
+    )
+    .unwrap();
+    let addr_a = ok(&sock_a, json!({ "op": "addrs" }))["addrs"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    cfg_b["bootstrap_peers"] = json!([addr_a]);
+    let cfg_b_path = root.join("b.json");
+    std::fs::write(&cfg_b_path, cfg_b.to_string()).unwrap();
+    let sock_b = root.join("b/node.sock");
+    let mut c = node_cmd(&cfg_b_path, &root.join("b.lock"), "start");
+    c.args(["--ppid", &std::process::id().to_string()])
+        .env("HOME", &root)
+        .env("XMBL_MDNS", "0")
+        .env_remove("HANDOFF_XMBL_MASTER_KEY");
+    let b = start_cmd(c, &sock_b);
+    let r = ask(&sock_b, json!({ "op": "wallet" })).unwrap();
+    assert_eq!(
+        r,
+        json!({ "ok": false, "error": "identity not initialized" })
+    );
+    let r = ask(&sock_b, json!({ "op": "compute_job", "job": {} })).unwrap();
+    assert_eq!(
+        r,
+        json!({ "ok": false, "error": "compute role not enabled (roles.compute)" })
+    );
+
+    let rx_b = subscribe(&sock_b, "relay:xmbl-test");
+    let m = publish_until(
+        &sock_a,
+        "relay:xmbl-test",
+        &json!({ "env": "a->b" }),
+        &rx_b,
+        |d| d["env"] == "a->b",
+    );
+    assert_eq!(
+        m,
+        json!({ "ok": true, "event": "message", "topic": "relay:xmbl-test", "data": { "env": "a->b" } })
+    );
+    let rx_a = subscribe(&sock_a, "relay:xmbl-back");
+    publish_until(
+        &sock_b,
+        "relay:xmbl-back",
+        &json!({ "env": "b->a" }),
+        &rx_a,
+        |d| d["env"] == "b->a",
+    );
+    let rx_resp = subscribe(&sock_b, "compute:job_response");
+    let job = json!({ "jobId": "j-net", "wasmCode": b64(ADD_WASM), "functionName": "add", "args": [40, 2] });
+    let m = publish_until(&sock_b, "compute:job_request", &job, &rx_resp, |d| {
+        d["jobId"] == "j-net"
+    });
+    assert_eq!(
+        (&m["data"]["ok"], &m["data"]["result"]),
+        (&json!(true), &json!(42)),
+        "{m}"
+    );
+    drop(b);
+    drop(a);
+    let _ = std::fs::remove_dir_all(&root);
+}

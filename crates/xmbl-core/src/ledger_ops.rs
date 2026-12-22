@@ -550,6 +550,37 @@ impl LedgerOps {
         Ok(ops)
     }
 
+    /// Faces this node sealed as lead since boot (`leadBatchesSealed`).
+    pub fn faces_sealed(&self) -> u64 {
+        self.lock().faces_sealed
+    }
+
+    /// Validations this node completed since boot (`validationsCompleted`), as the consensus thread last set it.
+    pub fn validations_completed(&self) -> u64 {
+        self.mempool
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(|m| m["validations_completed"].as_u64())
+            .unwrap_or(0)
+    }
+
+    /// Every persisted cube's consensus identity, `{id, merkleRoot}`, from the `cube:` rows (unparseable rows
+    /// skipped), sorted by id.
+    pub fn cube_keys(&self) -> Result<Vec<(Value, Value)>, String> {
+        let rows = self.run(|s| s.ledger.kv.scan("cube:", "cube;"))??;
+        let mut cubes: Vec<(Value, Value)> = rows
+            .iter()
+            .filter_map(|(_, v)| serde_json::from_str::<Value>(v).ok())
+            .map(|c| {
+                let root = c.get("merkleRoot").cloned().unwrap_or(Value::Null);
+                (c.get("id").cloned().unwrap_or(Value::Null), root)
+            })
+            .collect();
+        cubes.sort_by_key(|(id, _)| xmbl_cubic_ledger::tx_validator::js_string(id));
+        Ok(cubes)
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, WriteState> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }

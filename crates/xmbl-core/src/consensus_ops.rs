@@ -430,6 +430,7 @@ pub struct Consensus {
     public_key: Option<String>,
     secret_key: Option<String>,
     recent: Arc<Mutex<VecDeque<Value>>>,
+    leads: bool,
 }
 
 /// What [`Consensus::start`] needs.
@@ -484,6 +485,29 @@ impl Consensus {
             public_key: cfg.public_key,
             secret_key: cfg.secret_key,
             recent,
+            leads: cfg.leads,
+        })
+    }
+
+    /// `getLiveLeaders()`: the live lead set a validation task is handed to (see [`live_leads`]).
+    pub fn live_leaders(&self) -> Vec<String> {
+        live_leads(&self.address, self.leads, &self.keys.registry)
+    }
+
+    /// `requiredValidations` (`XPC_VALIDATIONS`, else 3; at least 1), as the workflow reads it.
+    pub fn required_validations(&self) -> usize {
+        env_num("XPC_VALIDATIONS").unwrap_or(3.0).max(1.0) as usize
+    }
+
+    /// `_leadAllowlist`: `XPC_LEAD_ALLOWLIST`'s addresses, `None` when unset or empty.
+    pub fn lead_allowlist() -> Option<Vec<String>> {
+        std::env::var("XPC_LEAD_ALLOWLIST").ok().and_then(|v| {
+            let l: Vec<String> = v
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            (!l.is_empty()).then_some(l)
         })
     }
 
