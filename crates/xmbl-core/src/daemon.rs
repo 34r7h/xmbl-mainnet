@@ -1278,6 +1278,12 @@ impl Daemon {
                 m.insert("implementation".into(), json!("rust"));
                 m.insert("suspended".into(), Value::Null);
                 m.insert("ota".into(), Value::Null);
+                // The JS status carries the recent validations too (newest first, as the `validations` op).
+                let v = match &self.consensus {
+                    Some(c) => c.handle(&json!({ "op": "validations" }))["validations"].clone(),
+                    None => json!([]),
+                };
+                m.insert("validations".into(), v);
                 ok(m)
             }
             "release" => json!({

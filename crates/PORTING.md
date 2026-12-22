@@ -83,6 +83,10 @@ attestation decision until the chain check is ported.
   daemon and its control-socket ops ARE ported (above), and so is presence gossip on `consensus:raw_tx` (floodsub-
   compatible gossipsub in `xmbl-networking`, `presence` op), and so are the validator, leader and contracts roles
   (`daemon_runs_contracts` ports `contract-ops`).
+  The Rust `status` reply matches the JS fields the coordinator and broker read (`pid`, `peer_id`, `address`,
+  `roles`, `listen_addrs`, `versions`, `build`, `validations`, `suspended`, `ota`); it has no `canonical_feed`,
+  because the canonical self-feed (a node fetching the canonical set from the broker itself) is not ported: a Rust
+  node is fed only by the coordinator's `append_canonical` / `apply_canonical`.
 - **cubic-ledger**: the remaining 18 suites (`anchor-timestamp`, `anchoring-pipeline`, `content-id-*`,
   `cube-extraction`, `cube-membership-persist`, `cube-sync*`, `eviction-survives-rebuild`, `ledger-determinism`,
   `ledger-write-bounds`, `membership-backfill`, `rebuild-*`, `store-*`, `xid-poisoning`) construct the SQLite
