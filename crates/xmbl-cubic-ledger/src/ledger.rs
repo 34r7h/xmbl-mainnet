@@ -998,6 +998,9 @@ pub struct Ledger<K: Kv> {
     replay: Option<Replay>,
     rebuilding: bool,
     replaying: bool,
+    /// The block rows of the faces sealed since the last [`Ledger::take_sealed`] by `add_sealed_batch` or
+    /// `add_transaction` (`_emitBlocksAdded`: each is a `block:added` for the state machine).
+    sealed: Vec<Value>,
 }
 
 fn refused(at: &str, reason: &str) -> String {
@@ -1029,6 +1032,7 @@ impl<K: Kv> Ledger<K> {
             replay: None,
             rebuilding: false,
             replaying: false,
+            sealed: Vec::new(),
         };
         l.rehydrate();
         l
@@ -1364,7 +1368,7 @@ impl<K: Kv> Ledger<K> {
     }
 
     /// `_sealReadyFacesNow`: seal every full face the pool holds; the count sealed.
-    fn seal_ready_faces(&mut self, hook: CubeHook) -> Result<usize, String> {
+    fn seal_ready_faces(&mut self, hook: CubeHook, emit: bool) -> Result<usize, String> {
         let pool = std::mem::take(&mut self.pool);
         let sorted = self.seal_sort(pool);
         let whole = sorted.len() / 9 * 9;
@@ -1404,6 +1408,15 @@ impl<K: Kv> Ledger<K> {
                 self.seal_log_broken();
             }
             self.finalize_face(blocks, hook)?;
+            if emit {
+                for &i in &blocks {
+                    if let Ok(row) = serde_json::from_str::<Value>(&self.arena[i].serialize()) {
+                        if row.get("tx").is_some() {
+                            self.sealed.push(row);
+                        }
+                    }
+                }
+            }
         }
         Ok(groups.len())
     }
@@ -1411,7 +1424,7 @@ impl<K: Kv> Ledger<K> {
     fn seal_until_done(&mut self, hook: CubeHook) -> Result<usize, String> {
         let mut faces = 0;
         loop {
-            let n = self.seal_ready_faces(hook)?;
+            let n = self.seal_ready_faces(hook, false)?;
             faces += n;
             if n == 0 {
                 return Ok(faces);
@@ -2299,13 +2312,107 @@ impl<K: Kv> Ledger<K> {
             let _ = self.kv.batch(vec![KvOp::Put(format!("block:{id}"), row)]);
             self.persist_pool(false);
         }
-        let sealed_faces = self.seal_ready_faces(hook)?;
+        let sealed_faces = self.seal_ready_faces(hook, true)?;
         Ok(SealedBatch {
             sealed_faces,
             pooled: self.pool.len(),
             error: first_error,
         })
     }
+
+    /// The block rows sealed since the last call (`block:added`, in seal order): the caller applies each to the
+    /// state machine (`_handleLedgerBlock`). A canonical rebuild or append seals quietly and adds none.
+    pub fn take_sealed(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.sealed)
+    }
+
+    /// `addTransaction(tx)` under the legacy local seal, for a tx this node built itself and did not sign (a
+    /// contract deployment or receipt): refused as `evicted` or answered `duplicate` as JS does, else its block is
+    /// pooled and every full nine sealed. `Err` is the JS throw, after the same eviction.
+    pub fn add_transaction(
+        &mut self,
+        tx: &Value,
+        at: &str,
+        hook: CubeHook,
+    ) -> Result<Added, String> {
+        let ckey = content_key(Some(tx));
+        let xkey = tx
+            .get("xid")
+            .and_then(Value::as_str)
+            .map(|x| format!("xid:{x}"));
+        if ckey.as_ref().is_some_and(|k| self.evicted.contains(k))
+            || xkey.as_ref().is_some_and(|k| self.evicted.contains(k))
+        {
+            return Ok(Added::Evicted {
+                pooled: self.pool.len(),
+            });
+        }
+        if tx.get("type").and_then(Value::as_str) == Some("anchor")
+            && truthy_opt(tx.get("event"))
+            && truthy_opt(tx.get("hash"))
+        {
+            let akey = format!("{}:{}", js_string(&tx["event"]), js_string(&tx["hash"]));
+            if self.anchor_keys.contains(&akey) {
+                return Ok(Added::Duplicate {
+                    pooled: self.pool.len(),
+                });
+            }
+            self.anchor_keys.insert(akey);
+        }
+        let block = match Block::from_transaction_with(tx, None, self.now_ms()) {
+            Ok(b) => b,
+            Err(e) => {
+                if let Some(k) = &ckey {
+                    self.anchor_keys.remove(k);
+                }
+                if e.code != Some(RefusalCode::Untyped) {
+                    let ekey = if e.code == Some(RefusalCode::XidMismatch) {
+                        Some(forged_key(tx))
+                    } else {
+                        ckey.clone()
+                    };
+                    if let Some(k) = ekey {
+                        self.evict(&k, &e.message, at);
+                    }
+                }
+                return Err(e.message);
+            }
+        };
+        let id = block.id_text();
+        let hash = block.hash.clone().unwrap_or(Value::Null);
+        if !self.pool.iter().any(|&i| self.arena[i].id_text() == id) {
+            let k = block.key();
+            let row = block.serialize();
+            let i = self.push_block(block);
+            self.pool.push(i);
+            self.blocks.insert(k, i);
+            let _ = self.kv.batch(vec![KvOp::Put(format!("block:{id}"), row)]);
+            self.persist_pool(false);
+        }
+        let sealed_faces = self.seal_ready_faces(hook, true)?;
+        Ok(Added::Pooled {
+            id,
+            hash,
+            pooled: self.pool.len(),
+            sealed_faces,
+        })
+    }
+}
+
+/// What [`Ledger::add_transaction`] answered (`addTransaction`'s reply).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Added {
+    /// `{ pooled, sealedFaces: 0, evicted: true }`: the tx's content key or xid is evicted.
+    Evicted { pooled: usize },
+    /// `{ pooled, sealedFaces: 0, duplicate: true }`: an anchor whose `event:hash` this ledger holds.
+    Duplicate { pooled: usize },
+    /// `{ id, hash, pooled, sealedFaces }`.
+    Pooled {
+        id: String,
+        hash: Value,
+        pooled: usize,
+        sealed_faces: usize,
+    },
 }
 
 // ── canon-digest.js ──

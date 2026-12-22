@@ -30,8 +30,12 @@
 //! carries no `version` (a JS node hands a newer version it hears to its OTA loop, and this is not a JS release); it
 //! names itself in `implementation` and `implementation_version` instead (a registry entry's `implementationVersion`). Without a keystore record it listens but
 //! does not announce. It listens through one presence round before its first announce, and does not announce while
-//! another node announces its address (two nodes on one keystore would flip that address's roles for every peer). `contracts`, which this daemon does not run, makes it refuse to start rather than
-//! run without it, and so do `validate` or `lead` without a keystore record to validate or lead as.
+//! another node announces its address (two nodes on one keystore would flip that address's roles for every peer). `validate` or `lead` without a keystore record to validate or lead as makes it refuse to
+//! start, and so does `contracts` without `compute`, as the JS node refuses it.
+//!
+//! With `roles.contracts` it runs the XCL contract host (see [`crate::contract_ops`]): `contract_deploy`,
+//! `contract_call`, `contracts` and `settlement_seal`, each deployment and receipt anchored in its cubic ledger and
+//! replayed from the block store at boot.
 //!
 //! With a keystore record it runs the transaction pipeline (see [`crate::consensus_ops`]): the mempool at
 //! `<data_dir>/xpc/mempool`, the validation worker when `roles.validate` is on, finalize and seal when `roles.lead` is
@@ -43,6 +47,7 @@
 //! op report the verdict: `can_sign`, `keypair_consistent`, `address_consistent`, `reason`. A node that cannot sign
 //! still serves storage and compute.
 use crate::consensus_ops::{self, Consensus};
+use crate::contract_ops::{self, Contracts};
 use crate::ledger_ops::{self, LedgerOps, Signer};
 use crate::node_config::{normalize_config, validate_config};
 use crate::repair::{Repairer, DEFAULT_AFTER_MS, DEFAULT_INTERVAL_MS};
@@ -221,6 +226,8 @@ pub struct Daemon {
     pub ledger: Arc<LedgerOps>,
     /// The transaction pipeline (see [`crate::consensus_ops`]); `None` without a keystore record.
     pub consensus: Option<Arc<Consensus>>,
+    /// The contracts role (see [`crate::contract_ops`]), when `roles.contracts` is on.
+    pub contracts: Option<Arc<Contracts>>,
 }
 
 /// The public half of the keystore record at `identity_path` (`<dir>/<agent_id>/xmbl.json`): the address its
@@ -453,8 +460,8 @@ impl Daemon {
     /// Boot from a normalized config. Refuses roles it does not run.
     pub fn boot(cfg: Value) -> Result<Daemon, String> {
         let roles = &cfg["roles"];
-        if roles["contracts"] == json!(true) {
-            return Err("roles.contracts not run by this daemon (it serves storage, compute, validate and lead) — turn it off in the config or run the full node".into());
+        if roles["contracts"] == json!(true) && roles["compute"] != json!(true) {
+            return Err("roles.contracts requires roles.compute — the ComputeRuntime is the sandbox contracts execute in".into());
         }
         let dir = data_dir(&cfg);
         let identity = PathBuf::from(cfg["identity_path"].as_str().unwrap_or(""));
@@ -637,6 +644,15 @@ impl Daemon {
             }
             None => None,
         };
+        let contracts = if roles["contracts"] == json!(true) {
+            Some(Arc::new(Contracts::start(
+                contract_ops::limits(&cfg),
+                ledger.clone(),
+                presence.as_ref().map(|p| p.address.clone()),
+            )?))
+        } else {
+            None
+        };
         let interval = match std::env::var("XMBL_REPAIR_INTERVAL_MS") {
             Ok(v) => v
                 .trim()
@@ -668,6 +684,7 @@ impl Daemon {
             ppid_watch: Arc::new(Mutex::new((0, false))),
             ledger,
             consensus,
+            contracts,
         };
         d.gossip()?;
         d.bootstrap();
@@ -1117,10 +1134,10 @@ impl Daemon {
                     "last_pass": tr.last_pass, "records": records, "orphans": tr.orphans })
             }
             "settlement_chains" => settlement_chains(),
-            // The contracts role is not run here (boot refuses it), so these answer as the JS node does without it.
-            "contract_deploy" | "contract_call" | "contracts" | "settlement_seal" => {
-                json!({ "ok": false, "error": CONTRACTS_OFF })
-            }
+            op if contract_ops::OPS.contains(&op) => match &self.contracts {
+                Some(c) => c.handle(req),
+                None => json!({ "ok": false, "error": CONTRACTS_OFF }),
+            },
             _ => json!({ "ok": false, "error": "unknown op" }),
         }
     }

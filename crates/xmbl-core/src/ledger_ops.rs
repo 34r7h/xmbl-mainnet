@@ -26,7 +26,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::Instant;
-use xmbl_cubic_ledger::ledger::{canon_d0, verify_canon_run, Kv, KvOp, Ledger};
+use xmbl_cubic_ledger::ledger::{canon_d0, verify_canon_run, Added, Kv, KvOp, Ledger};
 use xmbl_identity::{jsjson, mayo};
 use xmbl_state_machine::persist::PersistentStateMachine;
 use xmbl_storage_compute::net::now_ms;
@@ -594,6 +594,9 @@ impl LedgerOps {
                 &at,
                 &mut hook,
             );
+            for b in ledger.take_sealed() {
+                xvsm.apply_block(&b, now_ms() as f64);
+            }
             // a block row was written: the persisted counts are stale
             s.counts = None;
             r
@@ -605,6 +608,30 @@ impl LedgerOps {
             Some(e) => Err(e),
             None => Ok(r.sealed_faces),
         }
+    }
+
+    /// `xclt.addTransaction(tx)` on the ledger thread (a contract deployment or receipt this node anchors): each
+    /// completed cube handed to the state machine, the faces it seals counted toward `faces_sealed_since_boot`.
+    pub fn add_transaction(&self, tx: Value) -> Result<Added, String> {
+        let r = self.run(move |s| {
+            let at = iso8601_ms(now_ms());
+            let Stores { xvsm, ledger, .. } = &mut *s;
+            let mut hook = |e: &mut Value| {
+                xvsm.handle_cube_complete(e);
+            };
+            let r = ledger.add_transaction(&tx, &at, &mut hook);
+            for b in ledger.take_sealed() {
+                xvsm.apply_block(&b, now_ms() as f64);
+            }
+            s.counts = None;
+            r
+        })??;
+        if let Added::Pooled { sealed_faces, .. } = &r {
+            if *sealed_faces > 0 {
+                self.lock().faces_sealed += *sealed_faces as u64;
+            }
+        }
+        Ok(r)
     }
 
     /// Flush both stores to disk.

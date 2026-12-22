@@ -31,7 +31,7 @@ xmbl-zero-knowledge = { version = "0.1.53", path = "../xmbl-zero-knowledge" }
 default = []
 # The storage and compute node daemon (`xmbl-node`): serves /xmbl/shard/1.0.0 and /xmbl/compute/1.0.0 over
 # xmbl-networking's libp2p node, with the control socket. Needs a newer toolchain than the default MSRV; see PORTING.md.
-net = ["xmbl-networking/net", "xmbl-storage-compute/net", "xmbl-identity/mayo", "dep:futures", "dep:tokio", "dep:libc"]
+net = ["xmbl-networking/net", "xmbl-storage-compute/net", "xmbl-storage-compute/contracts", "xmbl-identity/mayo", "xmbl-identity/settlement", "dep:futures", "dep:tokio", "dep:libc"]
 
 [[bin]]
 name = "xmbl-node"

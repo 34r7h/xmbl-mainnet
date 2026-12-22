@@ -7,7 +7,9 @@
 use serde_json::{json, Value};
 use xmbl_state_machine::verkle_tree::VerkleStateTree;
 use xmbl_storage_compute::xcl::js::{bigint_or_zero, int32_json};
-use xmbl_storage_compute::xcl::{CallOpts, ContractHost, ContractState, DeployOpts, JsOut, JsVal, Limits, Peer, StateWrite};
+use xmbl_storage_compute::xcl::{
+    CallOpts, ContractHost, ContractState, DeployOpts, JsOut, JsVal, Limits, Peer, StateWrite,
+};
 
 struct Verkle(VerkleStateTree);
 
@@ -37,8 +39,12 @@ fn tag(v: &JsOut) -> Value {
 
 fn write_json(w: &StateWrite) -> Value {
     match w {
-        StateWrite::Slot { id, slot, val } => json!({ "id": id, "kind": "slot", "slot": slot, "val": val }),
-        StateWrite::Bytes { id, hk, hv } => json!({ "id": id, "kind": "bytes", "hk": hk, "hv": hv }),
+        StateWrite::Slot { id, slot, val } => {
+            json!({ "id": id, "kind": "slot", "slot": slot, "val": val })
+        }
+        StateWrite::Bytes { id, hk, hv } => {
+            json!({ "id": id, "kind": "bytes", "hk": hk, "hv": hv })
+        }
     }
 }
 
@@ -48,7 +54,15 @@ fn call_opts(o: &Value) -> Result<CallOpts, String> {
         inputs: o
             .get("inputs")
             .and_then(Value::as_array)
-            .map(|a| a.iter().map(|x| x.as_str().map(str::to_string).unwrap_or_else(|| x.to_string())).collect())
+            .map(|a| {
+                a.iter()
+                    .map(|x| {
+                        x.as_str()
+                            .map(str::to_string)
+                            .unwrap_or_else(|| x.to_string())
+                    })
+                    .collect()
+            })
             .unwrap_or_default(),
         crypto: o.get("crypto").cloned().unwrap_or(Value::Null),
         auth: o.get("auth").cloned(),
@@ -75,9 +89,14 @@ fn xcl_matches_js_contract_host() {
             let got: Value = match kind {
                 "deploy" => {
                     let wasm = hex::decode(op["wasm"].as_str().unwrap()).unwrap();
-                    let slots: Vec<i32> =
-                        op["slots"].as_array().unwrap().iter().map(|s| s.as_i64().unwrap() as i32).collect();
-                    let (id, coordinates) = host.deploy(&wasm, &slots, DeployOpts::from_json(&op["opts"]));
+                    let slots: Vec<i32> = op["slots"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|s| s.as_i64().unwrap() as i32)
+                        .collect();
+                    let (id, coordinates) =
+                        host.deploy(&wasm, &slots, DeployOpts::from_json(&op["opts"]));
                     json!({ "id": id, "coordinates": coordinates })
                 }
                 "link" => {
@@ -90,7 +109,14 @@ fn xcl_matches_js_contract_host() {
                             .collect()
                     });
                     let reads = op.get("reads").and_then(Value::as_array).map(|a| {
-                        a.iter().map(|r| (r[0].as_i64().unwrap_or(0) as i32, r[1].as_i64().unwrap_or(0) as i32)).collect()
+                        a.iter()
+                            .map(|r| {
+                                (
+                                    r[0].as_i64().unwrap_or(0) as i32,
+                                    r[1].as_i64().unwrap_or(0) as i32,
+                                )
+                            })
+                            .collect()
                     });
                     match host.link(op["id"].as_str().unwrap(), peers, reads) {
                         Ok(()) => json!({ "ok": true }),
@@ -98,14 +124,28 @@ fn xcl_matches_js_contract_host() {
                     }
                 }
                 "seed" => {
-                    state.insert_all(vec![(op["key"].as_str().unwrap().to_string(), op["value"].clone())]);
+                    state.insert_all(vec![(
+                        op["key"].as_str().unwrap().to_string(),
+                        op["value"].clone(),
+                    )]);
                     json!({ "ok": true })
                 }
                 "call" => {
-                    let args: Vec<JsVal> = op["args"].as_array().unwrap().iter().map(JsVal::from_json).collect();
+                    let args: Vec<JsVal> = op["args"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(JsVal::from_json)
+                        .collect();
                     let empty = json!({});
                     let out = call_opts(op.get("opts").unwrap_or(&empty)).and_then(|o| {
-                        host.call(&mut state, op["id"].as_str().unwrap(), op["fn"].as_str().unwrap(), &args, &o)
+                        host.call(
+                            &mut state,
+                            op["id"].as_str().unwrap(),
+                            op["fn"].as_str().unwrap(),
+                            &args,
+                            &o,
+                        )
                     });
                     match out {
                         Ok(out) => json!({
@@ -124,10 +164,11 @@ fn xcl_matches_js_contract_host() {
             let mut want = expect.clone();
             let root = want.as_object_mut().unwrap().remove("root").unwrap();
             let mut got = got;
-            if op.get("loose").and_then(Value::as_bool) == Some(true) && want.get("error").is_some() {
-                if got.get("error").is_some() {
-                    got["error"] = want["error"].clone();
-                }
+            if op.get("loose").and_then(Value::as_bool) == Some(true)
+                && want.get("error").is_some()
+                && got.get("error").is_some()
+            {
+                got["error"] = want["error"].clone();
             }
             got["root"] = Value::String(state.root());
             want["root"] = root;
@@ -143,5 +184,10 @@ fn xcl_matches_js_contract_host() {
         }
     }
     assert!(checked >= 144, "only {checked} ops in the vectors");
-    assert!(failures.is_empty(), "{} of {checked} ops differ:\n{}", failures.len(), failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "{} of {checked} ops differ:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
 }

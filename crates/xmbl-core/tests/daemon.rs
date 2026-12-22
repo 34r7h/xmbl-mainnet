@@ -331,7 +331,9 @@ fn daemon_refuses_roles_it_does_not_run_and_bad_configs() {
     let out = run(&cfg, &lock, "start");
     assert!(!out.status.success());
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("roles.contracts not run by this daemon"),
+        String::from_utf8_lossy(&out.stderr).contains(
+            "roles.contracts requires roles.compute — the ComputeRuntime is the sandbox contracts execute in"
+        ),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
@@ -2580,5 +2582,353 @@ fn daemon_validates_leads_and_seals_submitted_txs() {
         assert_eq!(run(cfg, &root.join(lock), "stop").status.code(), Some(0));
         assert_eq!(n.exit_code(Duration::from_secs(5)), Some(0));
     }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The ledger's block rows (`block:` .. `block;`), read from the stopped node's LevelDB store.
+fn block_txs(ledger_dir: &Path) -> Vec<Value> {
+    use rusty_leveldb::{LdbIterator, Options, DB};
+    let mut db = DB::open(ledger_dir, Options::default()).unwrap();
+    let mut it = db.new_iter().unwrap();
+    let mut out = Vec::new();
+    while let Some((k, v)) = it.next() {
+        let k = String::from_utf8_lossy(&k).to_string();
+        if k.starts_with("block:") {
+            if let Ok(row) = serde_json::from_slice::<Value>(&v) {
+                out.push(row["tx"].clone());
+            }
+        }
+    }
+    out
+}
+
+/// `packages/core/contract-ops.test.mjs` against the Rust node: the role gate, deploy from LNG source and from raw
+/// wasm, state persisted across calls in the node's own tree, deploy and call anchored as blocks, a revert applying
+/// nothing, the refusals, the settlement seal, and every contract and its state footprint replayed after a restart.
+#[test]
+fn daemon_runs_contracts() {
+    use xmbl_storage_compute::lng::{compile, CompileOpts};
+    const COUNTER: &str = "~contract `C {\n  ~state { ~public { `count ~u256 0 } }\n  ~on `bump(`n ~u256) { `count = `count + `n; return `count }\n}";
+    const REVERT: &str = "~contract `R {\n  ~state { ~public { `v ~u256 1 } }\n  ~on `boom(`d ~u256) { `v = 99; return `v / `d }\n}";
+    const SIG: &str = "~contract `S {\n  ~state { ~public { `okd ~u256 0 } }\n  ~on `att() { `okd = `xmbl.mayo.verify('0b16212c3742'); return `okd }\n}";
+    let root = scratch("xcl");
+    let lock = root.join("machine.lock");
+    let roles = json!({ "storage": true, "compute": true, "validate": false, "lead": false, "contracts": true });
+    let cfg = write_config(&root, "c", roles);
+    let sock = root.join("c/node.sock");
+    let node = start(&cfg, &lock, &sock);
+
+    let root_at_boot = ok(&sock, json!({ "op": "contracts" }))["state_root"].clone();
+    let dep = ok(
+        &sock,
+        json!({ "op": "contract_deploy", "lng_source": COUNTER, "slots": [0] }),
+    );
+    let id = dep["contract_id"].as_str().unwrap().to_string();
+    assert!(id.starts_with("xc1_"), "{dep}");
+    assert_eq!(dep["compiled_from_lng"], json!(true));
+    assert!(
+        dep["bytes"].as_u64().unwrap() > 0 && dep["coordinates"].is_object(),
+        "{dep}"
+    );
+    assert_eq!(dep["anchored"], json!(true), "{dep}");
+    assert!(
+        dep["tx_id"].is_string() && dep["duplicate"] == json!(false),
+        "{dep}"
+    );
+    let keys: Vec<&str> = dep
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "ok",
+            "contract_id",
+            "coordinates",
+            "bytes",
+            "compiled_from_lng",
+            "state_root",
+            "anchored",
+            "tx_id",
+            "duplicate"
+        ]
+    );
+
+    let c1 = ok(
+        &sock,
+        json!({ "op": "contract_call", "contract_id": id, "method": "bump", "params": [5] }),
+    );
+    assert_eq!(c1["result"], json!("5"), "{c1}");
+    assert!(!c1["write_set"].as_array().unwrap().is_empty(), "{c1}");
+    assert_eq!(
+        c1["writes"],
+        json!(c1["write_set"].as_array().unwrap().len())
+    );
+    assert_eq!(c1["write_set"][0]["kind"], json!("bytes"));
+    assert_eq!(c1["write_set"][0]["contract"], json!(id));
+    assert!(
+        c1["root_moved"] == json!(true) && c1["state_root"] != c1["state_root_before"],
+        "{c1}"
+    );
+    assert_eq!(c1["anchored"], json!(true), "{c1}");
+    let keys: Vec<&str> = c1.as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        [
+            "ok",
+            "contract_id",
+            "method",
+            "result",
+            "write_set",
+            "writes",
+            "frames",
+            "coordinates",
+            "utxo",
+            "state_root_before",
+            "state_root",
+            "root_moved",
+            "anchored",
+            "tx_id",
+            "duplicate"
+        ]
+    );
+    let c2 = ok(
+        &sock,
+        json!({ "op": "contract_call", "contract_id": id, "method": "bump", "params": [2] }),
+    );
+    assert_eq!(
+        c2["result"],
+        json!("7"),
+        "state persisted across calls: {c2}"
+    );
+    let root_now = ok(&sock, json!({ "op": "contracts" }))["state_root"].clone();
+    assert_ne!(root_now, root_at_boot);
+    assert_eq!(
+        c2["state_root"], root_now,
+        "the reported root is the node's own"
+    );
+
+    let listed = ok(&sock, json!({ "op": "contracts" }));
+    assert_eq!(listed["count"], json!(1));
+    assert_eq!(listed["contracts"][0]["contract_id"], json!(id));
+    assert_eq!(listed["contracts"][0]["hosts"]["byteState"], json!(true));
+    assert_eq!(listed["contracts"][0]["slots"], json!([0]));
+    assert_eq!(listed["contracts"][0]["byte_keys"], json!(1));
+    let caps = &listed["capabilities"];
+    for k in [
+        "contract_ops",
+        "anchors_receipts",
+        "replays_from_blocks",
+        "staged_bigints_tagged",
+    ] {
+        assert_eq!(caps[k], json!(true), "{k}");
+    }
+    assert_eq!(caps["hosts"]["crypto"], json!("lng"));
+    assert_eq!(caps["hosts"]["zk"], json!("wasm"));
+    assert_eq!(caps["wasm_max_bytes"], json!(262144));
+
+    // raw wasm: the same bytes place at the same content-addressed id
+    let raw = compile(
+        COUNTER,
+        &CompileOpts {
+            host_state: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let b64 = {
+        const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut s = String::new();
+        for c in raw.chunks(3) {
+            let n = (c[0] as u32) << 16
+                | (*c.get(1).unwrap_or(&0) as u32) << 8
+                | *c.get(2).unwrap_or(&0) as u32;
+            for (i, sh) in [18, 12, 6, 0].into_iter().enumerate() {
+                s.push(if i <= c.len() {
+                    A[(n >> sh) as usize & 63] as char
+                } else {
+                    '='
+                });
+            }
+        }
+        s
+    };
+    let dep_raw = ok(
+        &sock,
+        json!({ "op": "contract_deploy", "wasm": b64, "slots": [0] }),
+    );
+    assert_eq!(dep_raw["compiled_from_lng"], json!(false));
+    assert_eq!(dep_raw["contract_id"], json!(id));
+    // a repeat deployment is a new tx (its `ts` differs), anchored again, as on the JS node
+    assert_eq!(dep_raw["anchored"], json!(true), "{dep_raw}");
+    assert_eq!(dep_raw["duplicate"], json!(false), "{dep_raw}");
+
+    // a revert applies nothing
+    let dep_rev = ok(
+        &sock,
+        json!({ "op": "contract_deploy", "lng_source": REVERT, "slots": [0] }),
+    );
+    let before = ok(&sock, json!({ "op": "contracts" }))["state_root"].clone();
+    let rev = ask(&sock, json!({ "op": "contract_call", "contract_id": dep_rev["contract_id"], "method": "boom", "params": [0] })).unwrap();
+    assert!(
+        rev["ok"] == json!(false) && rev["reverted"] == json!(true),
+        "{rev}"
+    );
+    assert_eq!(rev["state_root"], before);
+    assert_eq!(
+        ok(&sock, json!({ "op": "contracts" }))["state_root"],
+        before
+    );
+    ok(&sock, json!({ "op": "status" }));
+
+    // refusals
+    let err = |req: Value| {
+        ask(&sock, req).unwrap()["error"]
+            .as_str()
+            .unwrap_or("")
+            .to_string()
+    };
+    assert_eq!(
+        err(json!({ "op": "contract_deploy" })),
+        "contract_deploy requires wasm (base64) or lng_source"
+    );
+    assert_eq!(
+        err(json!({ "op": "contract_call", "contract_id": id })),
+        "contract_call requires contract_id and method"
+    );
+    assert!(err(
+        json!({ "op": "contract_call", "contract_id": "deadbeef", "method": "bump", "params": [1] })
+    )
+    .contains("unknown contract"));
+    assert!(
+        err(json!({ "op": "contract_deploy", "lng_source": "this is not lng" }))
+            .starts_with("lng compile failed: ")
+    );
+    assert_eq!(
+        err(json!({ "op": "contract_deploy", "wasm": "A".repeat(409600) })),
+        "contract module capped at 262144 bytes (got 307200) — a block carries these bytes to every node"
+    );
+    for flag in ["zk_host", "he_host", "fhe_host", "air_host"] {
+        let r = ask(
+            &sock,
+            json!({ "op": "contract_deploy", "lng_source": COUNTER, flag: true }),
+        )
+        .unwrap();
+        assert!(
+            r["ok"] == json!(false) && r["error"].as_str().unwrap().contains("cannot reach"),
+            "{r}"
+        );
+        assert_eq!(
+            r["lng_backends"],
+            json!(["hostState", "compose", "crypto", "utxo"])
+        );
+    }
+    let sig = ok(
+        &sock,
+        json!({ "op": "contract_deploy", "lng_source": SIG, "crypto_host": true, "slots": [0] }),
+    );
+    let listed = ok(&sock, json!({ "op": "contracts" }));
+    let row = listed["contracts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["contract_id"] == sig["contract_id"])
+        .unwrap();
+    assert_eq!(row["hosts"]["crypto"], json!(true));
+
+    // settlement_seal: bound to a contract this node holds and a committed state key
+    let n = xmbl_identity::settlement::MAINNET_N;
+    let pk = json!({ "n": n, "q": 3329, "A": vec![vec![7; n]; n], "b": vec![11; n] });
+    assert_eq!(
+        err(json!({ "op": "settlement_seal", "chain": "doge" })),
+        "settlement_seal requires a supported chain (evm, bitcoin, solana, sui)"
+    );
+    assert!(err(json!({ "op": "settlement_seal", "chain": "evm", "contract_id": "xc1_nope", "receiver": "R", "receiver_pk": pk }))
+        .contains("does not hold contract xc1_nope"));
+    assert_eq!(
+        err(
+            json!({ "op": "settlement_seal", "chain": "evm", "contract_id": id, "receiver": "R", "receiver_pk": pk, "state_key": "no:such" })
+        ),
+        "settlement_seal: no:such is not committed on this node — nothing authorized this payout"
+    );
+    let state_key =
+        xmbl_storage_compute::xcl::byte_key(&id, c1["write_set"][0]["key"].as_str().unwrap());
+    let seal = ask(
+        &sock,
+        json!({ "op": "settlement_seal", "chain": "evm", "contract_id": id, "receiver": "XMBLreceiver01",
+                "receiver_pk": pk, "method": "bump", "amount": 7, "state_key": state_key }),
+    )
+    .unwrap();
+    assert_eq!(seal["ok"], json!(true), "{seal}");
+    assert!(
+        seal["address"].as_str().unwrap().starts_with("0x"),
+        "{seal}"
+    );
+    assert!(
+        seal["envelope"].is_object() && seal["public_key"].is_string(),
+        "{seal}"
+    );
+    assert_eq!(
+        seal["authorization"],
+        json!({ "contract": id, "method": "bump", "payout_id": null, "amount": "7", "asset": null, "state_key": state_key })
+    );
+    assert_eq!(seal["anchored"], json!(true), "{seal}");
+
+    assert_eq!(run(&cfg, &lock, "stop").status.code(), Some(0));
+    drop(node);
+
+    // anchored: one contract block per distinct deployment, one receipt per applied call
+    let txs = block_txs(&root.join("c/ledger"));
+    let deploys: Vec<&Value> = txs
+        .iter()
+        .filter(|t| t["type"] == json!("contract"))
+        .collect();
+    assert_eq!(deploys.len(), 4, "counter (twice), revert, sig");
+    let counter = deploys
+        .iter()
+        .find(|t| t["contractHash"] == json!(id))
+        .unwrap();
+    assert_eq!(
+        counter["bytecode"],
+        json!(b64),
+        "the anchored bytes are the bytes the node runs"
+    );
+    assert_eq!(counter["abi"]["slots"], json!([0]));
+    let receipts: Vec<&Value> = txs
+        .iter()
+        .filter(|t| {
+            t["type"] == json!("state_diff")
+                && t["contractAddress"] == json!(id)
+                && t["function"] == json!("bump")
+        })
+        .collect();
+    assert_eq!(receipts.len(), 2, "one receipt per call");
+    assert_eq!(receipts[0]["caller"], json!("0"));
+    assert!(!receipts[0]["args"]["writes"].as_array().unwrap().is_empty());
+
+    // replay after a restart: the contracts and their state footprint come back, and state reads through
+    let node = start(&cfg, &lock, &sock);
+    let listed = ok(&sock, json!({ "op": "contracts" }));
+    assert_eq!(listed["count"], json!(3), "{listed}");
+    let row = listed["contracts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["contract_id"] == json!(id))
+        .unwrap();
+    assert_eq!(
+        row["byte_keys"],
+        json!(1),
+        "the receipts re-registered the counter's key"
+    );
+    let c3 = ok(
+        &sock,
+        json!({ "op": "contract_call", "contract_id": id, "method": "bump", "params": [1] }),
+    );
+    assert_eq!(c3["result"], json!("8"), "the persisted 7 + 1: {c3}");
+    assert_eq!(run(&cfg, &lock, "stop").status.code(), Some(0));
+    drop(node);
     let _ = std::fs::remove_dir_all(&root);
 }

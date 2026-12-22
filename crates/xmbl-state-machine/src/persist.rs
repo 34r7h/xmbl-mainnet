@@ -340,6 +340,14 @@ impl PersistentStateMachine {
         self.persist();
     }
 
+    /// Several [`StateMachine::tree_insert`]s, in order, persisted as one batch (a contract call's write set).
+    pub fn tree_insert_all(&mut self, entries: Vec<(String, Value)>) {
+        for (k, v) in entries {
+            self.sm.tree_insert(&k, v);
+        }
+        self.persist();
+    }
+
     /// One tree key's value (`VerkleStateTree.get`).
     pub fn tree_get(&self, key: &str) -> Option<&Value> {
         self.sm.state_tree.get(key)

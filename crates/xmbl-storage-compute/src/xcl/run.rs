@@ -118,7 +118,10 @@ pub const FUEL_PER_MS: u64 = 100_000;
 
 impl Limits {
     pub fn new(max_memory_bytes: u64, cpu_ms: u64) -> Self {
-        Limits { max_pages: max_memory_bytes.div_ceil(PAGE).max(1), fuel: cpu_ms.max(1) * FUEL_PER_MS }
+        Limits {
+            max_pages: max_memory_bytes.div_ceil(PAGE).max(1),
+            fuel: cpu_ms.max(1) * FUEL_PER_MS,
+        }
     }
 }
 
@@ -263,7 +266,9 @@ fn memory_of(caller: &Caller<'_, HostState>) -> Option<Memory> {
 fn num(args: &[JsVal], i: usize) -> Result<f64, String> {
     match args.get(i) {
         Some(JsVal::Num(x)) => Ok(*x),
-        Some(JsVal::Big(_)) => Err("Cannot mix BigInt and other types, use explicit conversions".into()),
+        Some(JsVal::Big(_)) => {
+            Err("Cannot mix BigInt and other types, use explicit conversions".into())
+        }
         _ => Ok(f64::NAN),
     }
 }
@@ -297,7 +302,12 @@ fn hex_of(m: &[u8]) -> String {
 
 /// `(parseInt(h[2i], 16) << 4) | parseInt(h[2i+1], 16)`: a missing or non-hex digit counts 0.
 fn byte_at(hex: &[u16], i: usize) -> u8 {
-    let nib = |j: usize| hex.get(j).and_then(|c| char::from_u32(u32::from(*c))).and_then(|c| c.to_digit(16)).unwrap_or(0);
+    let nib = |j: usize| {
+        hex.get(j)
+            .and_then(|c| char::from_u32(u32::from(*c)))
+            .and_then(|c| c.to_digit(16))
+            .unwrap_or(0)
+    };
     ((nib(i * 2) << 4) | nib(i * 2 + 1)) as u8
 }
 
@@ -333,7 +343,9 @@ fn host_call(caller: &mut Caller<'_, HostState>, f: HostFn, a: &[JsVal]) -> Resu
             let (kp, kl, out) = (num(a, 0)?, num(a, 1)?, num(a, 2)?);
             let Some(m) = mem else { return Ok(Num(1.0)) };
             let (v, st) = m.data_and_store_mut(&mut *caller);
-            let Some((k0, k1)) = span(kp, kl, v.len()) else { return Ok(Num(1.0)) };
+            let Some((k0, k1)) = span(kp, kl, v.len()) else {
+                return Ok(Num(1.0));
+            };
             if out < 0.0 || out + WORD as f64 > v.len() as f64 {
                 return Ok(Num(2.0));
             }
@@ -354,11 +366,15 @@ fn host_call(caller: &mut Caller<'_, HostState>, f: HostFn, a: &[JsVal]) -> Resu
             let (kp, kl, vp, vl) = (num(a, 0)?, num(a, 1)?, num(a, 2)?, num(a, 3)?);
             let Some(m) = mem else { return Ok(Num(1.0)) };
             let (v, st) = m.data_and_store_mut(&mut *caller);
-            let Some((k0, k1)) = span(kp, kl, v.len()) else { return Ok(Num(1.0)) };
+            let Some((k0, k1)) = span(kp, kl, v.len()) else {
+                return Ok(Num(1.0));
+            };
             if vl > WORD as f64 {
                 return Ok(Num(3.0));
             }
-            let Some((v0, _)) = span(vp, vl, v.len()) else { return Ok(Num(2.0)) };
+            let Some((v0, _)) = span(vp, vl, v.len()) else {
+                return Ok(Num(2.0));
+            };
             let k = hex_of(&v[k0..k1]);
             let mut val = [0u8; WORD];
             for (i, b) in val.iter_mut().enumerate() {
@@ -397,9 +413,13 @@ fn host_call(caller: &mut Caller<'_, HostState>, f: HostFn, a: &[JsVal]) -> Resu
             let minus = Big(BigInt::from(-1));
             let Some(m) = mem else { return Ok(minus) };
             let (v, st) = m.data_and_store_mut(&mut *caller);
-            let Some((s0, s1)) = span(p, l, v.len()) else { return Ok(minus) };
+            let Some((s0, s1)) = span(p, l, v.len()) else {
+                return Ok(minus);
+            };
             let id = latin1(&v[s0..s1]);
-            let Some(amt) = st.stage.utxos.get(&id).cloned() else { return Ok(minus) };
+            let Some(amt) = st.stage.utxos.get(&id).cloned() else {
+                return Ok(minus);
+            };
             if matches!(f, HostFn::UtxoSpend) {
                 if st.spent.contains(&id) {
                     return Ok(minus);
@@ -414,7 +434,9 @@ fn host_call(caller: &mut Caller<'_, HostState>, f: HostFn, a: &[JsVal]) -> Resu
             let minus = Big(BigInt::from(-1));
             let Some(m) = mem else { return Ok(minus) };
             let (v, st) = m.data_and_store_mut(&mut *caller);
-            let Some((s0, s1)) = span(p, l, v.len()) else { return Ok(minus) };
+            let Some((s0, s1)) = span(p, l, v.len()) else {
+                return Ok(minus);
+            };
             let to = latin1(&v[s0..s1]);
             let amt = js::bigint_ctor(a.get(2).unwrap_or(&JsVal::Undefined))?;
             if amt <= BigInt::zero() {
@@ -427,7 +449,9 @@ fn host_call(caller: &mut Caller<'_, HostState>, f: HostFn, a: &[JsVal]) -> Resu
             let (p, s) = (i32_of(a, 0)?, i32_of(a, 1)?);
             match caller.data().stage.foreign_i32.get(&format!("{p}|{s}")) {
                 Some(v) => Ok(Num(f64::from(*v))),
-                None => Err(format!("xcl compose: undeclared foreign read (peer {p} slot {s})")),
+                None => Err(format!(
+                    "xcl compose: undeclared foreign read (peer {p} slot {s})"
+                )),
             }
         }
         HostFn::SendI32 => {
@@ -458,13 +482,17 @@ fn host_call(caller: &mut Caller<'_, HostState>, f: HostFn, a: &[JsVal]) -> Resu
                 return Ok(Num(-1.0));
             }
             let idx = peer.to_usize().unwrap_or(0);
-            let amounts = (0..count as usize).map(|i| word_at(v, ap as usize + i * WORD).to_string()).collect();
+            let amounts = (0..count as usize)
+                .map(|i| word_at(v, ap as usize + i * WORD).to_string())
+                .collect();
             st.writes.push(W::SendWord(idx, amounts));
             Ok(Num(0.0))
         }
         HostFn::ReadWord => {
             let (pp, fp, op) = (num(a, 0)?, num(a, 1)?, num(a, 2)?);
-            let Some(m) = mem else { return Err("xcl compose: guest memory unavailable during xmbl_read".into()) };
+            let Some(m) = mem else {
+                return Err("xcl compose: guest memory unavailable during xmbl_read".into());
+            };
             let (v, st) = m.data_and_store_mut(&mut *caller);
             let len = v.len() as f64;
             let inb = |p: f64| p >= 0.0 && p + WORD as f64 <= len;
@@ -483,7 +511,9 @@ fn host_call(caller: &mut Caller<'_, HostState>, f: HostFn, a: &[JsVal]) -> Resu
             }
             let field = word_at(v, fp as usize);
             let Some(hex) = st.stage.foreign_word.get(&format!("{peer}|{field}")) else {
-                return Err(format!("xcl compose: undeclared foreign read (peer {peer} field {field})"));
+                return Err(format!(
+                    "xcl compose: undeclared foreign read (peer {peer} field {field})"
+                ));
             };
             let units: Vec<u16> = hex.encode_utf16().collect();
             for i in 0..WORD {
@@ -495,15 +525,27 @@ fn host_call(caller: &mut Caller<'_, HostState>, f: HostFn, a: &[JsVal]) -> Resu
             let (p, l) = (num(a, 0)?, num(a, 1)?);
             let Some(m) = mem else { return Ok(Num(0.0)) };
             let (v, st) = m.data_and_store_mut(&mut *caller);
-            let Some((s0, s1)) = span(p, l, v.len()) else { return Ok(Num(0.0)) };
+            let Some((s0, s1)) = span(p, l, v.len()) else {
+                return Ok(Num(0.0));
+            };
             let msg = v[s0..s1].to_vec();
             let ok = if matches!(f, HostFn::CubicSig) {
-                let c = st.stage.crypto.get("cubicSig").cloned().unwrap_or(Value::Null);
+                let c = st
+                    .stage
+                    .crypto
+                    .get("cubicSig")
+                    .cloned()
+                    .unwrap_or(Value::Null);
                 xmbl_identity::cubic_sig::verify_staged(&msg, &c)?
             } else {
                 let c = st.stage.crypto.get("mayo");
-                match (c.and_then(|c| c.get("signature")), c.and_then(|c| c.get("publicKey"))) {
-                    (Some(Value::String(s)), Some(Value::String(k))) if !s.is_empty() && !k.is_empty() => {
+                match (
+                    c.and_then(|c| c.get("signature")),
+                    c.and_then(|c| c.get("publicKey")),
+                ) {
+                    (Some(Value::String(s)), Some(Value::String(k)))
+                        if !s.is_empty() && !k.is_empty() =>
+                    {
                         xmbl_identity::mayo::verify_b64(&msg, s, k)
                     }
                     _ => false,
@@ -533,8 +575,22 @@ fn host_table(abis: &Abis) -> HashMap<&'static str, HostFn> {
     }
     if abis.compose {
         let word = abis.word;
-        t.insert("env.xmbl_read", if word { HostFn::ReadWord } else { HostFn::ReadI32 });
-        t.insert("env.xmbl_send", if word { HostFn::SendWord } else { HostFn::SendI32 });
+        t.insert(
+            "env.xmbl_read",
+            if word {
+                HostFn::ReadWord
+            } else {
+                HostFn::ReadI32
+            },
+        );
+        t.insert(
+            "env.xmbl_send",
+            if word {
+                HostFn::SendWord
+            } else {
+                HostFn::SendI32
+            },
+        );
     }
     if abis.crypto {
         t.insert("env.xmbl_cubic_sig_verify", HostFn::CubicSig);
@@ -583,15 +639,23 @@ pub(crate) fn execute(
         if shared {
             return Err("module declares shared memory; rejected".into());
         }
-        let Some(max) = max else { return Err("module memory is unbounded (no maximum); rejected".into()) };
+        let Some(max) = max else {
+            return Err("module memory is unbounded (no maximum); rejected".into());
+        };
         if max > limits.max_pages {
-            return Err(format!("module memory maximum {max} pages exceeds limit {}", limits.max_pages));
+            return Err(format!(
+                "module memory maximum {max} pages exceeds limit {}",
+                limits.max_pages
+            ));
         }
         if min > limits.max_pages {
             return Err("module memory minimum exceeds limit".into());
         }
     }
-    let declared: Vec<String> = module.imports().map(|i| format!("{}.{}", i.module(), i.name())).collect();
+    let declared: Vec<String> = module
+        .imports()
+        .map(|i| format!("{}.{}", i.module(), i.name()))
+        .collect();
     for (name, host) in NOT_CARRIED {
         let flagged = match host {
             "zk" => abis.zk,
@@ -609,7 +673,9 @@ pub(crate) fn execute(
     let mut linker = <Linker<HostState>>::new(engine);
     for (i, imp) in module.imports().enumerate() {
         let key = format!("{}.{}", imp.module(), imp.name());
-        let Some(f) = table.get(key.as_str()).copied() else { return Err(format!("denied import: {key}")) };
+        let Some(f) = table.get(key.as_str()).copied() else {
+            return Err(format!("denied import: {key}"));
+        };
         let ExternType::Func(ty) = imp.ty() else {
             let kind = kind_name(imp.ty());
             let class = format!("{}{}", kind[..1].to_uppercase(), &kind[1..]);
@@ -622,19 +688,24 @@ pub(crate) fn execute(
         let ty: FuncType = ty.clone();
         let results: Vec<ValType> = ty.results().to_vec();
         linker
-            .func_new(imp.module(), imp.name(), ty, move |mut caller: Caller<'_, HostState>, params, outs| {
-                let a: Vec<JsVal> = params.iter().map(host_val).collect();
-                let r = host_call(&mut caller, f, &a).and_then(|r| {
-                    for (o, t) in outs.iter_mut().zip(&results) {
-                        *o = to_wasm(&r, t)?;
-                    }
-                    Ok(())
-                });
-                r.map_err(|msg| {
-                    caller.data_mut().err = Some(msg.clone());
-                    wasmi::Error::new(msg)
-                })
-            })
+            .func_new(
+                imp.module(),
+                imp.name(),
+                ty,
+                move |mut caller: Caller<'_, HostState>, params, outs| {
+                    let a: Vec<JsVal> = params.iter().map(host_val).collect();
+                    let r = host_call(&mut caller, f, &a).and_then(|r| {
+                        for (o, t) in outs.iter_mut().zip(&results) {
+                            *o = to_wasm(&r, t)?;
+                        }
+                        Ok(())
+                    });
+                    r.map_err(|msg| {
+                        caller.data_mut().err = Some(msg.clone());
+                        wasmi::Error::new(msg)
+                    })
+                },
+            )
             .map_err(|e| e.to_string())?;
     }
     let state = HostState {
@@ -643,7 +714,9 @@ pub(crate) fn execute(
         spent: HashSet::new(),
         ready: false,
         err: None,
-        limits: StoreLimitsBuilder::new().memory_size((limits.max_pages * PAGE) as usize).build(),
+        limits: StoreLimitsBuilder::new()
+            .memory_size((limits.max_pages * PAGE) as usize)
+            .build(),
     };
     let mut store = Store::new(engine, state);
     store.limiter(|s| &mut s.limits);
@@ -674,7 +747,11 @@ pub(crate) fn execute(
         for a in args {
             let p = match call_js(&mut store, &alloc, &[])? {
                 JsOut::Num(p) => p,
-                _ => return Err("Cannot mix BigInt and other types, use explicit conversions".into()),
+                _ => {
+                    return Err(
+                        "Cannot mix BigInt and other types, use explicit conversions".into(),
+                    )
+                }
             };
             let v = js::bigint_ctor(a)? & &full;
             let Some(m) = memory else {
@@ -682,7 +759,9 @@ pub(crate) fn execute(
             };
             let data = m.data_mut(&mut store);
             let o = js::to_index(p).filter(|o| o + WORD <= data.len());
-            let Some(o) = o else { return Err("Offset is outside the bounds of the DataView".into()) };
+            let Some(o) = o else {
+                return Err("Offset is outside the bounds of the DataView".into());
+            };
             let (_, le) = v.to_bytes_le();
             data[o..o + WORD].fill(0);
             data[o..o + le.len().min(WORD)].copy_from_slice(&le[..le.len().min(WORD)]);

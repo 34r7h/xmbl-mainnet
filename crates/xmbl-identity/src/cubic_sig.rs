@@ -147,11 +147,19 @@ fn js_template(v: &Value) -> String {
         Value::Null => "null".into(),
         Value::Array(a) => a
             .iter()
-            .map(|x| if x.is_null() { String::new() } else { js_template(x) })
+            .map(|x| {
+                if x.is_null() {
+                    String::new()
+                } else {
+                    js_template(x)
+                }
+            })
             .collect::<Vec<_>>()
             .join(","),
         Value::Object(o) => match o.get("__bigint__").and_then(Value::as_str) {
-            Some(s) => parse_js_bigint(s).map(|b| b.to_string()).unwrap_or_default(),
+            Some(s) => parse_js_bigint(s)
+                .map(|b| b.to_string())
+                .unwrap_or_default(),
             None => "[object Object]".into(),
         },
     }
@@ -178,7 +186,11 @@ fn to_number(v: &Value) -> f64 {
             if t.is_empty() {
                 return 0.0;
             }
-            let radix = |p: &str, r: u32| u64::from_str_radix(p, r).map(|n| n as f64).unwrap_or(f64::NAN);
+            let radix = |p: &str, r: u32| {
+                u64::from_str_radix(p, r)
+                    .map(|n| n as f64)
+                    .unwrap_or(f64::NAN)
+            };
             match t.get(..2) {
                 Some("0x") | Some("0X") => radix(&t[2..], 16),
                 Some("0o") | Some("0O") => radix(&t[2..], 8),
@@ -186,7 +198,9 @@ fn to_number(v: &Value) -> f64 {
                 _ => match t {
                     "Infinity" | "+Infinity" => f64::INFINITY,
                     "-Infinity" => f64::NEG_INFINITY,
-                    _ if t.chars().all(|c| c.is_ascii_digit() || "+-.eE".contains(c)) => t.parse().unwrap_or(f64::NAN),
+                    _ if t.chars().all(|c| c.is_ascii_digit() || "+-.eE".contains(c)) => {
+                        t.parse().unwrap_or(f64::NAN)
+                    }
                     _ => f64::NAN,
                 },
             }
@@ -198,7 +212,11 @@ fn to_number(v: &Value) -> f64 {
 /// `BigInt(c1.x - c0.x)`: JS subtraction (ToNumber, or BigInt minus BigInt for revived tags), then `BigInt(n)`, which
 /// refuses a non-integer.
 fn coord_diff(a: Option<&Value>, b: Option<&Value>) -> Result<BigInt, String> {
-    let tag = |v: Option<&Value>| v.and_then(|v| v.get("__bigint__")).and_then(Value::as_str).and_then(parse_js_bigint);
+    let tag = |v: Option<&Value>| {
+        v.and_then(|v| v.get("__bigint__"))
+            .and_then(Value::as_str)
+            .and_then(parse_js_bigint)
+    };
     match (tag(a), tag(b)) {
         (Some(x), Some(y)) => return Ok(x - y),
         (None, None) => {}
@@ -252,7 +270,11 @@ fn challenge(
         h.update(hex64(&nz));
     }
     for c in coords {
-        let get = |k: &str| c.get(k).map(js_template).unwrap_or_else(|| "undefined".into());
+        let get = |k: &str| {
+            c.get(k)
+                .map(js_template)
+                .unwrap_or_else(|| "undefined".into())
+        };
         h.update(format!("{},{},{}", get("x"), get("y"), get("z")));
         if let Some(m) = c.get("magnitude") {
             h.update(format!(",m={}", js_template(m)));
@@ -267,7 +289,11 @@ fn challenge(
 /// The `env.xmbl_cubic_sig_verify` verdict over staged `cubicSig` material: `Ok(false)` where the JS returns 0 without
 /// computing, `Err` with the JS error text where the JS computation throws (a trap in the guest).
 pub fn verify_staged(message: &[u8], staged: &Value) -> Result<bool, String> {
-    let (sig, pk, ctx) = (staged.get("sig"), staged.get("pk"), staged.get("cubeContext"));
+    let (sig, pk, ctx) = (
+        staged.get("sig"),
+        staged.get("pk"),
+        staged.get("cubeContext"),
+    );
     if !truthy(Some(staged)) || !truthy(sig) || !truthy(pk) || !truthy(ctx) {
         return Ok(false);
     }

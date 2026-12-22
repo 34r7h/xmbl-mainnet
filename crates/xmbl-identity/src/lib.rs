@@ -22,11 +22,11 @@
 
 pub mod cubic_sig;
 pub mod jsjson;
-#[cfg(feature = "settlement")]
-pub mod settlement;
 pub mod keystore;
 #[cfg(feature = "mayo")]
 pub mod mayo;
+#[cfg(feature = "settlement")]
+pub mod settlement;
 pub mod snp;
 pub mod tx;
 

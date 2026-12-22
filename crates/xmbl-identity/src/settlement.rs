@@ -88,7 +88,12 @@ pub fn bech32(hrp: &str, witness_version: u8, program: &[u8]) -> String {
     vals.extend([0; 6]);
     let chk = bech32_polymod(&vals) ^ 1;
     data.extend((0..6).map(|i| (chk >> (5 * (5 - i))) & 31));
-    format!("{hrp}1{}", data.iter().map(|&d| C[d as usize] as char).collect::<String>())
+    format!(
+        "{hrp}1{}",
+        data.iter()
+            .map(|&d| C[d as usize] as char)
+            .collect::<String>()
+    )
 }
 
 /// `chainAddress(chain, publicKey)`: the address a public key settles to (EVM decompresses whatever it is given).
@@ -96,7 +101,8 @@ pub fn chain_address(chain: &str, public_key: &[u8]) -> Result<String, String> {
     use sha3::Keccak256;
     match chain {
         "evm" => {
-            let p = k256::PublicKey::from_sec1_bytes(public_key).map_err(|e| format!("evm public key: {e}"))?;
+            let p = k256::PublicKey::from_sec1_bytes(public_key)
+                .map_err(|e| format!("evm public key: {e}"))?;
             let unc = k256::elliptic_curve::sec1::ToEncodedPoint::to_encoded_point(&p, false);
             let h = Keccak256::digest(&unc.as_bytes()[1..]);
             Ok(format!("0x{}", hex::encode(&h[12..])))
@@ -125,11 +131,16 @@ fn new_key(chain: &str) -> (Vec<u8>, Vec<u8>) {
     if chain == "solana" || chain == "sui" {
         let mut seed = [0u8; 32];
         OsRng.fill_bytes(&mut seed);
-        let pk = ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+        let pk = ed25519_dalek::SigningKey::from_bytes(&seed)
+            .verifying_key()
+            .to_bytes();
         return (seed.to_vec(), pk.to_vec());
     }
     let sk = k256::SecretKey::random(&mut OsRng);
-    let enc = k256::elliptic_curve::sec1::ToEncodedPoint::to_encoded_point(&sk.public_key(), chain == "bitcoin");
+    let enc = k256::elliptic_curve::sec1::ToEncodedPoint::to_encoded_point(
+        &sk.public_key(),
+        chain == "bitcoin",
+    );
     (sk.to_bytes().to_vec(), enc.as_bytes().to_vec())
 }
 
@@ -147,7 +158,10 @@ fn residue(v: &Value) -> Option<u64> {
     match v {
         Value::Number(n) => n.as_u64(),
         Value::String(s) => s.trim().parse().ok(),
-        Value::Object(o) => o.get("__bigint__").and_then(Value::as_str).and_then(|s| s.trim().parse().ok()),
+        Value::Object(o) => o
+            .get("__bigint__")
+            .and_then(Value::as_str)
+            .and_then(|s| s.trim().parse().ok()),
         _ => None,
     }
 }
@@ -167,21 +181,46 @@ impl LwePublicKey {
             ));
         }
         if n.fract() != 0.0 || n > 1e6 {
-            return Err(format!("seal: receiver lattice N={} is not a dimension", crate::jsjson::number_to_string(n)));
+            return Err(format!(
+                "seal: receiver lattice N={} is not a dimension",
+                crate::jsjson::number_to_string(n)
+            ));
         }
         let n = n as usize;
-        let q = v.get("q").and_then(residue).filter(|&q| q > 1 && q <= 65536).ok_or("seal: receiver pk q is not a modulus this envelope can carry")?;
-        let rows = v.get("A").and_then(Value::as_array).ok_or("seal: receiver pk has no matrix A")?;
-        let b = v.get("b").and_then(Value::as_array).ok_or("seal: receiver pk has no vector b")?;
+        let q = v
+            .get("q")
+            .and_then(residue)
+            .filter(|&q| q > 1 && q <= 65536)
+            .ok_or("seal: receiver pk q is not a modulus this envelope can carry")?;
+        let rows = v
+            .get("A")
+            .and_then(Value::as_array)
+            .ok_or("seal: receiver pk has no matrix A")?;
+        let b = v
+            .get("b")
+            .and_then(Value::as_array)
+            .ok_or("seal: receiver pk has no vector b")?;
         if rows.len() != n || b.len() != n {
             return Err(format!("seal: receiver pk A/b do not have dimension {n}"));
         }
         let mut a = Vec::with_capacity(n);
         for r in rows {
-            let r = r.as_array().filter(|r| r.len() == n).ok_or_else(|| format!("seal: receiver pk A row is not length {n}"))?;
-            a.push(r.iter().map(|x| residue(x).map(|x| x % q)).collect::<Option<Vec<_>>>().ok_or("seal: receiver pk A holds a non-integer")?);
+            let r = r
+                .as_array()
+                .filter(|r| r.len() == n)
+                .ok_or_else(|| format!("seal: receiver pk A row is not length {n}"))?;
+            a.push(
+                r.iter()
+                    .map(|x| residue(x).map(|x| x % q))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or("seal: receiver pk A holds a non-integer")?,
+            );
         }
-        let b = b.iter().map(|x| residue(x).map(|x| x % q)).collect::<Option<Vec<_>>>().ok_or("seal: receiver pk b holds a non-integer")?;
+        let b = b
+            .iter()
+            .map(|x| residue(x).map(|x| x % q))
+            .collect::<Option<Vec<_>>>()
+            .ok_or("seal: receiver pk b holds a non-integer")?;
         Ok(Self { a, b, n, q })
     }
 }
@@ -189,7 +228,13 @@ impl LwePublicKey {
 fn ternary(dim: usize, q: u64) -> Vec<u64> {
     let mut rb = vec![0u8; dim];
     OsRng.fill_bytes(&mut rb);
-    rb.iter().map(|&r| match r % 3 { 0 => q - 1, 1 => 0, _ => 1 }).collect()
+    rb.iter()
+        .map(|&r| match r % 3 {
+            0 => q - 1,
+            1 => 0,
+            _ => 1,
+        })
+        .collect()
 }
 
 /// `encapsulate(pk, {secretBits: 256})`: `(u per bit, v per bit, sharedSecret)`.
@@ -210,7 +255,11 @@ fn encapsulate(pk: &LwePublicKey) -> (Vec<Vec<u64>>, Vec<u64>, [u8; 32]) {
             }
             *ui = ((s + u128::from(e1[i])) % u128::from(q)) as u64;
         }
-        let btr: u128 = pk.b.iter().zip(&r).map(|(b, r)| u128::from(*b) * u128::from(*r)).sum();
+        let btr: u128 =
+            pk.b.iter()
+                .zip(&r)
+                .map(|(b, r)| u128::from(*b) * u128::from(*r))
+                .sum();
         let v = ((btr + u128::from(e2) + u128::from(bit * half)) % u128::from(q)) as u64;
         us.push(u);
         vs.push(v);
@@ -264,7 +313,12 @@ fn aes_key(shared: &[u8], receiver: &str) -> [u8; 32] {
 }
 
 /// `sealSecret(receiverPk, secret, {receiver, meta})` at the mainnet ring: the envelope, in the JS key order.
-pub fn seal_secret(pk: &LwePublicKey, secret: &[u8], receiver: &str, meta: &Value) -> Result<Value, String> {
+pub fn seal_secret(
+    pk: &LwePublicKey,
+    secret: &[u8],
+    receiver: &str,
+    meta: &Value,
+) -> Result<Value, String> {
     let (us, vs, shared) = encapsulate(pk);
     let key = aes_key(&shared, receiver);
     let mut iv = [0u8; 12];
@@ -272,7 +326,13 @@ pub fn seal_secret(pk: &LwePublicKey, secret: &[u8], receiver: &str, meta: &Valu
     let aad = aad_bytes(receiver, meta);
     let sealed = Aes256Gcm::new_from_slice(&key)
         .expect("32-byte key")
-        .encrypt(Nonce::from_slice(&iv), Payload { msg: secret, aad: &aad })
+        .encrypt(
+            Nonce::from_slice(&iv),
+            Payload {
+                msg: secret,
+                aad: &aad,
+            },
+        )
         .map_err(|_| "seal: AES-GCM failed".to_string())?;
     let (ct, tag) = sealed.split_at(sealed.len() - 16);
     let mut ubuf = Vec::with_capacity(us.len() * pk.n * 2);
@@ -292,13 +352,25 @@ pub fn seal_secret(pk: &LwePublicKey, secret: &[u8], receiver: &str, meta: &Valu
 /// `openSecret(receiverSk, envelope)` for the compact (`u16le`) form, with `s` as residues mod `q`.
 pub fn open_secret(s: &[u64], q: u64, env: &Value) -> Result<Vec<u8>, String> {
     if env.get("alg").and_then(Value::as_str) != Some(ALG) {
-        return Err(format!("seal: unknown envelope alg '{}'", env.get("alg").and_then(Value::as_str).unwrap_or("undefined")));
+        return Err(format!(
+            "seal: unknown envelope alg '{}'",
+            env.get("alg")
+                .and_then(Value::as_str)
+                .unwrap_or("undefined")
+        ));
     }
     let n = env["n"].as_u64().ok_or("seal: envelope has no n")? as usize;
     if n != s.len() {
-        return Err(format!("seal: envelope n={n} does not match the receiver key n={}", s.len()));
+        return Err(format!(
+            "seal: envelope n={n} does not match the receiver key n={}",
+            s.len()
+        ));
     }
-    let d = |k: &str| base64::engine::general_purpose::STANDARD.decode(env[k].as_str().unwrap_or("")).map_err(|e| format!("seal: {k}: {e}"));
+    let d = |k: &str| {
+        base64::engine::general_purpose::STANDARD
+            .decode(env[k].as_str().unwrap_or(""))
+            .map_err(|e| format!("seal: {k}: {e}"))
+    };
     let (ub, vb) = (d("kemU")?, d("kemV")?);
     let count = env["count"].as_u64().ok_or("seal: envelope has no count")? as usize;
     if ub.len() < count * n * 2 || vb.len() < count * 2 {
@@ -308,7 +380,10 @@ pub fn open_secret(s: &[u64], q: u64, env: &Value) -> Result<Vec<u8>, String> {
     let (qq, quarter) = (u128::from(q), u128::from(q / 4));
     let mut secret = vec![0u8; count.div_ceil(8)];
     for i in 0..count {
-        let stu: u128 = (0..n).map(|j| u128::from(s[j]) * rd(&ub, (i * n + j) * 2)).sum::<u128>() % qq;
+        let stu: u128 = (0..n)
+            .map(|j| u128::from(s[j]) * rd(&ub, (i * n + j) * 2))
+            .sum::<u128>()
+            % qq;
         let dd = (rd(&vb, i * 2) + qq - stu) % qq;
         if dd > quarter && dd < 3 * quarter {
             secret[i >> 3] |= 1 << (7 - (i & 7));
@@ -321,7 +396,13 @@ pub fn open_secret(s: &[u64], q: u64, env: &Value) -> Result<Vec<u8>, String> {
     msg.extend(d("tag")?);
     Aes256Gcm::new_from_slice(&key)
         .expect("32-byte key")
-        .decrypt(Nonce::from_slice(&d("iv")?), Payload { msg: &msg, aad: &aad })
+        .decrypt(
+            Nonce::from_slice(&d("iv")?),
+            Payload {
+                msg: &msg,
+                aad: &aad,
+            },
+        )
         .map_err(|_| "Unsupported state or unable to authenticate data".to_string())
 }
 
@@ -333,12 +414,22 @@ pub struct Minted {
 }
 
 /// `sealChainKey(chain, receiverPk, receiver, authorization)`.
-pub fn seal_chain_key(chain: &str, receiver_pk: &Value, receiver: &str, authorization: &Value) -> Result<Minted, String> {
+pub fn seal_chain_key(
+    chain: &str,
+    receiver_pk: &Value,
+    receiver: &str,
+    authorization: &Value,
+) -> Result<Minted, String> {
     if !SUPPORTED_CHAINS.contains(&chain) {
-        return Err(format!("settlement: unsupported chain {chain} (have {})", SUPPORTED_CHAINS.join(", ")));
+        return Err(format!(
+            "settlement: unsupported chain {chain} (have {})",
+            SUPPORTED_CHAINS.join(", ")
+        ));
     }
     if receiver.is_empty() {
-        return Err("settlement: a receiver XMBL address is required — it is bound into the AAD".into());
+        return Err(
+            "settlement: a receiver XMBL address is required — it is bound into the AAD".into(),
+        );
     }
     let contract_set = match authorization.get("contract") {
         None | Some(Value::Null) | Some(Value::Bool(false)) => false,
@@ -356,5 +447,9 @@ pub fn seal_chain_key(chain: &str, receiver_pk: &Value, receiver: &str, authoriz
     meta.insert("chain".into(), json!(chain));
     meta.insert("address".into(), json!(address));
     let envelope = seal_secret(&pk, &sk, receiver, &Value::Object(meta))?;
-    Ok(Minted { address, public_key: hex::encode(public), envelope })
+    Ok(Minted {
+        address,
+        public_key: hex::encode(public),
+        envelope,
+    })
 }

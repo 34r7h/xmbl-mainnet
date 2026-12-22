@@ -56,7 +56,11 @@ impl JsOut {
             JsOut::Null => Some(Value::Null),
             JsOut::Num(x) => Some(num_json(*x)),
             JsOut::Big(b) => Some(Value::String(b.to_string())),
-            JsOut::List(v) => Some(Value::Array(v.iter().map(|x| x.to_json().unwrap_or(Value::Null)).collect())),
+            JsOut::List(v) => Some(Value::Array(
+                v.iter()
+                    .map(|x| x.to_json().unwrap_or(Value::Null))
+                    .collect(),
+            )),
         }
     }
 }
@@ -68,7 +72,9 @@ pub fn num_json(x: f64) -> Value {
     } else if x == x.trunc() && x.abs() < 9.007_199_254_740_992e15 {
         Value::from(x as i64)
     } else {
-        serde_json::Number::from_f64(x).map(Value::Number).unwrap_or(Value::Null)
+        serde_json::Number::from_f64(x)
+            .map(Value::Number)
+            .unwrap_or(Value::Null)
     }
 }
 
@@ -91,7 +97,9 @@ pub fn to_number(v: &JsVal) -> Result<f64, String> {
 fn str_number(s: &str) -> f64 {
     let t = s.trim();
     let radix = |p: &str, r: u32| -> Option<f64> {
-        let d = t.strip_prefix(p).or_else(|| t.strip_prefix(&p.to_uppercase()))?;
+        let d = t
+            .strip_prefix(p)
+            .or_else(|| t.strip_prefix(&p.to_uppercase()))?;
         if d.is_empty() {
             return Some(f64::NAN);
         }
@@ -125,7 +133,8 @@ pub fn wrap_i64(b: &BigInt) -> i64 {
 }
 
 fn parse_bigint(s: &str) -> Result<BigInt, String> {
-    xmbl_identity::cubic_sig::parse_js_bigint(s).ok_or_else(|| format!("Cannot convert {s} to a BigInt"))
+    xmbl_identity::cubic_sig::parse_js_bigint(s)
+        .ok_or_else(|| format!("Cannot convert {s} to a BigInt"))
 }
 
 /// JS `ToBigInt` (the JS-to-wasm conversion for an `i64`).
@@ -134,7 +143,10 @@ pub fn to_bigint(v: &JsVal) -> Result<BigInt, String> {
         JsVal::Undefined => Err("Cannot convert undefined to a BigInt".into()),
         JsVal::Null => Err("Cannot convert null to a BigInt".into()),
         JsVal::Bool(b) => Ok(BigInt::from(u8::from(*b))),
-        JsVal::Num(x) => Err(format!("Cannot convert {} to a BigInt", crate::js::number_string(*x))),
+        JsVal::Num(x) => Err(format!(
+            "Cannot convert {} to a BigInt",
+            crate::js::number_string(*x)
+        )),
         JsVal::Str(s) => parse_bigint(s),
         JsVal::Big(b) => Ok(b.clone()),
         JsVal::Json(Value::Number(n)) => to_bigint(&JsVal::Num(n.as_f64().unwrap_or(f64::NAN))),
@@ -167,7 +179,11 @@ fn f64_to_bigint(x: f64) -> BigInt {
     let bits = x.to_bits();
     let exp = ((bits >> 52) & 0x7ff) as i64 - 1075;
     let mant = BigInt::from((bits & ((1u64 << 52) - 1)) | (1u64 << 52));
-    let mag = if exp >= 0 { mant << exp as usize } else { mant >> (-exp) as usize };
+    let mag = if exp >= 0 {
+        mant << exp as usize
+    } else {
+        mant >> (-exp) as usize
+    };
     if x < 0.0 {
         -mag
     } else {

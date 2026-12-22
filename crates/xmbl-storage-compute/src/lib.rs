@@ -23,8 +23,11 @@
 //! plugs into [`object_store::ObjectStore`] for streamed encrypted objects over the network. [`shard_store`] is
 //! the storage node's shard store (in memory, or durable in a directory of its own).
 //!
+//! With feature `contracts`: [`xcl`], the XCL contract host (wasmi): deploy, call, metering, frames, staged
+//! writes, revert and the byteState / wordAbi / compose / crypto / utxo host ABIs, against JS-emitted vectors.
+//!
 //! NOT ported: StorageNode's LevelDB format (a Rust node keeps its own directory and does not read a JS node's
-//! store) and the WASM compute sandbox.
+//! store) and the zk / he / fhe / air contract host ABIs (a contract that imports them is refused at deploy).
 use sha2::{Digest, Sha256};
 
 pub mod cdc;
@@ -38,13 +41,13 @@ pub mod lng;
 pub mod net;
 pub mod object_store;
 pub mod placement;
-#[cfg(feature = "contracts")]
-pub mod xcl;
 pub mod reed_solomon;
 pub mod shard_index;
 pub mod shard_store;
 #[cfg(feature = "net")]
 pub mod writer_grant;
+#[cfg(feature = "contracts")]
+pub mod xcl;
 pub use reed_solomon::{Encoded, ReedSolomon, RsError};
 
 /// Availability-probe proof: `sha256(nonce || shard bytes)`. A fresh nonce per probe means a

@@ -33,11 +33,13 @@ not the test.
 | storage-compute `host-memory` (parsers) | `host_memory::parse_vm_stat`, `parse_mem_available` | `vm_stat` and `/proc/meminfo` texts incl. odd page sizes and malformed lines |
 | (Rust only) host disk and KVM in capacity | `host_memory::disk_bytes`, `kvm_usable`, `HostProbe::disk`/`kvm`, `Capacity` `diskFreeBytes`/`diskTotalBytes`/`kvm` | unit test against statvfs of the temp dir; `xmbl-core/tests/daemon.rs`: `compute_capacity` and a peer's `cap` reply carry the data dir's disk total and whether `/dev/kvm` opens; the JS vectors are unchanged (a scripted host says neither, so neither is reported) |
 | storage-compute `StorageNode` (writer refs, capacity, listing, writer allowlist, breaker) | `shard_index::ShardIndex`, `shard_index::PeerBreaker` | 6 scenarios driving a JS `StorageNode`: every id, ref count, delete, page and `next`, `used` and shard count after each step; breaker marks, expiry, order and the `PeerDownError` text (ISO time incl. year 10000) |
+| lng `compile` (lexer, parser, determinism gate, WASM/XCL backend) | `xmbl_storage_compute::lng` | `tests/lng.rs`: every JS-emitted module byte-identical (same content-addressed contract id), every compile error |
+| contracts XCL host (`runtime.js`: deploy, call, frames, staged writes, host ABIs) | `xmbl_storage_compute::xcl` (feature `contracts`, wasmi) | `tests/xcl.rs`: JS-emitted call vectors — results, write sets, frames, reverts, refusals, byte-state keys; zk / he / fhe / air refused |
 | core `core-config` (`toCoreConfig`) | `xmbl_core::node_config::to_core_config` | every valid node config × 5 data dirs (path joins normalised like `path.posix.join`) |
 | storage-compute `storage-net` wire (`/xmbl/shard/1.0.0`) | `xmbl_storage_compute::net::{serve_shards, ShardClient}` (feature `net`) | `tests/interop.rs`: Rust pushes, lists, fetches, probes, unrefs on a JS `StorageNode` and JS does the same on Rust; shard counts on both sides after each step; refusal codes |
 | storage-compute `compute` wire (`/xmbl/compute/1.0.0`) | `net::{serve_compute, ComputeClient}` (feature `net`) | `tests/interop.rs`: capacity, lease, renew, findCapacity, release both ways; JS and Rust lease counts; `NO_LEASE` and over-lease refusals |
 | storage-compute `PlacementService` (put, get, delete, repair) and `EncryptedChunkStore` over it | `net::Placement`, `net::BlockingPlacement` + `object_store::ObjectStore` | `tests/interop.rs`: 3 Rust + 1 JS durable peers; shards on distinct peers, get after a loss, repair onto the spare (epoch 2), delete to 0; 700 kB streamed object put / get / repair / drop |
-| core `bin/xmbl-node.js` + `control-socket.js` (storage and compute) | `xmbl_core::daemon`, binary `xmbl-node` (feature `net`, unix) | `crates/xmbl-core/tests/daemon.rs`: start / status / stop, pidfile, status file, machine lock (second node refused), socket mode 0600, every op's reply; a Rust client leases slots and stores shards over libp2p and the socket counts them; restart keeps the peer id and shards; bootstrap dial; refuses `roles.contracts`, and `roles.validate`/`roles.lead` without a keystore record; a validate+lead node takes `submit_tx`/`submit_batch` (every refusal, the 500 cap), validates, finalizes and seals 9 txs (`chain` tx_count, mempool final, validations_completed, faces sealed, the signed stmt agreeing), `validations` names it as validator, a restart keeps the count, and a second node's submitted raw txs reach it over gossip |
+| core `bin/xmbl-node.js` + `control-socket.js` (storage and compute) | `xmbl_core::daemon`, binary `xmbl-node` (feature `net`, unix) | `crates/xmbl-core/tests/daemon.rs`: start / status / stop, pidfile, status file, machine lock (second node refused), socket mode 0600, every op's reply; a Rust client leases slots and stores shards over libp2p and the socket counts them; restart keeps the peer id and shards; bootstrap dial; refuses `roles.contracts` without `roles.compute`, and `roles.validate`/`roles.lead` without a keystore record; a contracts node deploys (LNG and wasm), calls, reverts, seals settlements, refuses as JS does, anchors every receipt and replays them after a restart (`daemon_runs_contracts`); a validate+lead node takes `submit_tx`/`submit_batch` (every refusal, the 500 cap), validates, finalizes and seals 9 txs (`chain` tx_count, mempool final, validations_completed, faces sealed, the signed stmt agreeing), `validations` names it as validator, a restart keeps the count, and a second node's submitted raw txs reach it over gossip |
 | (Rust only) node-side repair of placement records | `xmbl_core::repair` (`Tracker`, `Repairer`), daemon ops `placement_track`, `placement_get`, `placement_untrack`, `repair` | unit test: records checked, tracked by epoch (an older one refused), kept across a reopen; `xmbl-core/tests/daemon.rs`: 4 holder daemons, a client places k=2 m=1 and hands the record to a fifth; a holder stops and the node rebuilds its shard on the fresh holder (epoch 2, `placedBy` the node, the fresh holder's shard count 0 to 1), the client's older record is refused, the object reads with a second holder stopped, untrack with `delete` takes the fresh holder back to 0 shards; with `XMBL_REPAIR_INTERVAL_MS=0` the record stays at epoch 1; the same again tracked without `peers` (the node re-places on the peers it is connected to); the node as holder and candidate (`ShardClient::with_local`): a pass with nothing missing reports no error, a lost shard is rebuilt into the node's own store and checked there, the object reads from the node alone, and untrack with `delete` takes it back to 0 shards; orphan refs (`orphans.list`): a shard the node placed moves twice and the holder it left, back up, goes to 0 shards on the next pass, and a holder down at untrack with `delete` goes to 0 once it is back (without the sweep it stays at 1); unit test: orphans kept once each across a reopen |
 | networking dial budgets (`dialTimeouts`) | `xmbl_networking::dial::dial_timeouts` | 18 options × 6 environments (`Number()` coercion of strings, hex, exponents, blanks) |
 | core `modules.test` (pure part) | `xmbl_core::modules` | manifest, list / enable / disable / check, every refusal message |
@@ -73,14 +75,15 @@ attestation decision until the chain check is ported.
 - **storage-compute**: the suites `availability`, `compute`, `durability`, `microbox-e2e`, `sharding`, `storage-net`
   are not replayed as such; their wire protocols, placement and repair are covered by `tests/interop.rs` against a
   live JS peer (above). Not ported: StorageNode's LevelDB format (a Rust node uses its own `xsc-shards` directory)
-  and the WASM sandbox.
+  and the zk / he / fhe / air contract host ABIs (the XCL host itself is ported, `xmbl_storage_compute::xcl`).
 - **core**: `boot-gate`, `canon-append`, `canon-cursor-restart`, `canonical-self-feed`, `chain-during-write`,
   `contract-ops`, `contract-settlement`, `control-socket-lines`, `control-socket-ops`, `evict-op`,
   `ledger-capabilities`, `ledger-op-lock`, `lifecycle-log`, `ota-preflight`, `ota-restart`, `processing-role`,
   `release`, `runtime-primitives`, `seal-quorum`, `storage-wiring`, `suspension`, `version-guard`,
   `workspace-ranges`, `zk-additive`, and the boot/CLI/control-socket half of `modules`. The storage and compute
   daemon and its control-socket ops ARE ported (above), and so is presence gossip on `consensus:raw_tx` (floodsub-
-  compatible gossipsub in `xmbl-networking`, `presence` op); the validator, leader and contracts runtime is not.
+  compatible gossipsub in `xmbl-networking`, `presence` op), and so are the validator, leader and contracts roles
+  (`daemon_runs_contracts` ports `contract-ops`).
 - **cubic-ledger**: the remaining 18 suites (`anchor-timestamp`, `anchoring-pipeline`, `content-id-*`,
   `cube-extraction`, `cube-membership-persist`, `cube-sync*`, `eviction-survives-rebuild`, `ledger-determinism`,
   `ledger-write-bounds`, `membership-backfill`, `rebuild-*`, `store-*`, `xid-poisoning`) construct the SQLite
@@ -107,8 +110,9 @@ attestation decision until the chain check is ported.
   via `discovery.js`).
 - **zero-knowledge** (2): `air` and `xzk` test the AIR/FRI prover (`air.js` 354 + `fri.js` 306 + `xzk.js` 120 lines,
   `node:crypto` only). Portable, not yet ported; proofs draw `randomBytes`, so vectors need a seeded source first.
-- **contracts** (5), **lng** (10), **cli** (12), **desktop-app** (3), **browser-extension** (2), **simulator** (2):
-  toolchains and shells, not protocol crates; they stay JS.
+- **contracts** (5), **cli** (12), **desktop-app** (3), **browser-extension** (2), **simulator** (2):
+  toolchains and shells, not protocol crates; they stay JS. **lng**'s compiler IS ported
+  (`xmbl_storage_compute::lng`, byte-identical modules, `tests/lng.rs`).
 
 ## Module manager
 
@@ -175,13 +179,13 @@ every row below is done. Each row is an op or role those callers depend on, the 
 | 15 | `submit_tx {tx}` / `submit_batch` | ok | done (micromined and signed as the node, 5 s timeout, 500 cap, `rejectedAtIngress`; also `validations`) |
 | 16 | role `validate` | — | done (needs the keystore record; tasks answered over gossip) |
 | 17 | role `lead` | — | done (finalizes and seals into the cubic ledger; recovery, drain, reap, bound and finalized sweeps) |
-| 18 | role `contracts` | — | todo |
+| 18 | role `contracts` | — | done (needs `roles.compute`; deploys and calls anchored as ledger txs, replayed at boot; a sealed face is applied to the state machine as JS `block:added` does) |
 | 19 | `status` pid (handoff-lib `xmblNodeRunningFrom`) | pid | done |
 | 20 | `apply_backfill` (broker xop) | state_root_before, started, applied | done |
 | 21 | `state_tree {key}` (broker xop) | mode, key path | done |
-| 22 | `contracts` (broker xop, the inventory whose ok is the gate) | ok | todo |
-| 23 | `contract_deploy` (broker xop) | receipt | todo |
-| 24 | `contract_call` (broker xop) | result, write_set, state_root_before/after | todo |
+| 22 | `contracts` (broker xop, the inventory whose ok is the gate) | ok | done (the JS capabilities and hosts; zk, he, fhe and air are `wasm`, not on the Rust node) |
+| 23 | `contract_deploy` (broker xop) | receipt | done (LNG source or wasm, the 262144-byte cap, every JS refusal) |
+| 24 | `contract_call` (broker xop) | result, write_set, state_root_before/after | done (30 s deadline, revert leaves the root, receipt anchored) |
 | 25 | `settlement_chains` (broker xop) | chains | done (no role; the JS reply, chains in `@xmbl/identity` order) |
-| 26 | `settlement_seal` (broker xop) | sealed key | todo |
+| 26 | `settlement_seal` (broker xop) | sealed key | done (every chain, the JS refusals, the receipt anchored) |
 | 27 | role `relay` (circuit relay server) and the relay client | reserve, `/p2p-circuit` addrs | done (forced, `roles.relay` or self-elected on a public own address, as `node.js`; every node reserves on a relay it meets, plus dcutr) |

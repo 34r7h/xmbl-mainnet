@@ -66,7 +66,11 @@ pub fn spend_key(id: &str) -> String {
 /// `callerTag(id)`: `parseInt(id.slice(0, 8), 16) | 0`, the i32 caller a messaged frame sees (0 for an `xc1_` id).
 pub fn caller_tag(id: &str) -> i32 {
     let head: String = id.chars().take(8).collect();
-    let digits: String = head.trim_start().chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+    let digits: String = head
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_hexdigit())
+        .collect();
     if digits.is_empty() {
         return 0;
     }
@@ -82,14 +86,24 @@ pub fn contract_id(bytes: &[u8]) -> String {
 pub fn contract_coordinates(id: &str) -> Value {
     let mut h = hex::encode(Sha256::digest(id.as_bytes()));
     for _ in 0..8 {
-        let b = |i: usize| i64::from(u8::from_str_radix(&h[i * 2..i * 2 + 2], 16).unwrap_or(0)) % 3 - 1;
-        let p: Vec<[i64; 3]> = (0..3).map(|k| [b(k * 3), b(k * 3 + 1), b(k * 3 + 2)]).collect();
+        let b =
+            |i: usize| i64::from(u8::from_str_radix(&h[i * 2..i * 2 + 2], 16).unwrap_or(0)) % 3 - 1;
+        let p: Vec<[i64; 3]> = (0..3)
+            .map(|k| [b(k * 3), b(k * 3 + 1), b(k * 3 + 2)])
+            .collect();
         let u = [p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]];
         let v = [p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]];
-        let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+        let n = [
+            u[1] * v[2] - u[2] * v[1],
+            u[2] * v[0] - u[0] * v[2],
+            u[0] * v[1] - u[1] * v[0],
+        ];
         if n != [0, 0, 0] {
             let cube = format!("cube-{:x}", u32::from_str_radix(&h[..8], 16).unwrap_or(0));
-            let pts: Vec<Value> = p.iter().map(|q| json!({ "x": q[0], "y": q[1], "z": q[2] })).collect();
+            let pts: Vec<Value> = p
+                .iter()
+                .map(|q| json!({ "x": q[0], "y": q[1], "z": q[2] }))
+                .collect();
             return json!({ "cubeAddress": cube, "coordinates": pts });
         }
         h = hex::encode(Sha256::digest(h.as_bytes()));
@@ -154,7 +168,9 @@ impl DeployOpts {
             utxo_host: t("utxoHost"),
             compose_host: t("composeHost"),
             fields: match o.get("fields") {
-                Some(Value::Array(a)) => Some(a.iter().map(|v| crate::js::string(Some(v))).collect()),
+                Some(Value::Array(a)) => {
+                    Some(a.iter().map(|v| crate::js::string(Some(v))).collect())
+                }
                 _ => None,
             },
         }
@@ -266,7 +282,12 @@ pub struct ContractHost {
 
 impl ContractHost {
     pub fn new(limits: Limits) -> Self {
-        ContractHost { engine: run::engine(), limits, order: Vec::new(), contracts: HashMap::new() }
+        ContractHost {
+            engine: run::engine(),
+            limits,
+            order: Vec::new(),
+            contracts: HashMap::new(),
+        }
     }
 
     /// Deploy (or re-deploy, which resets the entry in place) a module. Nothing is compiled until the first call.
@@ -303,26 +324,44 @@ impl ContractHost {
 
     /// Every contract, in deployment order.
     pub fn list(&self) -> impl Iterator<Item = (&String, &Contract)> {
-        self.order.iter().filter_map(|id| self.contracts.get(id).map(|c| (id, c)))
+        self.order
+            .iter()
+            .filter_map(|id| self.contracts.get(id).map(|c| (id, c)))
     }
 
     /// Re-register a committed state key (boot replay of a receipt's write-set).
     pub fn restore_bytes_key(&mut self, id: &str, hk: &str) -> bool {
-        self.contracts.get_mut(id).map(|c| c.byte_keys.add(hk.to_string())).is_some()
+        self.contracts
+            .get_mut(id)
+            .map(|c| c.byte_keys.add(hk.to_string()))
+            .is_some()
     }
     pub fn restore_slot(&mut self, id: &str, slot: i32) -> bool {
-        self.contracts.get_mut(id).map(|c| c.slots.add(slot)).is_some()
+        self.contracts
+            .get_mut(id)
+            .map(|c| c.slots.add(slot))
+            .is_some()
     }
 
     /// `link(id, { peers, reads })`.
-    pub fn link(&mut self, id: &str, peers: Option<Vec<Peer>>, reads: Option<Vec<(i32, i32)>>) -> Result<(), String> {
-        let Some(c) = self.contracts.get(id) else { return Err(format!("ContractHost.link: unknown contract {id}")) };
+    pub fn link(
+        &mut self,
+        id: &str,
+        peers: Option<Vec<Peer>>,
+        reads: Option<Vec<(i32, i32)>>,
+    ) -> Result<(), String> {
+        let Some(c) = self.contracts.get(id) else {
+            return Err(format!("ContractHost.link: unknown contract {id}"));
+        };
         let word = c.opts.word_abi;
         let abi = |w: bool| if w { "word" } else { "i32" };
         if let Some(peers) = &peers {
             for (i, p) in peers.iter().enumerate() {
                 let Some(peer) = self.contracts.get(&p.id) else {
-                    return Err(format!("ContractHost.link: contract {id} peer[{i}] is unknown contract {}", p.id));
+                    return Err(format!(
+                        "ContractHost.link: contract {id} peer[{i}] is unknown contract {}",
+                        p.id
+                    ));
                 };
                 if peer.opts.word_abi != word {
                     return Err(format!(
@@ -338,12 +377,15 @@ impl ContractHost {
         if let Some(reads) = &reads {
             if word {
                 for (i, (p_idx, f_idx)) in reads.iter().enumerate() {
-                    let Some(peer_ref) = usize::try_from(*p_idx).ok().and_then(|p| linked.get(p)) else {
+                    let Some(peer_ref) = usize::try_from(*p_idx).ok().and_then(|p| linked.get(p))
+                    else {
                         return Err(format!("ContractHost.link: contract {id} read[{i}] names peer index {p_idx} with no linked peer"));
                     };
                     let pid = &peer_ref.id;
                     let Some(peer) = self.contracts.get(pid) else {
-                        return Err(format!("ContractHost.link: contract {id} read[{i}] peer {pid} is unknown"));
+                        return Err(format!(
+                            "ContractHost.link: contract {id} read[{i}] peer {pid} is unknown"
+                        ));
                     };
                     if !peer.opts.byte_state {
                         return Err(format!("ContractHost.link: contract {id} read[{i}] peer {pid} does not persist byte-keyed state (cannot be word-read)"));
@@ -372,7 +414,10 @@ impl ContractHost {
 
     /// A contract's committed slot (`getSlot`).
     pub fn get_slot(&self, state: &dyn ContractState, id: &str, slot: i32) -> i32 {
-        state.get(&slot_key(id, slot)).map(|v| js::int32_json(Some(&v))).unwrap_or(0)
+        state
+            .get(&slot_key(id, slot))
+            .map(|v| js::int32_json(Some(&v)))
+            .unwrap_or(0)
     }
 
     /// A byteState contract's committed field as an unsigned 256-bit integer (`getBytes`).
@@ -381,7 +426,10 @@ impl ContractHost {
             Some(Value::String(hv)) => {
                 let mut v = BigInt::zero();
                 for i in 0..32 {
-                    let b = hv.get(i * 2..i * 2 + 2).and_then(|s| u8::from_str_radix(s, 16).ok()).unwrap_or(0);
+                    let b = hv
+                        .get(i * 2..i * 2 + 2)
+                        .and_then(|s| u8::from_str_radix(s, 16).ok())
+                        .unwrap_or(0);
                     v |= BigInt::from(b) << (i * 8);
                 }
                 v
@@ -399,7 +447,9 @@ impl ContractHost {
         args: &[JsVal],
         opts: &CallOpts,
     ) -> Result<CallOut, String> {
-        let Some(entry) = self.contracts.get(id) else { return Err(format!("ContractHost.call: unknown contract {id}")) };
+        let Some(entry) = self.contracts.get(id) else {
+            return Err(format!("ContractHost.call: unknown contract {id}"));
+        };
         if entry.opts.gated {
             return Err(format!(
                 "ContractHost.call: contract {id} is gated but no authorizer is configured (fail-closed)"
@@ -407,26 +457,43 @@ impl ContractHost {
         }
         let started = Instant::now();
         let mut tx = Tx::default();
-        let max_frames = if opts.max_frames == 0 { 64 } else { opts.max_frames };
-        let (result, first_writes) = self.run_frame(&*state, &mut tx, id, fn_name, args, opts, opts.caller)?;
+        let max_frames = if opts.max_frames == 0 {
+            64
+        } else {
+            opts.max_frames
+        };
+        let (result, first_writes) =
+            self.run_frame(&*state, &mut tx, id, fn_name, args, opts, opts.caller)?;
         let none = CallOpts::default();
         while let Some(msg) = tx.queue.front() {
             if tx.frames >= max_frames {
-                return Err(format!("ContractHost.call: message cascade exceeded {max_frames} frames — reverted"));
+                return Err(format!(
+                    "ContractHost.call: message cascade exceeded {max_frames} frames — reverted"
+                ));
             }
             if opts.deadline.is_some_and(|d| started.elapsed() > d) {
                 return Err("contract_call timed out".into());
             }
             let _ = msg;
             let msg = tx.queue.pop_front().expect("front exists");
-            self.run_frame(&*state, &mut tx, &msg.to, &msg.func, &msg.args, &none, caller_tag(&msg.from))?;
+            self.run_frame(
+                &*state,
+                &mut tx,
+                &msg.to,
+                &msg.func,
+                &msg.args,
+                &none,
+                caller_tag(&msg.from),
+            )?;
         }
         let mut created = Vec::new();
         if !tx.spent_ids.is_empty() || !tx.outputs.is_empty() {
             let mut sum_in = BigInt::zero();
             for uid in &tx.spent_ids {
                 let Some(amt) = tx.staged_utxos.get(uid) else {
-                    return Err(format!("ContractHost.call: spent utxo {uid} was not a staged input"));
+                    return Err(format!(
+                        "ContractHost.call: spent utxo {uid} was not a staged input"
+                    ));
                 };
                 if state.get(&spend_key(uid)).is_some() {
                     return Err(format!("ContractHost.call: input utxo {uid} is already spent (double-spend refused)"));
@@ -454,10 +521,19 @@ impl ContractHost {
             m.insert("amount".into(), Value::String(amount.to_string()));
             m.insert("spends".into(), json!(spends_sorted));
             m.insert("i".into(), json!(idx));
-            let digest = hex::encode(Sha256::digest(xmbl_identity::jsjson::stringify(&Value::Object(m)).as_bytes()));
+            let digest = hex::encode(Sha256::digest(
+                xmbl_identity::jsjson::stringify(&Value::Object(m)).as_bytes(),
+            ));
             let new_id = digest[..16].to_string();
-            batch.push((utxo_key(&new_id), json!({ "from": from, "to": to, "amount": amount.to_string() })));
-            created.push(Created { id: new_id, to: to.clone(), amount: amount.to_string() });
+            batch.push((
+                utxo_key(&new_id),
+                json!({ "from": from, "to": to, "amount": amount.to_string() }),
+            ));
+            created.push(Created {
+                id: new_id,
+                to: to.clone(),
+                amount: amount.to_string(),
+            });
         }
         for w in &tx.writes {
             match w {
@@ -510,7 +586,12 @@ impl ContractHost {
                 None => state.get(k),
             }
         };
-        let mut stage = Stage { caller, peers_len: c.peers.len(), crypto: Value::Null, ..Default::default() };
+        let mut stage = Stage {
+            caller,
+            peers_len: c.peers.len(),
+            crypto: Value::Null,
+            ..Default::default()
+        };
         for slot in c.slots.iter() {
             let v = tx_get(tx, &slot_key(id, *slot));
             let n = match v {
@@ -536,7 +617,11 @@ impl ContractHost {
                     return Err(format!("ContractHost.call: input utxo {uid} is already spent (double-spend refused)"));
                 }
                 let rec = match tx_get(tx, &utxo_key(uid)) {
-                    None | Some(Value::Null) => return Err(format!("ContractHost.call: input utxo {uid} does not exist")),
+                    None | Some(Value::Null) => {
+                        return Err(format!(
+                            "ContractHost.call: input utxo {uid} does not exist"
+                        ))
+                    }
                     Some(r) => r,
                 };
                 let amt = match &rec {
@@ -545,7 +630,9 @@ impl ContractHost {
                     r => Some(r.clone()),
                 };
                 let amt = match amt {
-                    None | Some(Value::Null) => return Err(format!("ContractHost.call: input utxo {uid} has no amount")),
+                    None | Some(Value::Null) => {
+                        return Err(format!("ContractHost.call: input utxo {uid} has no amount"))
+                    }
                     Some(a) => crate::js::string(Some(&a)),
                 };
                 stage.utxos.insert(uid.clone(), amt.clone());
@@ -555,7 +642,9 @@ impl ContractHost {
         }
         if c.opts.compose_host {
             for (p_idx, idx) in &c.reads {
-                let Some(peer) = usize::try_from(*p_idx).ok().and_then(|p| c.peers.get(p)) else { continue };
+                let Some(peer) = usize::try_from(*p_idx).ok().and_then(|p| c.peers.get(p)) else {
+                    continue;
+                };
                 let key = format!("{p_idx}|{idx}");
                 if c.opts.word_abi {
                     let name = self
@@ -563,7 +652,9 @@ impl ContractHost {
                         .get(&peer.id)
                         .and_then(|pc| pc.opts.fields.as_ref())
                         .and_then(|f| usize::try_from(*idx).ok().and_then(|i| f.get(i)))
-                        .ok_or_else(|| "Cannot read properties of undefined (reading 'fields')".to_string())?;
+                        .ok_or_else(|| {
+                            "Cannot read properties of undefined (reading 'fields')".to_string()
+                        })?;
                     let hv = tx_get(tx, &byte_key(&peer.id, &hex::encode(name.as_bytes())));
                     let hv = match hv {
                         None | Some(Value::Null) => "00".repeat(32),
@@ -600,16 +691,31 @@ impl ContractHost {
             c.module = Some(run::compile(&self.engine, &c.wasm)?);
         }
         let module = c.module.as_ref().expect("compiled");
-        let (result, writes) = run::execute(&self.engine, module, &c.wasm, fn_name, args, stage, abis, self.limits)?;
+        let (result, writes) = run::execute(
+            &self.engine,
+            module,
+            &c.wasm,
+            fn_name,
+            args,
+            stage,
+            abis,
+            self.limits,
+        )?;
         for w in &writes {
             match w {
                 W::Spend(uid) => {
                     tx.spent_ids.push(uid.clone());
-                    tx.spend_markers.push((id.to_string(), uid.clone(), fn_name.to_string()));
-                    tx.overlay.insert(spend_key(uid), json!({ "by": id, "spentBy": fn_name }));
+                    tx.spend_markers
+                        .push((id.to_string(), uid.clone(), fn_name.to_string()));
+                    tx.overlay
+                        .insert(spend_key(uid), json!({ "by": id, "spentBy": fn_name }));
                 }
                 W::Create(to, amt) => {
-                    tx.outputs.push((id.to_string(), to.clone(), js::bigint_ctor(&JsVal::Str(amt.clone()))?));
+                    tx.outputs.push((
+                        id.to_string(),
+                        to.clone(),
+                        js::bigint_ctor(&JsVal::Str(amt.clone()))?,
+                    ));
                 }
                 W::SendI32(idx, amt) => {
                     let peer = usize::try_from(*idx).ok().and_then(|i| peers.get(i)).ok_or_else(|| {
@@ -624,20 +730,36 @@ impl ContractHost {
                 }
                 W::SendWord(idx, amts) => {
                     let peer = peers.get(*idx).ok_or_else(|| {
-                        format!("ContractHost.call: contract {id} sent to undefined peer index {idx}")
+                        format!(
+                            "ContractHost.call: contract {id} sent to undefined peer index {idx}"
+                        )
                     })?;
                     let mut a = Vec::with_capacity(amts.len());
                     for s in amts {
                         a.push(JsVal::Big(js::bigint_ctor(&JsVal::Str(s.clone()))?));
                     }
-                    tx.queue.push_back(Msg { from: id.to_string(), to: peer.id.clone(), func: peer.func.clone(), args: a });
+                    tx.queue.push_back(Msg {
+                        from: id.to_string(),
+                        to: peer.id.clone(),
+                        func: peer.func.clone(),
+                        args: a,
+                    });
                 }
                 W::Bytes(hk, hv) => {
-                    tx.writes.push(StateWrite::Bytes { id: id.to_string(), hk: hk.clone(), hv: hv.clone() });
-                    tx.overlay.insert(byte_key(id, hk), Value::String(hv.clone()));
+                    tx.writes.push(StateWrite::Bytes {
+                        id: id.to_string(),
+                        hk: hk.clone(),
+                        hv: hv.clone(),
+                    });
+                    tx.overlay
+                        .insert(byte_key(id, hk), Value::String(hv.clone()));
                 }
                 W::Slot(slot, val) => {
-                    tx.writes.push(StateWrite::Slot { id: id.to_string(), slot: *slot, val: *val });
+                    tx.writes.push(StateWrite::Slot {
+                        id: id.to_string(),
+                        slot: *slot,
+                        val: *val,
+                    });
                     tx.overlay.insert(slot_key(id, *slot), json!(val));
                 }
             }
