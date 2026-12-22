@@ -493,6 +493,9 @@ pub struct LedgerOps {
     evicted: Arc<RwLock<HashSet<String>>>,
     /// What opening the stores found.
     pub boot: Value,
+    /// The mempool reading `chain` reports, `{stats, recent_tx, validations_completed}`, set by the consensus
+    /// thread (see [`crate::consensus_ops`]); `None` on a node that runs none.
+    mempool: Mutex<Option<Value>>,
 }
 
 impl LedgerOps {
@@ -529,6 +532,7 @@ impl LedgerOps {
             signer,
             evicted,
             boot,
+            mempool: Mutex::new(None),
         };
         // the first settled reading, so a write that lands before any `chain` read still answers signed
         let first = ops.chain();
@@ -561,6 +565,46 @@ impl LedgerOps {
             .map_err(|_| "the ledger thread is gone".to_string())?;
         rx.recv()
             .map_err(|_| "the ledger op failed (panicked on the ledger thread)".to_string())
+    }
+
+    /// The consensus thread's latest mempool reading, for `chain`.
+    pub fn set_mempool(&self, v: Value) {
+        *self.mempool.lock().unwrap_or_else(|p| p.into_inner()) = Some(v);
+    }
+
+    /// A lead's seal (`LeadWorker.handleFinalizedTx` → `addSealedBatch([tx], { validationTimestamp })`) on the
+    /// ledger thread, each completed cube handed to the state machine; `check` is the signer-key check. The faces
+    /// it seals count toward `faces_sealed_since_boot`.
+    pub fn seal(
+        &self,
+        tx: Value,
+        vt: Option<Value>,
+        check: impl Fn(&Value) -> Option<bool> + Send + 'static,
+    ) -> Result<usize, String> {
+        let r = self.run(move |s| {
+            let at = iso8601_ms(now_ms());
+            let Stores { xvsm, ledger, .. } = &mut *s;
+            let mut hook = |e: &mut Value| {
+                xvsm.handle_cube_complete(e);
+            };
+            let r = ledger.add_sealed_batch(
+                std::slice::from_ref(&tx),
+                vt.as_ref(),
+                Some(&check),
+                &at,
+                &mut hook,
+            );
+            // a block row was written: the persisted counts are stale
+            s.counts = None;
+            r
+        })??;
+        if r.sealed_faces > 0 {
+            self.lock().faces_sealed += r.sealed_faces as u64;
+        }
+        match r.error {
+            Some(e) => Err(e),
+            None => Ok(r.sealed_faces),
+        }
     }
 
     /// Flush both stores to disk.
@@ -1190,8 +1234,22 @@ impl LedgerOps {
             let st = self.lock();
             (st.faces_sealed, st.cursor.clone())
         };
-        // this node keeps no mempool: nothing pending
-        let tx_count = 0u64;
+        let pool = self
+            .mempool
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let stats = pool.as_ref().map(|p| p["stats"].clone());
+        let n = |k: &str| stats.as_ref().and_then(|s| s[k].as_u64()).unwrap_or(0);
+        let tx_count = n("raw") + n("processing") + n("final");
+        let stmt_mempool = stats.as_ref().map_or(
+            Value::Null,
+            |_| json!({ "raw": n("raw"), "processing": n("processing"), "final": n("final") }),
+        );
+        let completed = pool
+            .as_ref()
+            .map_or(json!(0), |p| p["validations_completed"].clone());
+        let recent_tx = pool.as_ref().map_or(json!([]), |p| p["recent_tx"].clone());
         let cube_curve = json!({
             "blocks_in_memory": mem.0,
             "cubes_in_memory": mem.1,
@@ -1200,7 +1258,7 @@ impl LedgerOps {
             "blocks_persisted": blocks,
             "cubes_persisted": cubes,
             "faces_sealed_since_boot": faces_sealed,
-            "validations_completed": 0,
+            "validations_completed": completed,
         });
         let canon = cursor
             .as_ref()
@@ -1215,7 +1273,7 @@ impl LedgerOps {
             "cubes_persisted": cubes,
             "faces_sealed": faces_sealed,
             "blocks_persisted": blocks,
-            "mempool": Value::Null,
+            "mempool": stmt_mempool,
             "versions": running_versions(),
             "build": build_digest(),
             "suspended": Value::Null,
@@ -1226,11 +1284,11 @@ impl LedgerOps {
             "ok": true,
             "state_root": state_root,
             "tx_count": tx_count,
-            "mempool": Value::Null,
+            "mempool": stats.unwrap_or(Value::Null),
             "applied_tx_count": applied,
             "state_diffs": diffs,
             "cube_curve": cube_curve,
-            "recent_tx": [],
+            "recent_tx": recent_tx,
             "versions": running_versions(),
             "build": build_digest(),
             "suspended": Value::Null,

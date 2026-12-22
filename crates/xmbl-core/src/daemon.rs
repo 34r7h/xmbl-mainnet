@@ -30,14 +30,19 @@
 //! carries no `version` (a JS node hands a newer version it hears to its OTA loop, and this is not a JS release); it
 //! names itself in `implementation` and `implementation_version` instead (a registry entry's `implementationVersion`). Without a keystore record it listens but
 //! does not announce. It listens through one presence round before its first announce, and does not announce while
-//! another node announces its address (two nodes on one keystore would flip that address's roles for every peer). Roles this daemon does not run (`validate`, `lead`, `contracts`) make it refuse to start rather than
-//! run without them.
+//! another node announces its address (two nodes on one keystore would flip that address's roles for every peer). `contracts`, which this daemon does not run, makes it refuse to start rather than
+//! run without it, and so do `validate` or `lead` without a keystore record to validate or lead as.
+//!
+//! With a keystore record it runs the transaction pipeline (see [`crate::consensus_ops`]): the mempool at
+//! `<data_dir>/xpc/mempool`, the validation worker when `roles.validate` is on, finalize and seal when `roles.lead` is
+//! on, the `raw_tx` and `validation_report` gossip, and the `submit_tx`, `submit_batch` and `validations` ops.
 //!
 //! At boot it opens the record's sealed secret with the machine master key (`HANDOFF_XMBL_MASTER_KEY`, else
 //! `~/.handoff/keys/xmbl-master.key`, else `~/.handoff/xmbl-master.key`, where the JS node looks; it never creates one) and signs and verifies
 //! `xmbl-signing-self-test:<address>` with MAYO-1, as the JS `Identity.verifySigning` does. `status` and the `signing`
 //! op report the verdict: `can_sign`, `keypair_consistent`, `address_consistent`, `reason`. A node that cannot sign
 //! still serves storage and compute.
+use crate::consensus_ops::{self, Consensus};
 use crate::ledger_ops::{self, LedgerOps, Signer};
 use crate::node_config::{normalize_config, validate_config};
 use crate::repair::{Repairer, DEFAULT_AFTER_MS, DEFAULT_INTERVAL_MS};
@@ -214,6 +219,8 @@ pub struct Daemon {
     ppid_watch: Arc<Mutex<(i32, bool)>>,
     /// The cubic ledger and state machine stores, and the ledger ops over them (see [`crate::ledger_ops`]).
     pub ledger: Arc<LedgerOps>,
+    /// The transaction pipeline (see [`crate::consensus_ops`]); `None` without a keystore record.
+    pub consensus: Option<Arc<Consensus>>,
 }
 
 /// The public half of the keystore record at `identity_path` (`<dir>/<agent_id>/xmbl.json`): the address its
@@ -340,15 +347,8 @@ impl Daemon {
     /// Boot from a normalized config. Refuses roles it does not run.
     pub fn boot(cfg: Value) -> Result<Daemon, String> {
         let roles = &cfg["roles"];
-        let missing: Vec<&str> = ["validate", "lead", "contracts"]
-            .into_iter()
-            .filter(|r| roles[r] == json!(true))
-            .collect();
-        if !missing.is_empty() {
-            return Err(format!(
-                "roles.{} not run by this daemon (it serves storage and compute) — turn them off in the config or run the full node",
-                missing.join(", roles.")
-            ));
+        if roles["contracts"] == json!(true) {
+            return Err("roles.contracts not run by this daemon (it serves storage, compute, validate and lead) — turn it off in the config or run the full node".into());
         }
         let dir = data_dir(&cfg);
         let identity = PathBuf::from(cfg["identity_path"].as_str().unwrap_or(""));
@@ -489,6 +489,32 @@ impl Daemon {
         let registry = Arc::new(Mutex::new(PeerRegistry::new(
             presence.as_ref().map(|p| p.address.clone()),
         )));
+        let (validates, leads) = (
+            roles["validate"] == json!(true),
+            roles["lead"] == json!(true),
+        );
+        let consensus = match &presence {
+            Some(p) => Some(Arc::new(Consensus::start(
+                consensus_ops::Config {
+                    dir: dir.clone(),
+                    address: p.address.clone(),
+                    public_key: p.public_key.clone(),
+                    secret_key: secret_key.clone(),
+                    validates,
+                    leads,
+                },
+                ledger.clone(),
+                registry.clone(),
+                node.clone(),
+            )?)),
+            None if validates || leads => {
+                return Err(format!(
+                    "roles.validate and roles.lead need a keystore record at identity_path ({}) to validate and lead as",
+                    identity.display()
+                ))
+            }
+            None => None,
+        };
         let interval = match std::env::var("XMBL_REPAIR_INTERVAL_MS") {
             Ok(v) => v
                 .trim()
@@ -519,6 +545,7 @@ impl Daemon {
             started_at: iso_now(),
             ppid_watch: Arc::new(Mutex::new((0, false))),
             ledger,
+            consensus,
         };
         d.gossip()?;
         d.bootstrap();
@@ -534,6 +561,7 @@ impl Daemon {
         let conflict = self.address_conflict.clone();
         let me_addr = self.presence.as_ref().map(|p| p.address.clone());
         let net = self.node.clone();
+        let consensus = self.consensus.clone();
         std::thread::Builder::new()
             .name("xmbl-gossip-in".into())
             .spawn(move || loop {
@@ -541,7 +569,16 @@ impl Daemon {
                 match futures::executor::block_on(rx.recv()) {
                     Ok(m) if m.topic == TOPIC => {
                         for g in decode(&m.data) {
-                            let Gossip::Presence(mut p) = g else { continue };
+                            let mut p = match g {
+                                Gossip::Presence(p) => p,
+                                g @ (Gossip::RawTx { .. } | Gossip::ValidationReport { .. }) => {
+                                    if let Some(c) = &consensus {
+                                        c.gossip(g);
+                                    }
+                                    continue;
+                                }
+                                _ => continue,
+                            };
                             // The node never hears its own messages back, so its address from anyone is another
                             // node on the same keystore.
                             if me_addr.as_deref() == Some(p.address.as_str()) {
@@ -764,6 +801,10 @@ impl Daemon {
             "roles" => json!({ "ok": true, "roles": self.cfg["roles"] }),
             "detach" => self.detach(),
             op if ledger_ops::OPS.contains(&op) => self.ledger.handle(req),
+            op if consensus_ops::OPS.contains(&op) => match &self.consensus {
+                Some(c) => c.handle(req),
+                None => json!({ "ok": false, "error": "Identity not initialized" }),
+            },
             "signing" => {
                 let mut m = self.signing.as_object().cloned().unwrap_or_default();
                 m.insert("scheme".into(), json!("mayo"));

@@ -325,17 +325,33 @@ fn daemon_refuses_roles_it_does_not_run_and_bad_configs() {
     let cfg = write_config(
         &root,
         "node-v",
-        json!({ "storage": true, "compute": false, "validate": true }),
+        json!({ "storage": true, "compute": false, "contracts": true }),
     );
     let out = run(&cfg, &lock, "start");
     assert!(!out.status.success());
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("roles.validate not run by this daemon"),
+        String::from_utf8_lossy(&out.stderr).contains("roles.contracts not run by this daemon"),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(!lock.exists(), "a refused start released the lock");
     assert!(!root.join("node-v/node.pid").exists());
+
+    // validate and lead need an identity to validate and lead as
+    let cfg = write_config(
+        &root,
+        "node-l",
+        json!({ "storage": false, "compute": false, "validate": true, "lead": true }),
+    );
+    let out = run(&cfg, &lock, "start");
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("roles.validate and roles.lead need a keystore record"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!lock.exists(), "a refused start released the lock");
 
     let bad = root.join("bad.json");
     std::fs::write(&bad, json!({ "identity_path": "", "bogus": 1 }).to_string()).unwrap();
@@ -2285,4 +2301,226 @@ fn daemon_rebuilds_and_appends_the_canonical_set() {
 
 fn run_stop(cfg: &Path, lock: &Path) -> Output {
     run(cfg, lock, "stop")
+}
+
+/// Poll `chain` on `sock` until `done` holds of it, or `secs` pass; the last reading.
+fn chain_until(sock: &Path, secs: u64, done: impl Fn(&Value) -> bool) -> Value {
+    let until = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let ch = ok(sock, json!({ "op": "chain" }));
+        if done(&ch) || Instant::now() > until {
+            return ch;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// The transaction pipeline the coordinator drives: `submit_tx` and `submit_batch` admit node-authored txs
+/// (micromined with this node as `from`, then signed) and a tx that carries its own xid (signed as it is), with the
+/// JS replies and error strings; the validation worker validates them, the lead finalizes and seals them (nine
+/// blocks a face), and `chain` reports the mempool, the validations and the sealed faces. The mempool survives a
+/// restart, and a second node bootstrapped to the first hears its raw txs.
+#[test]
+fn daemon_validates_leads_and_seals_submitted_txs() {
+    let Some(mut js) = js_identity() else { return };
+    let root = scratch("cons");
+    let master = "5a".repeat(32);
+    let roles = json!({ "storage": false, "compute": false, "validate": true, "lead": true, "contracts": false });
+    let mut node = |name: &str, extra: Value| -> (PathBuf, PathBuf, Value) {
+        let id = root.join(format!("keys/{name}/xmbl.json"));
+        let made = js.call(json!({ "op": "ensure_at_path", "path": id, "master": master }));
+        let mut cfg: Value = serde_json::from_str(
+            &std::fs::read_to_string(write_config(&root, name, roles.clone())).unwrap(),
+        )
+        .unwrap();
+        cfg["identity_path"] = json!(id.display().to_string());
+        for (k, v) in extra.as_object().unwrap() {
+            cfg[k] = v.clone();
+        }
+        let p = root.join(format!("{name}.json"));
+        std::fs::write(&p, cfg.to_string()).unwrap();
+        (p, root.join(format!("{name}/node.sock")), made)
+    };
+    let cmd = |cfg: &Path, lock: &str| {
+        let mut c = node_cmd(cfg, &root.join(lock), "start");
+        c.env("HOME", &root)
+            .env("HANDOFF_XMBL_MASTER_KEY", &master)
+            .env("XMBL_MDNS", "0");
+        c
+    };
+    let (cfg_a, sock_a, made_a) = node("agent-a", json!({}));
+    let a = start_cmd(cmd(&cfg_a, "a.lock"), &sock_a);
+    assert_eq!(
+        ok(&sock_a, json!({ "op": "roles" }))["roles"]["lead"],
+        json!(true)
+    );
+
+    // the error replies
+    let r = ask(&sock_a, json!({ "op": "submit_tx", "params": {} })).unwrap();
+    assert_eq!(
+        r,
+        json!({ "ok": false, "error": "submit_tx requires a tx object" })
+    );
+    let r = ask(&sock_a, json!({ "op": "submit_batch", "params": {} })).unwrap();
+    assert_eq!(
+        r,
+        json!({ "ok": false, "error": "submit_batch requires params.txs[]" })
+    );
+    let many: Vec<Value> = (0..501)
+        .map(|i| json!({ "type": "anchor", "n": i }))
+        .collect();
+    let r = ask(
+        &sock_a,
+        json!({ "op": "submit_batch", "params": { "txs": many } }),
+    )
+    .unwrap();
+    assert_eq!(
+        r["error"],
+        json!("submit_batch capped at 500 txs per call (got 501)")
+    );
+    let r = ask(
+        &sock_a,
+        json!({ "op": "submit_tx", "params": { "tx": { "hash": "untyped" } } }),
+    )
+    .unwrap();
+    assert_eq!(
+        r["ok"],
+        json!(false),
+        "an untyped tx cannot be micromined: {r}"
+    );
+
+    // one tx by submit_tx, eight by submit_batch beside a non-object; the ninth fills a face
+    let anchor = |i: usize| {
+        use sha2::Digest;
+        let hash: String = sha2::Sha256::digest(format!("cons-{i}").as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        json!({ "type": "anchor", "event": "task.created", "hash": hash, "ts": i })
+    };
+    let r = ok(
+        &sock_a,
+        json!({ "op": "submit_tx", "params": { "tx": anchor(0) } }),
+    );
+    let first = r["tx_id"].as_str().unwrap().to_string();
+    // a tx that carries its own xid is signed as it is
+    let mined = xmbl_cubic_ledger::tx_validator::micromine_tx(&anchor(1)).unwrap();
+    let mut txs: Vec<Value> = vec![mined, json!(5)];
+    txs.extend((2..9).map(anchor));
+    let r = ask(
+        &sock_a,
+        json!({ "op": "submit_batch", "params": { "txs": txs } }),
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            r["ok"].clone(),
+            r["accepted"].clone(),
+            r["failed"].clone(),
+            r["total"].clone()
+        ),
+        (json!(false), json!(8), json!(1), json!(9)),
+        "{r}"
+    );
+    assert_eq!(
+        r["results"][1],
+        json!({ "ok": false, "tx_id": null, "error": "not a tx object" })
+    );
+    let ids: Vec<String> = r["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x["tx_id"].as_str().map(String::from))
+        .collect();
+    assert_eq!(ids.len(), 8);
+
+    let ch = chain_until(&sock_a, 60, |c| {
+        c["tx_count"].as_u64() >= Some(9)
+            && c["cube_curve"]["validations_completed"].as_u64() >= Some(9)
+    });
+    assert!(
+        ch["cube_curve"]["faces_sealed_since_boot"].as_u64() >= Some(1),
+        "{ch}"
+    );
+    assert!(
+        ch["cube_curve"]["blocks_persisted"].as_u64() >= Some(9),
+        "{ch}"
+    );
+    assert!(ch["tx_count"].as_u64() >= Some(9), "{ch}");
+    assert!(
+        ch["cube_curve"]["validations_completed"].as_u64() >= Some(9),
+        "{ch}"
+    );
+    assert!(ch["mempool"]["final"].as_u64() >= Some(9), "{ch}");
+    let claim: Value = serde_json::from_str(ch["stmt"].as_str().unwrap()).unwrap();
+    assert_eq!(claim["tx_count"], ch["tx_count"]);
+    assert_eq!(
+        claim["faces_sealed"],
+        ch["cube_curve"]["faces_sealed_since_boot"]
+    );
+    assert!(claim["mempool"]["final"].is_u64(), "{claim}");
+    let v = ok(&sock_a, json!({ "op": "validations" }));
+    let seen: Vec<&str> = v["validations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x["tx_id"].as_str())
+        .collect();
+    assert!(seen.contains(&first.as_str()), "{v}");
+    assert_eq!(v["validations"][0]["validator"], made_a["address"]);
+
+    // the mempool is on disk: a restart on the same data restores it
+    let tx_count = ch["tx_count"].clone();
+    assert_eq!(
+        run(&cfg_a, &root.join("a.lock"), "stop").status.code(),
+        Some(0)
+    );
+    assert_eq!(a.exit_code(Duration::from_secs(5)), Some(0));
+    let a = start_cmd(cmd(&cfg_a, "a.lock"), &sock_a);
+    let ch = ok(&sock_a, json!({ "op": "chain" }));
+    assert_eq!(ch["tx_count"], tx_count, "{ch}");
+    assert!(
+        ch["cube_curve"]["blocks_persisted"].as_u64() >= Some(9),
+        "{ch}"
+    );
+
+    // a second node bootstrapped to the first hears the raw txs it submits
+    let addr_a = ok(&sock_a, json!({ "op": "addrs" }))["addrs"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (cfg_b, sock_b, _) = node("agent-b", json!({ "bootstrap_peers": [addr_a] }));
+    let b = start_cmd(cmd(&cfg_b, "b.lock"), &sock_b);
+    let st_a = ok(&sock_a, json!({ "op": "status" }));
+    let until = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < until
+        && !ok(&sock_b, json!({ "op": "peers" }))["peers"]
+            .as_array()
+            .unwrap()
+            .contains(&st_a["peer_id"])
+    {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // floodsub needs the subscription exchanged before the publish
+    std::thread::sleep(Duration::from_secs(2));
+    let before = ok(&sock_a, json!({ "op": "chain" }))["mempool"]["raw"].clone();
+    let mut heard = false;
+    for i in 0..5 {
+        let r = ok(
+            &sock_b,
+            json!({ "op": "submit_tx", "params": { "tx": anchor(100 + i) } }),
+        );
+        assert!(r["tx_id"].is_string(), "{r}");
+        let ch = chain_until(&sock_a, 6, |c| c["tx_count"].as_u64() > tx_count.as_u64());
+        if ch["tx_count"].as_u64() > tx_count.as_u64() {
+            heard = true;
+            break;
+        }
+    }
+    assert!(heard, "a heard none of b's raw txs (raw before: {before})");
+    for (cfg, lock, n) in [(&cfg_b, "b.lock", b), (&cfg_a, "a.lock", a)] {
+        assert_eq!(run(cfg, &root.join(lock), "stop").status.code(), Some(0));
+        assert_eq!(n.exit_code(Duration::from_secs(5)), Some(0));
+    }
+    let _ = std::fs::remove_dir_all(&root);
 }
