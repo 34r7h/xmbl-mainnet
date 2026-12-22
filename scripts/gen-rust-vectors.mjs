@@ -2790,7 +2790,40 @@ if (!CHECK && (SNP || !existsSync(snpFile))) {
     await run({ op: 'deploy', as: 'n', wasm: W(ZK), slots: [], opts: {} });
     await run({ op: 'call', id: 'n', fn: 'go', args: [0, 32], opts: zk() });
   });
-  put('xmbl-storage-compute', 'xcl', { maxMemory: MAX_MEMORY, maxTime: MAX_TIME, zkShipped, scripts });
+  // AIR host: `go(p)` returns env.xmbl_air_verify(p). The data segment holds the fib-32 claim at 0, claim + 1 at 32
+  // and claim + p at 64. The staged proof is the seeded fib-32 proof, referenced as $ref airFib32: the replay
+  // rebuilds it from `airShipped` and checks its hash before substituting it.
+  const zair = await import('../packages/zero-knowledge/src/air.js');
+  const aTrace = []; { let a = 1n, b = 1n; for (let r = 0; r < 32; r++) { aTrace.push([a, b]); const nb = zf.add(a, b); a = b; b = nb; } }
+  const aClaim = aTrace[31][0];
+  const aSt = zair.STATEMENTS['fib-32'];
+  const aProof = withSeededRandom('air-fib32', () => zair.prove(zair.statementCtx('fib-32'), { trace: aTrace, transitions: aSt.transitions, boundary: aSt.boundary(aClaim) }));
+  const aJson = JSON.stringify(aProof, (k, x) => (typeof x === 'bigint' ? { __bigint__: x.toString() } : x));
+  REFS.airFib32 = JSON.parse(aJson);
+  const airShipped = { name: 'fib-32', trace: aTrace.map((r) => r.map(String)), claimed: String(aClaim), seed: 'air-fib32',
+    proofSha256: createHash('sha256').update(aJson).digest('hex'), proofBytes: aJson.length };
+  const AIR_DATA = [aClaim, aClaim + 1n, aClaim + zf.p].flatMap(leWord);
+  const AIR = mod(
+    sect(1, vec([ftype([I32], [I32])])),
+    sect(2, vec([imp('env', 'xmbl_air_verify', 0)])),
+    sect(3, vec([[0]])),
+    sect(5, vec([[0x01, 1, 1]])),
+    sect(7, vec([[...wname('memory'), 0x02, 0], exp('go', 1)])),
+    sect(10, vec([func([], [...G(0), ...CALL(0)])])),
+    sect(11, vec([[0x00, ...C(0), 0x0b, ...uleb(AIR_DATA.length), ...AIR_DATA]])),
+  );
+  const airO = (statement = 'fib-32') => ({ air: { statement, proof: { $ref: 'airFib32' } } });
+  await script('air host', async (run) => {
+    await run({ op: 'deploy', as: 'a', wasm: W(AIR), slots: [], opts: { airHost: true } });
+    for (const p of [0, 32, 64, 65536 - 32, 65536 - 31, -1]) await run({ op: 'call', id: 'a', fn: 'go', args: [p], opts: airO() });
+    for (const st of [['fib-32'], 'hashchain-16', 'nope', '__proto__', 'constructor', 'toString', '', null, 0]) await run({ op: 'call', id: 'a', fn: 'go', args: [0], opts: airO(st) });
+    await run({ op: 'call', id: 'a', fn: 'go', args: [0], opts: { air: { statement: 'fib-32' } } });
+    await run({ op: 'call', id: 'a', fn: 'go', args: [0], opts: { air: { statement: 'fib-32', proof: 1 } } });
+    for (const x of [undefined, null, 0, '', 'x']) await run({ op: 'call', id: 'a', fn: 'go', args: [0], opts: x === undefined ? {} : { air: x } });
+    await run({ op: 'deploy', as: 'n', wasm: W(AIR), slots: [], opts: {} });
+    await run({ op: 'call', id: 'n', fn: 'go', args: [0], opts: airO() });
+  });
+  put('xmbl-storage-compute', 'xcl', { maxMemory: MAX_MEMORY, maxTime: MAX_TIME, zkShipped, airShipped, scripts });
 }
 
 // ── storage-compute: zero-knowledge (FRI + xzk), seeded blinds so the proofs are reproducible ──

@@ -38,6 +38,8 @@ pub(crate) struct Stage {
     pub he: Value,
     /// `ctx.data.zk`: the staged `{ opts?, proof, publicPoints }` the zk host verifies against.
     pub zk: Value,
+    /// `ctx.data.air`: the staged `{ statement, proof }` the AIR host verifies a claimed value against.
+    pub air: Value,
 }
 
 /// Which host ABIs this frame composes (`parts` and `inits` in `_runFrame`).
@@ -100,6 +102,7 @@ enum HostFn {
     Mayo,
     HeAdd,
     ZkVerify,
+    AirVerify,
 }
 
 struct HostState {
@@ -114,6 +117,20 @@ struct HostState {
     he: Option<(i32, BigInt)>,
     /// The zk binding, fixed when it is made (the JS init reads `ctx.data.zk` once).
     zk: Option<ZkBind>,
+    /// The AIR binding `(statement name, proof)`, fixed when it is made (the JS init reads `ctx.data.air` once);
+    /// `None` inside when either staged field is falsy, so every verify answers 0.
+    air: Option<Option<(String, Value)>>,
+}
+
+/// The AIR init's reading of `ctx.data.air`: `staged.statement || null` and `staged.proof || null`. The statement
+/// is looked up as `STATEMENTS[statement]`, so it keys by its string form.
+fn air_binding(staged: &Value) -> Option<(String, Value)> {
+    use crate::zk::{js_str, prop, truthy};
+    let st = Some(staged).filter(|v| truthy(Some(v)));
+    let field = |k| prop(st, k).filter(|v| truthy(Some(v)));
+    let statement = field("statement")?;
+    let proof = field("proof")?.clone();
+    Some((js_str(Some(statement)), proof))
 }
 
 /// The zk init's reading of `ctx.data.zk`: the verifier's parameters are the module defaults (`setup({})`), and a
@@ -646,6 +663,20 @@ fn host_call(caller: &mut Caller<'_, HostState>, f: HostFn, a: &[JsVal]) -> Resu
             let ok = crate::zk::xzk::verify(ctx, proof, pts, &x, &y);
             Ok(Num(if ok { 1.0 } else { 0.0 }))
         }
+        HostFn::AirVerify => {
+            let Some(Some((name, proof))) = caller.data().air.as_ref() else {
+                return Ok(Num(0.0));
+            };
+            let p = i32_of(a, 0)?;
+            let Some(m) = mem else { return Ok(Num(0.0)) };
+            let v = m.data(&*caller);
+            if p < 0 || p as usize + WORD > v.len() {
+                return Ok(Num(0.0));
+            }
+            let x = word_at(v, p as usize);
+            let ok = crate::zk::air::verify_statement(name, proof, &x);
+            Ok(Num(if ok { 1.0 } else { 0.0 }))
+        }
     }
 }
 
@@ -694,6 +725,9 @@ fn host_table(abis: &Abis) -> HashMap<&'static str, HostFn> {
     }
     if abis.zk {
         t.insert("env.xmbl_zk_verify", HostFn::ZkVerify);
+    }
+    if abis.air {
+        t.insert("env.xmbl_air_verify", HostFn::AirVerify);
     }
     t
 }
@@ -746,11 +780,10 @@ fn put_word(v: &mut [u8], p: usize, t: &BigInt) {
 
 /// The capability hosts a Rust node does not carry. A JS node binds these only when the guest declares the import,
 /// so a contract that sets the flag but never imports the function runs here too.
-const NOT_CARRIED: [(&str, &str); 4] = [
+const NOT_CARRIED: [(&str, &str); 3] = [
     ("env.xmbl_fhe_add", "fhe"),
     ("env.xmbl_fhe_mul", "fhe"),
     ("env.xmbl_fhe_digest", "fhe"),
-    ("env.xmbl_air_verify", "air"),
 ];
 
 fn kind_name(t: &ExternType) -> &'static str {
@@ -800,11 +833,7 @@ pub(crate) fn execute(
         .map(|i| format!("{}.{}", i.module(), i.name()))
         .collect();
     for (name, host) in NOT_CARRIED {
-        let flagged = match host {
-            "fhe" => abis.fhe,
-            _ => abis.air,
-        };
-        if flagged && declared.iter().any(|d| d == name) {
+        if abis.fhe && declared.iter().any(|d| d == name) {
             return Err(format!(
                 "{name} needs the {host} host, which the Rust node does not carry — a {host}Host contract that imports it runs only on a JS node"
             ));
@@ -817,6 +846,8 @@ pub(crate) fn execute(
     };
     let zk = (abis.zk && declared.iter().any(|d| d == "env.xmbl_zk_verify"))
         .then(|| zk_binding(&stage.zk));
+    let air = (abis.air && declared.iter().any(|d| d == "env.xmbl_air_verify"))
+        .then(|| air_binding(&stage.air));
     let table = host_table(&abis);
     let mut linker = <Linker<HostState>>::new(engine);
     for (i, imp) in module.imports().enumerate() {
@@ -867,6 +898,7 @@ pub(crate) fn execute(
             .build(),
         he,
         zk,
+        air,
     };
     let mut store = Store::new(engine, state);
     store.limiter(|s| &mut s.limits);
@@ -1014,6 +1046,7 @@ pub fn run_job(
             .build(),
         he: None,
         zk: None,
+        air: None,
     };
     let mut store = Store::new(&engine, state);
     store.limiter(|s| &mut s.limits);

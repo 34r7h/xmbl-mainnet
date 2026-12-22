@@ -34,6 +34,143 @@
   "seed": "vec-default",
   "proofSha256": "9a3f6aee0baf7579626ef3695cef74bee8940bed08f1175d2e80c991fd3d5549"
  },
+ "airShipped": {
+  "name": "fib-32",
+  "trace": [
+   [
+    "1",
+    "1"
+   ],
+   [
+    "1",
+    "2"
+   ],
+   [
+    "2",
+    "3"
+   ],
+   [
+    "3",
+    "5"
+   ],
+   [
+    "5",
+    "8"
+   ],
+   [
+    "8",
+    "13"
+   ],
+   [
+    "13",
+    "21"
+   ],
+   [
+    "21",
+    "34"
+   ],
+   [
+    "34",
+    "55"
+   ],
+   [
+    "55",
+    "89"
+   ],
+   [
+    "89",
+    "144"
+   ],
+   [
+    "144",
+    "233"
+   ],
+   [
+    "233",
+    "377"
+   ],
+   [
+    "377",
+    "610"
+   ],
+   [
+    "610",
+    "987"
+   ],
+   [
+    "987",
+    "1597"
+   ],
+   [
+    "1597",
+    "2584"
+   ],
+   [
+    "2584",
+    "4181"
+   ],
+   [
+    "4181",
+    "6765"
+   ],
+   [
+    "6765",
+    "10946"
+   ],
+   [
+    "10946",
+    "17711"
+   ],
+   [
+    "17711",
+    "28657"
+   ],
+   [
+    "28657",
+    "46368"
+   ],
+   [
+    "46368",
+    "75025"
+   ],
+   [
+    "75025",
+    "121393"
+   ],
+   [
+    "121393",
+    "196418"
+   ],
+   [
+    "196418",
+    "317811"
+   ],
+   [
+    "317811",
+    "514229"
+   ],
+   [
+    "514229",
+    "832040"
+   ],
+   [
+    "832040",
+    "1346269"
+   ],
+   [
+    "1346269",
+    "2178309"
+   ],
+   [
+    "2178309",
+    "3524578"
+   ]
+  ],
+  "claimed": "2178309",
+  "seed": "air-fib32",
+  "proofSha256": "0acb1f677262bf16864a0147502123739a8cd45c142d24f6a158f8d31ecf75d7",
+  "proofBytes": 1859640
+ },
  "scripts": [
   {
    "name": "slot abi",
@@ -5698,6 +5835,613 @@
      },
      "expect": {
       "error": "denied import: env.xmbl_zk_verify",
+      "root": "0000000000000000000000000000000000000000000000000000000000000000"
+     }
+    }
+   ]
+  },
+  {
+   "name": "air host",
+   "ops": [
+    {
+     "op": "deploy",
+     "wasm": "0061736d0100000001060160017f017f02170103656e760f786d626c5f6169725f766572696679000003020100050401010101070f02066d656d6f7279020002676f00010a08010600200010000b0b66010041000b60053d210000000000000000000000000000000000000000000000000000000000063d210000000000000000000000000000000000000000000000000000000000063d217800000000000000000000000000000000000000000000000000000000",
+     "slots": [],
+     "opts": {
+      "airHost": true
+     },
+     "expect": {
+      "id": "xc1_a4dd31115d405e9c1d2efd1c5214fbbf595c9894b5a2b33f1b813f4da61927f6",
+      "coordinates": {
+       "cubeAddress": "cube-51366dc6",
+       "coordinates": [
+        {
+         "x": -1,
+         "y": -1,
+         "z": 0
+        },
+        {
+         "x": -1,
+         "y": 0,
+         "z": 1
+        },
+        {
+         "x": 0,
+         "y": 0,
+         "z": 1
+        }
+       ]
+      },
+      "root": "0000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    {
+     "op": "call",
+     "id": "xc1_a4dd31115d405e9c1d2efd1c5214fbbf595c9894b5a2b33f1b813f4da61927f6",
+     "fn": "go",
+     "args": [
+      0
+     ],
+     "opts": {
+      "air": {
+       "statement": "fib-32",
+       "proof": {
+        "$ref": "airFib32"
+       }
+      }
+     },
+     "expect": {
+      "ok": true,
+      "result": 1,
+      "writes": [],
+      "allWrites": [],
+      "frames": 1,
+      "utxo": null,
+      "root": "0000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    {
+     "op": "call",
+     "id": "xc1_a4dd31115d405e9c1d2efd1c5214fbbf595c9894b5a2b33f1b813f4da61927f6",
+     "fn": "go",
+     "args": [
+      32
+     ],
+     "opts": {
+      "air": {
+       "statement": "fib-32",
+       "proof": {
+        "$ref": "airFib32"
+       }
+      }
+     },
+     "expect": {
+      "ok": true,
+      "result": 0,
+      "writes": [],
+      "allWrites": [],
+      "frames": 1,
+      "utxo": null,
+      "root": "0000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    {
+     "op": "call",
+     "id": "xc1_a4dd31115d405e9c1d2efd1c5214fbbf595c9894b5a2b33f1b813f4da61927f6",
+     "fn": "go",
+     "args": [
+      64
+     ],
+     "opts": {
+      "air": {
+       "statement": "fib-32",
+       "proof": {
+        "$ref": "airFib32"
+       }
+      }
+     },
+     "expect": {
+      "ok": true,
+      "result": 0,
+      "writes": [],
+      "allWrites": [],
+      "frames": 1,
+      "utxo": null,
+      "root": "0000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    {
+     "op": "call",
+     "id": "xc1_a4dd31115d405e9c1d2efd1c5214fbbf595c9894b5a2b33f1b813f4da61927f6",
+     "fn": "go",
+     "args": [
+      65504
+     ],
+     "opts": {
+      "air": {
+       "statement": "fib-32",
+       "proof": {
+        "$ref": "airFib32"
+       }
+      }
+     },
+     "expect": {
+      "ok": true,
+      "result": 0,
+      "writes": [],
+      "allWrites": [],
+      "frames": 1,
+      "utxo": null,
+      "root": "0000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    {
+     "op": "call",
+     "id": "xc1_a4dd31115d405e9c1d2efd1c5214fbbf595c9894b5a2b33f1b813f4da61927f6",
+     "fn": "go",
+     "args": [
+      65505
+     ],
+     "opts": {
+      "air": {
+       "statement": "fib-32",
+       "proof": {
+        "$ref": "airFib32"
+       }
+      }
+     },
+     "expect": {
+      "ok": true,
+      "result": 0,
+      "writes": [],
+      "allWrites": [],
+      "frames": 1,
+      "utxo": null,
+      "root": "0000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    {
+     "op": "call",
+     "id": "xc1_a4dd31115d405e9c1d2efd1c5214fbbf595c9894b5a2b33f1b813f4da61927f6",
+     "fn": "go",
+     "args": [
+      -1
+     ],
+     "opts": {
+      "air": {
+       "statement": "fib-32",
+       "proof": {
+        "$ref": "airFib32"
+       }
+      }
+     },
+     "expect": {
+      "ok": true,
+      "result": 0,
+      "writes": [],
+      "allWrites": [],
+      "frames": 1,
+      "utxo": null,
+      "root": "0000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    {
+     "op": "call",
+     "id": "xc1_a4dd31115d405e9c1d2efd1c5214fbbf595c9894b5a2b33f1b813f4da61927f6",
+     "fn": "go",
+     "args": [
+      0
+     ],
+     "opts": {
+      "air": {
+       "statement": [
+        "fib-32"
+       ],
+       "proof": {
+        "$ref": "airFib32"
+       }
+      }
+     },
+     "expect": {
+      "ok": true,
+      "result": 1,
+      "writes": [],
+      "allWrites": [],
+      "frames": 1,
+      "utxo": null,
+      "root": "0000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    {
+     "op": "call",
+     "id": "xc1_a4dd31115d405e9c1d2efd1c5214fbbf595c9894b5a2b33f1b813f4da61927f6",
+     "fn": "go",
+     "args": [
+      0
+     ],
+     "opts": {
+      "air": {
+       "statement": "hashchain-16",
+       "proof": {
+        "$ref": "airFib32"
+       }
+      }
+     },
+     "expect": {
+      "ok": true,
+      "result": 0,
+      "writes": [],
+      "allWrites": [],
+      "frames": 1,
+      "utxo": null,
+      "root": "0000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    {
+     "op": "call",
+     "id": "xc1_a4dd31115d405e9c1d2efd1c5214fbbf595c9894b5a2b33f1b813f4da61927f6",
+     "fn": "go",
+     "args": [
+      0
+     ],
+     "opts": {
+      "air": {
+       "statement": "nope",
+       "proof": {
+        "$ref": "airFib32"
+       }
+      }
+     },
+     "expect": {
+      "ok": true,
+      "result": 0,
+      "writes": [],
+      "allWrites": [],
+      "frames": 1,
+      "utxo": null,
+      "root": "0000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    {
+     "op": "call",
+     "id": "xc1_a4dd31115d405e9c1d2efd1c5214fbbf595c9894b5a2b33f1b813f4da61927f6",
+     "fn": "go",
+     "args": [
+      0
+     ],
+     "opts": {
+      "air": {
+       "statement": "__proto__",
+       "proof": {
+        "$ref": "airFib32"
+       }
+      }
+     },
+     "expect": {
+      "ok": true,
+      "result": 0,
+      "writes": [],
+      "allWrites": [],
+      "frames": 1,
+      "utxo": null,
+      "root": "0000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    {
+     "op": "call",
+     "id": "xc1_a4dd31115d405e9c1d2efd1c5214fbbf595c9894b5a2b33f1b813f4da61927f6",
+     "fn": "go",
+     "args": [
+      0
+     ],
+     "opts": {
+      "air": {
+       "statement": "constructor",
+       "proof": {
+        "$ref": "airFib32"
+       }
+      }
+     },
+     "expect": {
+      "ok": true,
+      "result": 0,
+      "writes": [],
+      "allWrites": [],
+      "frames": 1,
+      "utxo": null,
+      "root": "0000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    {
+     "op": "call",
+     "id": "xc1_a4dd31115d405e9c1d2efd1c5214fbbf595c9894b5a2b33f1b813f4da61927f6",
+     "fn": "go",
+     "args": [
+      0
+     ],
+     "opts": {
+      "air": {
+       "statement": "toString",
+       "proof": {
+        "$ref": "airFib32"
+       }
+      }
+     },
+     "expect": {
+      "ok": true,
+      "result": 0,
+      "writes": [],
+      "allWrites": [],
+      "frames": 1,
+      "utxo": null,
+      "root": "0000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    {
+     "op": "call",
+     "id": "xc1_a4dd31115d405e9c1d2efd1c5214fbbf595c9894b5a2b33f1b813f4da61927f6",
+     "fn": "go",
+     "args": [
+      0
+     ],
+     "opts": {
+      "air": {
+       "statement": "",
+       "proof": {
+        "$ref": "airFib32"
+       }
+      }
+     },
+     "expect": {
+      "ok": true,
+      "result": 0,
+      "writes": [],
+      "allWrites": [],
+      "frames": 1,
+      "utxo": null,
+      "root": "0000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    {
+     "op": "call",
+     "id": "xc1_a4dd31115d405e9c1d2efd1c5214fbbf595c9894b5a2b33f1b813f4da61927f6",
+     "fn": "go",
+     "args": [
+      0
+     ],
+     "opts": {
+      "air": {
+       "statement": null,
+       "proof": {
+        "$ref": "airFib32"
+       }
+      }
+     },
+     "expect": {
+      "ok": true,
+      "result": 0,
+      "writes": [],
+      "allWrites": [],
+      "frames": 1,
+      "utxo": null,
+      "root": "0000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    {
+     "op": "call",
+     "id": "xc1_a4dd31115d405e9c1d2efd1c5214fbbf595c9894b5a2b33f1b813f4da61927f6",
+     "fn": "go",
+     "args": [
+      0
+     ],
+     "opts": {
+      "air": {
+       "statement": 0,
+       "proof": {
+        "$ref": "airFib32"
+       }
+      }
+     },
+     "expect": {
+      "ok": true,
+      "result": 0,
+      "writes": [],
+      "allWrites": [],
+      "frames": 1,
+      "utxo": null,
+      "root": "0000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    {
+     "op": "call",
+     "id": "xc1_a4dd31115d405e9c1d2efd1c5214fbbf595c9894b5a2b33f1b813f4da61927f6",
+     "fn": "go",
+     "args": [
+      0
+     ],
+     "opts": {
+      "air": {
+       "statement": "fib-32"
+      }
+     },
+     "expect": {
+      "ok": true,
+      "result": 0,
+      "writes": [],
+      "allWrites": [],
+      "frames": 1,
+      "utxo": null,
+      "root": "0000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    {
+     "op": "call",
+     "id": "xc1_a4dd31115d405e9c1d2efd1c5214fbbf595c9894b5a2b33f1b813f4da61927f6",
+     "fn": "go",
+     "args": [
+      0
+     ],
+     "opts": {
+      "air": {
+       "statement": "fib-32",
+       "proof": 1
+      }
+     },
+     "expect": {
+      "ok": true,
+      "result": 0,
+      "writes": [],
+      "allWrites": [],
+      "frames": 1,
+      "utxo": null,
+      "root": "0000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    {
+     "op": "call",
+     "id": "xc1_a4dd31115d405e9c1d2efd1c5214fbbf595c9894b5a2b33f1b813f4da61927f6",
+     "fn": "go",
+     "args": [
+      0
+     ],
+     "opts": {},
+     "expect": {
+      "ok": true,
+      "result": 0,
+      "writes": [],
+      "allWrites": [],
+      "frames": 1,
+      "utxo": null,
+      "root": "0000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    {
+     "op": "call",
+     "id": "xc1_a4dd31115d405e9c1d2efd1c5214fbbf595c9894b5a2b33f1b813f4da61927f6",
+     "fn": "go",
+     "args": [
+      0
+     ],
+     "opts": {
+      "air": null
+     },
+     "expect": {
+      "ok": true,
+      "result": 0,
+      "writes": [],
+      "allWrites": [],
+      "frames": 1,
+      "utxo": null,
+      "root": "0000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    {
+     "op": "call",
+     "id": "xc1_a4dd31115d405e9c1d2efd1c5214fbbf595c9894b5a2b33f1b813f4da61927f6",
+     "fn": "go",
+     "args": [
+      0
+     ],
+     "opts": {
+      "air": 0
+     },
+     "expect": {
+      "ok": true,
+      "result": 0,
+      "writes": [],
+      "allWrites": [],
+      "frames": 1,
+      "utxo": null,
+      "root": "0000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    {
+     "op": "call",
+     "id": "xc1_a4dd31115d405e9c1d2efd1c5214fbbf595c9894b5a2b33f1b813f4da61927f6",
+     "fn": "go",
+     "args": [
+      0
+     ],
+     "opts": {
+      "air": ""
+     },
+     "expect": {
+      "ok": true,
+      "result": 0,
+      "writes": [],
+      "allWrites": [],
+      "frames": 1,
+      "utxo": null,
+      "root": "0000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    {
+     "op": "call",
+     "id": "xc1_a4dd31115d405e9c1d2efd1c5214fbbf595c9894b5a2b33f1b813f4da61927f6",
+     "fn": "go",
+     "args": [
+      0
+     ],
+     "opts": {
+      "air": "x"
+     },
+     "expect": {
+      "ok": true,
+      "result": 0,
+      "writes": [],
+      "allWrites": [],
+      "frames": 1,
+      "utxo": null,
+      "root": "0000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    {
+     "op": "deploy",
+     "wasm": "0061736d0100000001060160017f017f02170103656e760f786d626c5f6169725f766572696679000003020100050401010101070f02066d656d6f7279020002676f00010a08010600200010000b0b66010041000b60053d210000000000000000000000000000000000000000000000000000000000063d210000000000000000000000000000000000000000000000000000000000063d217800000000000000000000000000000000000000000000000000000000",
+     "slots": [],
+     "opts": {},
+     "expect": {
+      "id": "xc1_a4dd31115d405e9c1d2efd1c5214fbbf595c9894b5a2b33f1b813f4da61927f6",
+      "coordinates": {
+       "cubeAddress": "cube-51366dc6",
+       "coordinates": [
+        {
+         "x": -1,
+         "y": -1,
+         "z": 0
+        },
+        {
+         "x": -1,
+         "y": 0,
+         "z": 1
+        },
+        {
+         "x": 0,
+         "y": 0,
+         "z": 1
+        }
+       ]
+      },
+      "root": "0000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    {
+     "op": "call",
+     "id": "xc1_a4dd31115d405e9c1d2efd1c5214fbbf595c9894b5a2b33f1b813f4da61927f6",
+     "fn": "go",
+     "args": [
+      0
+     ],
+     "opts": {
+      "air": {
+       "statement": "fib-32",
+       "proof": {
+        "$ref": "airFib32"
+       }
+      }
+     },
+     "expect": {
+      "error": "denied import: env.xmbl_air_verify",
       "root": "0000000000000000000000000000000000000000000000000000000000000000"
      }
     }

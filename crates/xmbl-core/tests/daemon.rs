@@ -2783,13 +2783,18 @@ fn daemon_runs_contracts() {
         assert_eq!(caps[k], json!(true), "{k}");
     }
     assert_eq!(caps["hosts"]["crypto"], json!("lng"));
-    for h in ["zk", "he", "fhe", "air"] {
+    for h in ["zk", "he", "air"] {
         assert_eq!(
             caps["hosts"][h],
-            json!(false),
-            "{h}: not carried by the Rust node"
+            json!("wasm"),
+            "{h}: carried as on a JS node"
         );
     }
+    assert_eq!(
+        caps["hosts"]["fhe"],
+        json!(false),
+        "fhe: not carried by the Rust node"
+    );
     assert_eq!(caps["wasm_max_bytes"], json!(262144));
 
     // raw wasm: the same bytes place at the same content-addressed id

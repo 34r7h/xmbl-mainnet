@@ -7,7 +7,7 @@
 //! state until the cascade finished and the UTXO value it moved is conserved. Then spend markers, created UTXOs and
 //! state writes are applied in the JS order, as one batch.
 //!
-//! Not carried: the `fhe` and `air` capability hosts (a call whose module imports one of those functions
+//! Not carried: the `fhe` capability host (a call whose module imports one of its functions
 //! with the host enabled is refused with a message naming it), and the delegation authorizer, so a `gated`
 //! contract's calls fail closed exactly as a JS node with no authorizer configured fails them.
 pub mod js;
@@ -208,6 +208,8 @@ pub struct CallOpts {
     pub he: Value,
     /// The staged zk proof `{ opts?, proof, publicPoints }` (`opts.zk`), BigInts tagged.
     pub zk: Value,
+    /// The staged AIR proof `{ statement, proof }` (`opts.air`).
+    pub air: Value,
     /// A delegation presentation (`opts.auth`): a Rust node has no authorizer, so a gated call fails closed.
     pub auth: Option<Value>,
     pub fee: BigInt,
@@ -683,6 +685,9 @@ impl ContractHost {
         }
         if c.opts.zk_host && crate::js::truthy(Some(&opts.zk)) {
             stage.zk = opts.zk.clone();
+        }
+        if c.opts.air_host && crate::js::truthy(Some(&opts.air)) {
+            stage.air = opts.air.clone();
         }
         let abis = Abis {
             byte_state: c.opts.byte_state,

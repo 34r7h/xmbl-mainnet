@@ -34,7 +34,7 @@ not the test.
 | (Rust only) host disk and KVM in capacity | `host_memory::disk_bytes`, `kvm_usable`, `HostProbe::disk`/`kvm`, `Capacity` `diskFreeBytes`/`diskTotalBytes`/`kvm` | unit test against statvfs of the temp dir; `xmbl-core/tests/daemon.rs`: `compute_capacity` and a peer's `cap` reply carry the data dir's disk total and whether `/dev/kvm` opens; the JS vectors are unchanged (a scripted host says neither, so neither is reported) |
 | storage-compute `StorageNode` (writer refs, capacity, listing, writer allowlist, breaker) | `shard_index::ShardIndex`, `shard_index::PeerBreaker` | 6 scenarios driving a JS `StorageNode`: every id, ref count, delete, page and `next`, `used` and shard count after each step; breaker marks, expiry, order and the `PeerDownError` text (ISO time incl. year 10000) |
 | lng `compile` (lexer, parser, determinism gate, WASM/XCL backend) | `xmbl_storage_compute::lng` | `tests/lng.rs`: every JS-emitted module byte-identical (same content-addressed contract id), every compile error |
-| contracts XCL host (`runtime.js`: deploy, call, frames, staged writes, host ABIs) | `xmbl_storage_compute::xcl` (feature `contracts`, wasmi) | `tests/xcl.rs`: JS-emitted call vectors — results, write sets, frames, reverts, refusals, byte-state keys; zk / he / fhe / air refused |
+| contracts XCL host (`runtime.js`: deploy, call, frames, staged writes, host ABIs) | `xmbl_storage_compute::xcl` (feature `contracts`, wasmi) | `tests/xcl.rs`: JS-emitted call vectors — results, write sets, frames, reverts, refusals, byte-state keys; zk / he / air hosts against JS verdicts; fhe refused |
 | core `core-config` (`toCoreConfig`) | `xmbl_core::node_config::to_core_config` | every valid node config × 5 data dirs (path joins normalised like `path.posix.join`) |
 | storage-compute `storage-net` wire (`/xmbl/shard/1.0.0`) | `xmbl_storage_compute::net::{serve_shards, ShardClient}` (feature `net`) | `tests/interop.rs`: Rust pushes, lists, fetches, probes, unrefs on a JS `StorageNode` and JS does the same on Rust; shard counts on both sides after each step; refusal codes |
 | storage-compute `compute` wire (`/xmbl/compute/1.0.0`) | `net::{serve_compute, ComputeClient}` (feature `net`) | `tests/interop.rs`: capacity, lease, renew, findCapacity, release both ways; JS and Rust lease counts; `NO_LEASE` and over-lease refusals |
@@ -75,7 +75,7 @@ attestation decision until the chain check is ported.
 - **storage-compute**: the suites `availability`, `compute`, `durability`, `microbox-e2e`, `sharding`, `storage-net`
   are not replayed as such; their wire protocols, placement and repair are covered by `tests/interop.rs` against a
   live JS peer (above). Not ported: StorageNode's LevelDB format (a Rust node uses its own `xsc-shards` directory)
-  and the zk / he / fhe / air contract host ABIs (the XCL host itself is ported, `xmbl_storage_compute::xcl`).
+  and the fhe contract host ABI (the XCL host itself is ported, `xmbl_storage_compute::xcl`).
 - **core**: `boot-gate`, `canon-append`, `canon-cursor-restart`, `canonical-self-feed`, `chain-during-write`,
   `contract-ops`, `contract-settlement`, `control-socket-lines`, `control-socket-ops`, `evict-op`,
   `ledger-capabilities`, `ledger-op-lock`, `lifecycle-log`, `ota-preflight`, `ota-restart`, `processing-role`,
@@ -109,7 +109,8 @@ attestation decision until the chain check is ported.
   `net`, and the relay election as `xmbl_core::daemon::relay_server`), `@libp2p/crypto` keys (`peer-identity`), `@multiformats/multiaddr` (`own-logic`, `join-warn-throttle`
   via `discovery.js`).
 - **zero-knowledge** (2): `air` and `xzk` test the AIR/FRI prover (`air.js` 354 + `fri.js` 306 + `xzk.js` 120 lines,
-  `node:crypto` only). Portable, not yet ported; proofs draw `randomBytes`, so vectors need a seeded source first.
+  `node:crypto` only). Ported as `xmbl_storage_compute::zk` (`fri`, `xzk`, `air`): `tests/zk.rs` and `tests/air.rs`
+  replay JS proofs built from a seeded `randomBytes`, byte for byte, with every tamper verdict.
 - **contracts** (5), **cli** (12), **desktop-app** (3), **browser-extension** (2), **simulator** (2):
   toolchains and shells, not protocol crates; they stay JS. **lng**'s compiler IS ported
   (`xmbl_storage_compute::lng`, byte-identical modules, `tests/lng.rs`).
@@ -183,7 +184,7 @@ every row below is done. Each row is an op or role those callers depend on, the 
 | 19 | `status` pid (handoff-lib `xmblNodeRunningFrom`) | pid | done |
 | 20 | `apply_backfill` (broker xop) | state_root_before, started, applied | done |
 | 21 | `state_tree {key}` (broker xop) | mode, key path | done |
-| 22 | `contracts` (broker xop, the inventory whose ok is the gate) | ok | done (the JS capabilities; hosts zk, he, fhe and air are `false`: the JS node says `wasm`, the Rust node does not carry them) |
+| 22 | `contracts` (broker xop, the inventory whose ok is the gate) | ok | done (the JS capabilities; hosts zk, he and air are `wasm` as on the JS node; fhe is `false`: the Rust node does not carry it yet) |
 | 23 | `contract_deploy` (broker xop) | receipt | done (LNG source or wasm, the 262144-byte cap, every JS refusal) |
 | 24 | `contract_call` (broker xop) | result, write_set, state_root_before/after | done (30 s deadline, revert leaves the root, receipt anchored) |
 | 25 | `settlement_chains` (broker xop) | chains | done (no role; the JS reply, chains in `@xmbl/identity` order) |
@@ -201,8 +202,7 @@ joined by `|`); `earnings` (paper rates validate 1, storage 1, compute 1, lead 5
 probes); `publish` (no subscribed peer is `ok`, as floodsub); `subscribe` (a stream of `message` lines; closing it
 drops the listener, not the topic, as JS); `compute_job` and the `compute:job_request` / `compute:job_response`
 topics (`ComputeNode.runJob`: wasm on the XCL engine, metered to `resource_caps.compute_cpu_ms` and
-`compute_mem_mb`, no imports, a killed job billed, the market price). Not on the Rust node: zk commitments (`zk`
-reports `enabled: false`) and the zk / he / fhe / air contract host ABIs. The `modules` relay row is live when the
+`compute_mem_mb`, no imports, a killed job billed, the market price). Not on the Rust node: the fhe contract host ABI. The `modules` relay row is live when the
 node runs the circuit-relay server (row 27), as JS reads `xn.relayServer`. Pubsub with a JS node is gossipsub with floodsub support (`xmbl-networking`):
 `daemon_pubsub_and_compute_jobs_with_a_js_node` has a JS XNNode hear the daemon's `publish`, the daemon's `subscribe`
 hear JS, and a JS `compute:job_request` answered on `compute:job_response`. The validation retry sweep matches JS by

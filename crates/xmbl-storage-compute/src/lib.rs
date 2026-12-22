@@ -27,7 +27,7 @@
 //! writes, revert and the byteState / wordAbi / compose / crypto / utxo host ABIs, against JS-emitted vectors.
 //!
 //! NOT ported: StorageNode's LevelDB format (a Rust node keeps its own directory and does not read a JS node's
-//! store) and the zk / he / fhe / air contract host ABIs (a contract that imports them is refused at deploy).
+//! store) and the fhe contract host ABI (a contract that imports it with the host enabled is refused at call).
 use sha2::{Digest, Sha256};
 
 pub mod cdc;
