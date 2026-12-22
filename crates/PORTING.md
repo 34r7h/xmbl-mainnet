@@ -96,8 +96,10 @@ attestation decision until the chain check is ported.
 - **identity**: `bfv` (its key-free half — add, the lifted multiply, relinearization, serialization — is ported as
   `xmbl_identity::bfv` and checked through the fhe contract host vectors in `xmbl-storage-compute/tests/xcl.rs`;
   key generation, encryption and decryption are not), `cubic-crypto`, `delegation`, `durable-nonce-registry`, `fhew`, `mayo-cache`, `seal`,
-  `settlement`, `signtx-invariant` — FHE, delegation and settlement code with no Rust implementation yet; keystore
-  creation (Rust only reads a record, and never mints a master key). Transactions whose JSON text holds a lone
+  `settlement`, `signtx-invariant` — FHE, delegation and settlement code with no Rust implementation yet. Keystore
+  creation is ported (`keystore::ensure_identity_at_path`, `ensure_master_key`: the node mints a missing record at
+  boot, as the JS node's `ensureIdentityAtPath`; `daemon_mints_its_identity_as_the_js_keystore_would` has the JS
+  keystore open and sign with it). Transactions whose JSON text holds a lone
   surrogate escape or a number beyond a double are signed by JS and refused by Rust (`jsjson` docs).
 - **consensus** (`byzantine-matrix`'s own matrix): `gossip-batch`'s outbox (the batching sender) is not ported — the
   Rust node reads batches and sends each message on its own.

@@ -910,6 +910,121 @@ impl Drop for JsIdentity {
     }
 }
 
+/// A node started with no keystore record and no master key on the box mints both as the JS node's
+/// `ensureIdentityAtPath` would (create-once, 0600), signs and announces as that identity, and the JS keystore opens
+/// the record and signs with it. A restart keeps the identity; a record missing a field is never overwritten.
+#[test]
+fn daemon_mints_its_identity_as_the_js_keystore_would() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(mut js) = js_identity() else { return };
+    let root = scratch("mint");
+    let roles = json!({ "storage": true, "compute": false, "validate": false, "lead": false, "contracts": false });
+    let mut cfg: Value =
+        serde_json::from_str(&std::fs::read_to_string(write_config(&root, "m", roles)).unwrap())
+            .unwrap();
+    let id = root.join("agents/agent-m/xmbl.json");
+    cfg["identity_path"] = json!(id.display().to_string());
+    let cfg_path = root.join("m.json");
+    std::fs::write(&cfg_path, cfg.to_string()).unwrap();
+    let sock = root.join("m/node.sock");
+    let cmd = || {
+        let mut c = node_cmd(&cfg_path, &root.join("m.lock"), "start");
+        c.env("HOME", &root).env_remove("HANDOFF_XMBL_MASTER_KEY");
+        c
+    };
+    let kf = root.join(".handoff/xmbl-master.key");
+    assert!(!kf.exists() && !id.exists());
+
+    let run = start_cmd(cmd(), &sock);
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!((mode(&kf), mode(&id)), (0o600, 0o600));
+    let rec: Value = serde_json::from_str(&std::fs::read_to_string(&id).unwrap()).unwrap();
+    let keys: Vec<&str> = rec
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "version",
+            "agent_id",
+            "address",
+            "public_key",
+            "secret_key_encrypted",
+            "created_at"
+        ]
+    );
+    assert_eq!(rec["agent_id"], json!("agent-m"));
+    assert_eq!(rec["secret_key_encrypted"]["alg"], json!("AES-256-GCM"));
+    let s = ok(&sock, json!({ "op": "signing" }));
+    assert_eq!(s["can_sign"], json!(true), "{s}");
+    assert_eq!(s["address"], rec["address"]);
+    let st = ok(&sock, json!({ "op": "status" }));
+    assert_eq!(st["address"], rec["address"]);
+    assert_eq!(
+        ok(&sock, json!({ "op": "presence" }))["announcing"],
+        json!(true)
+    );
+    let ch = ok(&sock, json!({ "op": "chain" }));
+    assert!(xmbl_identity::mayo::verify_b64(
+        ch["stmt"].as_str().unwrap().as_bytes(),
+        ch["sig"].as_str().unwrap(),
+        rec["public_key"].as_str().unwrap()
+    ));
+    drop(run);
+
+    // The JS keystore opens it under the master key the node created, and what it signs the record's key verifies.
+    let master: String =
+        xmbl_identity::keystore::decode_master_key(&std::fs::read_to_string(&kf).unwrap())
+            .unwrap()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+    let before = std::fs::read(&id).unwrap();
+    let j = js.call(json!({ "op": "ensure_at_path", "path": id, "master": master }));
+    assert_eq!(
+        std::fs::read(&id).unwrap(),
+        before,
+        "the JS keystore left it as it was"
+    );
+    assert_eq!(
+        (&j["address"], &j["publicKey"]),
+        (&rec["address"], &rec["public_key"])
+    );
+    let msg = b64(b"minted in rust");
+    let sig = js.call(json!({ "op": "sign", "msg": msg, "sk": j["privateKey"] }));
+    assert!(xmbl_identity::mayo::verify_b64(
+        b"minted in rust",
+        sig["sig"].as_str().unwrap(),
+        rec["public_key"].as_str().unwrap()
+    ));
+
+    // A restart is the same identity: nothing is minted twice.
+    let key_before = std::fs::read(&kf).unwrap();
+    let run = start_cmd(cmd(), &sock);
+    assert_eq!(
+        ok(&sock, json!({ "op": "status" }))["address"],
+        rec["address"]
+    );
+    drop(run);
+    assert_eq!(std::fs::read(&id).unwrap(), before);
+    assert_eq!(std::fs::read(&kf).unwrap(), key_before);
+
+    // ensure_identity_at_path refuses a record missing a field, and leaves it as it was.
+    let broken = root.join("agents/agent-b/xmbl.json");
+    std::fs::create_dir_all(broken.parent().unwrap()).unwrap();
+    std::fs::write(&broken, r#"{"address":"xmb0","public_key":""}"#).unwrap();
+    let e = xmbl_identity::keystore::ensure_identity_at_path(&broken, Some(&kf), "t").unwrap_err();
+    assert!(e.contains("missing fields"), "{e}");
+    assert_eq!(
+        std::fs::read_to_string(&broken).unwrap(),
+        r#"{"address":"xmb0","public_key":""}"#
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn daemon_signs_as_the_identity_the_js_keystore_made() {
     let Some(mut js) = js_identity() else { return };

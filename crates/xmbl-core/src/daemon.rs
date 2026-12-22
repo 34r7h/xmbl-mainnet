@@ -41,8 +41,10 @@
 //! `<data_dir>/xpc/mempool`, the validation worker when `roles.validate` is on, finalize and seal when `roles.lead` is
 //! on, the `raw_tx` and `validation_report` gossip, and the `submit_tx`, `submit_batch` and `validations` ops.
 //!
-//! At boot it opens the record's sealed secret with the machine master key (`HANDOFF_XMBL_MASTER_KEY`, else
-//! `~/.handoff/keys/xmbl-master.key`, else `~/.handoff/xmbl-master.key`, where the JS node looks; it never creates one) and signs and verifies
+//! At boot a `<dir>/<agent_id>/xmbl.json` `identity_path` that does not exist is minted, as the JS node's
+//! `ensureIdentityAtPath` does: a MAYO-1 keypair sealed under the machine master key (`HANDOFF_XMBL_MASTER_KEY`, else
+//! `~/.handoff/keys/xmbl-master.key`, else `~/.handoff/xmbl-master.key`, where the JS node looks), the key file
+//! created 0600 on the box's first keygen with one exclusive create. It then opens the record's sealed secret and signs and verifies
 //! `xmbl-signing-self-test:<address>` with MAYO-1, as the JS `Identity.verifySigning` does. `status` and the `signing`
 //! op report the verdict: `can_sign`, `keypair_consistent`, `address_consistent`, `reason`. A node that cannot sign
 //! still serves storage and compute.
@@ -475,6 +477,21 @@ impl Daemon {
         }
         let dir = data_dir(&cfg);
         let identity = PathBuf::from(cfg["identity_path"].as_str().unwrap_or(""));
+        // The JS node's `ensureIdentityAtPath` before start: a `<dir>/<agent_id>/xmbl.json` that is not there yet is
+        // minted (create-once, 0600, sealed under the machine master key, which is created on the box's first
+        // keygen), so a node needs nothing but this binary to have an identity, sign and announce presence.
+        if !identity.as_os_str().is_empty()
+            && !identity.exists()
+            && xmbl_identity::keystore::agent_id_of(&identity).is_ok()
+        {
+            let made =
+                xmbl_identity::keystore::ensure_identity_at_path(&identity, None, &iso_now())?;
+            eprintln!(
+                "xmbl-node: minted identity {} at {}",
+                made.address,
+                identity.display()
+            );
+        }
         let key_path = identity
             .parent()
             .unwrap_or(Path::new("."))

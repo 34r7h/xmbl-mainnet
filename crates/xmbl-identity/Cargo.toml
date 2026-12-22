@@ -36,6 +36,7 @@ num-traits = "0.2"
 base64 = "0.22"
 hkdf = "0.12"
 aes-gcm = "0.10"
+getrandom = "0.2"
 p384 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 k256 = { version = "0.13", optional = true, default-features = false, features = ["arithmetic", "std"] }
