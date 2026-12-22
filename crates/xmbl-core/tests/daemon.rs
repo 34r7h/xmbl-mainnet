@@ -1677,7 +1677,11 @@ fn canonical_root(dir: &Path, set: &[Value]) -> String {
 /// canonical set less the durably evicted rows (and leaves the block store alone), a repeat answers `unchanged`,
 /// one write at a time (a second set is refused `busy`, the same set joins, `chain` answers the settled reading
 /// marked `during_write`), `apply_backfill` reads the block rows, `state_tree` reads the tree, `evict` removes keys
-/// from both stores for good, and the tree and the evicted set are the same after a restart. A stored canonical cursor is dropped at boot (this node does not replay the seal log).
+/// from both stores for good, and the tree and the evicted set are the same after a restart. A malformed stored
+/// canonical cursor is deleted at boot.
+/// The seeded anchor row's content key.
+const BLK: &str = "task:872737ae8121bc1b984efcbd5f7931d3822326351a30518a018c4c502b95c533";
+
 #[test]
 fn daemon_answers_the_coordinators_ledger_ops() {
     let root = scratch("ldg");
@@ -1699,13 +1703,25 @@ fn daemon_answers_the_coordinators_ledger_ops() {
         .unwrap();
         db.put(b"evicted:task.created:c1", br#"{"reason":"test","at":1}"#)
             .unwrap();
-        db.put(
-            b"block:b1",
-            json!({ "id": "b1", "tx": { "type": "anchor", "event": "task.created", "hash": "blk1", "ts": 7 } })
-                .to_string()
-                .as_bytes(),
+        // a typed anchor row (an untyped one is deleted at boot, as the JS ledger does)
+        let v: Value = serde_json::from_str(
+            &std::fs::read_to_string(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../xmbl-cubic-ledger/tests/vectors/ledger.json"
+            ))
+            .unwrap(),
         )
         .unwrap();
+        let row = v["seed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r[0] == json!("block:a7d87331fee259c0"))
+            .unwrap()[1]
+            .as_str()
+            .unwrap()
+            .to_string();
+        db.put(b"block:a7d87331fee259c0", row.as_bytes()).unwrap();
         db.put(
             b"canon:cursor",
             br#"{"gen":"g","seq":3,"root":"r","at":"t","canon_n":3}"#,
@@ -1721,16 +1737,16 @@ fn daemon_answers_the_coordinators_ledger_ops() {
     let caps = ok(&sock, json!({ "op": "ledger_capabilities" }));
     assert_eq!(
         caps["capabilities"]["rescues_non_anchor_blocks"],
-        json!(false),
+        json!(true),
         "{caps}"
     );
-    assert_eq!(caps["capabilities"]["appends_canonical"], json!(false));
-    assert_eq!(caps["capabilities"]["requires_typed_anchors"], json!(false));
+    assert_eq!(caps["capabilities"]["appends_canonical"], json!(true));
+    assert_eq!(caps["capabilities"]["requires_typed_anchors"], json!(true));
     assert_eq!(caps["capabilities"]["canon_digest"], json!("v1"));
     assert_eq!(
         caps["canon_cursor"],
         Value::Null,
-        "the stored cursor is dropped: {caps}"
+        "the malformed stored cursor is refused: {caps}"
     );
     assert_eq!(caps["writing"], Value::Null);
     assert_eq!(caps["versions"]["state-machine"], caps["version"]);
@@ -1877,7 +1893,7 @@ fn daemon_answers_the_coordinators_ledger_ops() {
     );
     let ev = ok(
         &sock,
-        json!({ "op": "evict", "keys": ["task.created:blk1", "anchor:task.created:z0", 42], "reason": "bad" }),
+        json!({ "op": "evict", "keys": [BLK, "anchor:task.created:z0", 42], "reason": "bad" }),
     );
     assert_eq!(
         (
@@ -1893,8 +1909,8 @@ fn daemon_answers_the_coordinators_ledger_ops() {
     assert_eq!(ev["state_root_before"], bf["state_root"]);
     assert_eq!(
         ev["keys"][0],
-        json!({ "key": "task.created:blk1", "content_key": "task.created:blk1",
-                "state_key": "anchor:task.created:blk1", "evicted": true, "block_deleted": 1, "was_present": true })
+        json!({ "key": BLK, "content_key": BLK,
+                "state_key": format!("anchor:{BLK}"), "evicted": true, "block_deleted": 1, "was_present": true })
     );
     assert_eq!(ev["keys"][1]["content_key"], json!("task.created:z0"));
     assert_eq!(ev["keys"][1]["block_deleted"], json!(0));
@@ -1939,9 +1955,330 @@ fn daemon_answers_the_coordinators_ledger_ops() {
     )
     .unwrap();
     let row: Value =
-        serde_json::from_slice(&db.get(b"evicted:task.created:blk1").unwrap()).unwrap();
+        serde_json::from_slice(&db.get(format!("evicted:{BLK}").as_bytes()).unwrap()).unwrap();
     assert_eq!(row["reason"], json!("bad"));
-    assert!(db.get(b"block:b1").is_none());
+    assert!(db.get(b"block:a7d87331fee259c0").is_none());
+    assert!(
+        db.get(b"canon:cursor").is_none(),
+        "the refused cursor row is deleted"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The canonical rows the ledger vectors chain (seq 1..9, typed, string ts), and the roots after 3 and 9 rows.
+fn canon_rows() -> (Vec<Value>, String, String) {
+    let v: Value = serde_json::from_str(
+        &std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../xmbl-cubic-ledger/tests/vectors/ledger.json"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let run = v["canon"]["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == json!("whole"))
+        .unwrap()
+        .clone();
+    let tail = v["canon"]["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == json!("tail"))
+        .unwrap()
+        .clone();
+    (
+        run["rows"].as_array().unwrap().clone(),
+        tail["prev"].as_str().unwrap().to_string(),
+        run["out"]["root"].as_str().unwrap().to_string(),
+    )
+}
+
+/// `rebuild_ledger` and `append_canonical`, as the coordinator drives them: a full set with a numbering rebuilds
+/// the block store (keeping the rows that are not anchors) and takes the cursor, a repeat answers `unchanged`,
+/// every delta that does not extend exactly the held set answers `reset` (or `stale`) and moves nothing, a
+/// matching delta extends both stores and the cursor, the cursor comes back after a restart, and a set that
+/// would empty the chain is refused and drops the cursor.
+#[test]
+fn daemon_rebuilds_and_appends_the_canonical_set() {
+    let root = scratch("can");
+    let lock = root.join("l.lock");
+    let roles = json!({ "storage": true, "compute": false, "validate": false, "lead": false, "contracts": false });
+    let cfg = write_config(&root, "n", roles);
+    let sock = root.join("n/node.sock");
+    let (rows, r3, r9) = canon_rows();
+    assert_eq!(rows.len(), 9);
+    // A block row that is not an anchor, as a JS node left it.
+    let keep_id = "96fa077d603a00e8";
+    {
+        let v: Value = serde_json::from_str(
+            &std::fs::read_to_string(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../xmbl-cubic-ledger/tests/vectors/ledger.json"
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let row = v["seed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r[0] == json!(format!("block:{keep_id}")))
+            .unwrap()[1]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let lp = root.join("n/ledger");
+        std::fs::create_dir_all(&lp).unwrap();
+        let mut db = rusty_leveldb::DB::open(
+            &lp,
+            rusty_leveldb::Options {
+                compressor: 1,
+                ..rusty_leveldb::Options::default()
+            },
+        )
+        .unwrap();
+        db.put(format!("block:{keep_id}").as_bytes(), row.as_bytes())
+            .unwrap();
+        db.close().unwrap();
+    }
+    let run = start(&cfg, &lock, &sock);
+    let caps = ok(&sock, json!({ "op": "ledger_capabilities" }));
+    assert_eq!(caps["canon_cursor"], Value::Null, "{caps}");
+
+    let base = json!({ "op": "append_canonical", "gen": "g1", "since": 3, "prev_root": r3, "to_seq": 9,
+                       "to_root": r9, "anchors": rows[3..].to_vec() });
+    let reset = |req: Value, reason: &str| {
+        let r = ask(&sock, req.clone()).unwrap();
+        assert_eq!(
+            (r["ok"].clone(), r["reset"].clone(), r["reason"].clone()),
+            (json!(false), json!(true), json!(reason)),
+            "{req} -> {r}"
+        );
+        assert_eq!(
+            r["error"],
+            json!(format!(
+                "append refused: {reason} — send the full set (rebuild_ledger with gen and root)"
+            ))
+        );
+        r
+    };
+    reset(
+        base.clone(),
+        "this node holds no canonical cursor (no full rebuild with a numbering since it booted)",
+    );
+
+    let e = ask(&sock, json!({ "op": "rebuild_ledger", "anchors": [] })).unwrap();
+    assert_eq!(e["error"], json!("rebuild_ledger requires anchors[]"));
+    let full =
+        json!({ "op": "rebuild_ledger", "gen": "g1", "root": r3, "anchors": rows[..3].to_vec() });
+    let r = ok(&sock, full.clone());
+    let want3 = canonical_root(&root.join("ref3"), &rows[..3]);
+    assert_eq!(
+        (
+            r["anchors"].clone(),
+            r["preserved"].clone(),
+            r["wiped"].clone(),
+            r["blocks"].clone(),
+            r["state_root"].clone(),
+            r["canon_cursor_stored"].clone()
+        ),
+        (
+            json!(3),
+            json!(1),
+            json!(1),
+            json!(4),
+            json!(want3),
+            json!(true)
+        ),
+        "{r}"
+    );
+    assert_eq!(
+        (
+            r["canon_cursor"]["gen"].clone(),
+            r["canon_cursor"]["seq"].clone(),
+            r["canon_cursor"]["root"].clone()
+        ),
+        (json!("g1"), json!(3), json!(r3))
+    );
+    let again = ok(&sock, full.clone());
+    assert_eq!(again["unchanged"], json!(true), "{again}");
+    assert_eq!(again["canon_cursor"]["seq"], json!(3));
+    assert_eq!(again["canon_cursor_stored"], json!(true));
+    // a set whose rows do not chain to the root named rebuilds but takes no cursor
+    let wrong = ok(
+        &sock,
+        json!({ "op": "rebuild_ledger", "gen": "g1", "root": r9, "anchors": rows[..3].to_vec() }),
+    );
+    assert_eq!(wrong["unchanged"], json!(true), "{wrong}");
+    assert_eq!(wrong["canon_cursor"]["seq"], json!(3), "{wrong}");
+    let held = ok(&sock, json!({ "op": "chain" }));
+    assert_eq!(held["canon_cursor"]["seq"], json!(3), "{held}");
+
+    let with = |k: &str, v: Value| {
+        let mut r = base.clone();
+        r[k] = v;
+        r
+    };
+    reset(
+        with("gen", json!("g2")),
+        "gen g2 is not the numbering this node holds (g1)",
+    );
+    reset(
+        with("since", json!(-1)),
+        "since must be a non-negative integer",
+    );
+    reset(
+        with("since", json!("x")),
+        "since must be a non-negative integer",
+    );
+    reset(
+        with("since", json!(5)),
+        "since 5 is past this node's cursor 3 — the rows between are missing",
+    );
+    let stale = ask(&sock, with("since", json!(1))).unwrap();
+    assert_eq!(
+        (
+            stale["ok"].clone(),
+            stale["stale"].clone(),
+            stale["reason"].clone(),
+            stale["error"].clone()
+        ),
+        (
+            json!(false),
+            json!(true),
+            json!("since 1 is behind this node's cursor 3"),
+            json!("stale delta: this node is at seq 3")
+        ),
+        "{stale}"
+    );
+    let mut held_req = with("since", json!(0));
+    held_req["to_seq"] = json!(3);
+    held_req["to_root"] = json!(r3.to_uppercase());
+    let same = ok(&sock, held_req);
+    assert_eq!(
+        (
+            same["unchanged"].clone(),
+            same["appended"].clone(),
+            same["canon_cursor"]["seq"].clone()
+        ),
+        (json!(true), json!(0), json!(3))
+    );
+    reset(
+        with("prev_root", json!("ab")),
+        "prev_root is not the root this node holds",
+    );
+    reset(
+        with("anchors", json!(rows[4..].to_vec())),
+        "row 0 carries seq 5 where 4 was expected",
+    );
+    reset(
+        with("to_root", json!("0".repeat(64))),
+        &format!(
+            "the delta's rows chain to {}…, not to_root 0000000000000000…",
+            &r9[..16]
+        ),
+    );
+    let r = reset(
+        with("to_seq", json!(8)),
+        "to_seq 8 does not match the 6 row(s) sent",
+    );
+    assert_eq!(
+        r["canon_cursor"]["seq"],
+        json!(3),
+        "a refused delta moves nothing"
+    );
+
+    let a = ok(&sock, base.clone());
+    let want9 = canonical_root(&root.join("ref9"), &rows);
+    assert_eq!(
+        (
+            a["appended"].clone(),
+            a["state_root"].clone(),
+            a["canon_cursor"]["seq"].clone(),
+            a["canon_cursor"]["root"].clone(),
+            a["canon_cursor_stored"].clone()
+        ),
+        (json!(6), json!(want9), json!(9), json!(r9), json!(true)),
+        "{a}"
+    );
+    let c = ok(&sock, json!({ "op": "chain" }));
+    assert_eq!(c["state_root"], json!(want9));
+    assert_eq!(c["canon_cursor"]["seq"], json!(9), "{c}");
+    assert_eq!(
+        c["cube_curve"]["blocks_in_memory"],
+        json!(10),
+        "9 anchors and the kept row: {c}"
+    );
+    let retry = ok(&sock, base.clone());
+    assert_eq!(retry["unchanged"], json!(true), "{retry}");
+
+    // The cursor is stored with both stores: a restart takes it back.
+    assert!(run_stop(&cfg, &lock).status.success());
+    drop(run);
+    let run = start(&cfg, &lock, &sock);
+    let caps = ok(&sock, json!({ "op": "ledger_capabilities" }));
+    assert_eq!(
+        (
+            caps["canon_cursor"]["gen"].clone(),
+            caps["canon_cursor"]["seq"].clone(),
+            caps["canon_cursor"]["root"].clone()
+        ),
+        (json!("g1"), json!(9), json!(r9)),
+        "{caps}"
+    );
+    assert_eq!(
+        ok(&sock, json!({ "op": "chain" }))["state_root"],
+        json!(want9)
+    );
+
+    // A set that would empty the chain is refused, and the cursor goes with it.
+    let untyped: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            let mut r = r.clone();
+            r.as_object_mut().unwrap().remove("xid");
+            r
+        })
+        .collect();
+    let no = ask(
+        &sock,
+        json!({ "op": "rebuild_ledger", "gen": "g1", "anchors": untyped }),
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            no["ok"].clone(),
+            no["refused"].clone(),
+            no["untyped"].clone()
+        ),
+        (json!(false), json!("would-empty-the-chain"), json!(9)),
+        "{no}"
+    );
+    assert!(no["error"]
+        .as_str()
+        .unwrap()
+        .starts_with("refusing to rebuild"));
+    let caps = ok(&sock, json!({ "op": "ledger_capabilities" }));
+    assert_eq!(caps["canon_cursor"], Value::Null, "{caps}");
+    let _ = run_stop(&cfg, &lock);
+    drop(run);
+    let mut db = rusty_leveldb::DB::open(
+        root.join("n/ledger"),
+        rusty_leveldb::Options {
+            compressor: 1,
+            ..rusty_leveldb::Options::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        db.get(format!("block:{keep_id}").as_bytes()).is_some(),
+        "the row that is not an anchor survives"
+    );
+    assert!(db.get(b"canon:cursor").is_none());
     drop(db);
     let _ = std::fs::remove_dir_all(&root);
 }

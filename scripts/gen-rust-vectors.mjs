@@ -1132,6 +1132,131 @@ const put = (crate, name, obj) => {
   put('xmbl-cubic-ledger', 'cube_geometry', { geometry, faces, seals, cubes, extraction, serialize });
 }
 
+// ── cubic-ledger: the ledger (block rows, canonical rebuild / append, boot seal-log replay) and the canon digest ──
+// A real Ledger on a temp LevelDB: seeded rows, a boot, a canonical rebuild, two appends, a refused rebuild, a
+// reboot that replays the seal log, and an append after it. Every step records the reply, the in-memory state and
+// the whole keyspace, so the Rust ledger is checked row for row. The xvsm root a cube commits is a fixed stand-in.
+{
+  const { Ledger } = await import('../packages/cubic-ledger/src/ledger.js');
+  const { Block, consensusBody } = await import('../packages/cubic-ledger/src/block.js');
+  const { CANON_D0, canonRoot, verifyCanonRun } = await import('../packages/core/canon-digest.js');
+  const DIGL = (s) => createHash('sha256').update(s).digest('hex');
+  const STATE_ROOT = DIGL('fixed xvsm root');
+  const T0 = 1789000000000;
+  const tsOf = (i) => [T0 + i * 1000, new Date(T0 + i * 1777).toISOString(), String(T0 + i * 333), `2026-09-1${i % 10}T0${i % 10}:15:00+02:00`, `2026-08-${String(1 + (i % 28)).padStart(2, '0')}`][i % 5];
+  const anchor = (tag, i, extra = {}) => micromineTx({ type: 'anchor', event: ['message', 'task', 'file'][i % 3], hash: DIGL(`${tag}${i}`), ts: tsOf(i), ...extra });
+  const wire = (a) => { const o = { event: a.event, hash: a.hash, ts: a.ts, xid: a.xid, nonce: a.nonce }; if (a.prior !== undefined) o.prior = a.prior; return o; };
+  const set1 = [];
+  for (let i = 0; i < 70; i++) set1.push(wire(anchor('r', i, i % 7 === 3 && set1.length ? { prior: set1[set1.length - 1].xid } : {})));
+  const evictedAnchor = wire(anchor('ev', 0));
+  set1.push(set1[5]);                                             // duplicate
+  set1.push({ event: 'message', hash: DIGL('untyped'), ts: tsOf(1) });  // untyped
+  set1.push({ ...set1[9], hash: DIGL('forged'), xid: set1[9].xid });    // a typed row whose body does not mine
+  set1.push(evictedAnchor);                                       // in the evicted set
+  set1.push({ event: '', hash: DIGL('noevent'), xid: set1[2].xid }); // skipped: no event
+  set1.push(null);
+  const delta1 = [];
+  for (let i = 0; i < 34; i++) delta1.push(wire(anchor('d', i)));
+  delta1.push(set1[0], set1[1]);                                  // held
+  delta1.push({ event: 'task', hash: DIGL('untyped2'), ts: tsOf(2) });
+  delta1.push(evictedAnchor);
+  const delta2 = [set1[3], { event: 'task', hash: DIGL('untyped3'), ts: tsOf(3) }];
+  const delta3 = [];
+  for (let i = 0; i < 31; i++) delta3.push(wire(anchor('e', i)));
+  const untypedOnly = [{ event: 'message', hash: DIGL('u1'), ts: tsOf(4) }, { event: 'task', hash: DIGL('u2') }];
+
+  // Non-anchor rows a rebuild must carry over, written straight to the store before the first boot.
+  const typed = (extra) => micromineTx({ type: 'identity', publicKey: 'cGs=', signature: 'c2ln', timestamp: T0, ...extra });
+  const rowOf = (tx, ts, vt, more = {}) => {
+    const hash = DIGL(consensusBody(tx));
+    const b = new Block(hash.slice(0, 16), tx, hash, 0, ts, more.location || null, vt);
+    if (more.seal) b.seal = more.seal;
+    return b;
+  };
+  const p1 = rowOf(typed({ timestamp: T0 + 11 }), T0 + 1, null);
+  const p2 = rowOf(typed({ timestamp: T0 + 12 }), T0 + 2, 1789000000500123456);
+  const p3 = rowOf(typed({ timestamp: T0 + 13 }), 1789000000777000000n, null, { location: { faceIndex: 1, position: 4, cubeIndex: 'cube#0', cubeSequentialIndex: 0, level: 1 }, seal: { s: 4, k: 'r' } });
+  const p4tx = typed({ timestamp: T0 + 14 });
+  const p4 = rowOf({ ...p4tx, extra: { big: 5n, hex: 7n } }, T0 + 4, null);
+  const pEv = rowOf(typed({ timestamp: T0 + 15 }), T0 + 5, null);
+  const oldAnchor = rowOf({ type: 'anchor', ...wire(anchor('old', 1)) }, 5n, null);
+  const seed = [
+    [`block:${p1.id}`, p1.serialize()], [`pool:m:${p1.id}`, ''],
+    [`block:${p2.id}`, p2.serialize()],
+    [`block:${p3.id}`, p3.serialize()],
+    [`block:${p4.id}`, p4.serialize().replace('{"__bigint__":"7"}', '{"__bigint__":"0x1f"}')],
+    [`block:${pEv.id}`, pEv.serialize()], [`evicted:xid:${pEv.tx.xid}`, JSON.stringify({ reason: 'seeded', at: '2026-01-01T00:00:00.000Z' })],
+    [`block:${oldAnchor.id}`, oldAnchor.serialize()],
+    ['block:zzzzzzzzzzzzzzzz', 'not json'],
+    ['cube:0123456789abcdef', '{"id":"0123456789abcdef"}'],
+    [`evicted:${evictedAnchor.event}:${evictedAnchor.hash}`, JSON.stringify({ reason: 'seeded', at: '2026-01-01T00:00:00.000Z' })],
+    ['canon:cursor', JSON.stringify({ gen: 'g0', seq: 1, root: 'ab'.repeat(32), at: '2026-01-01T00:00:00.000Z', canon_n: 0 })],
+  ];
+  const dir = mkdtempSync(join(tmpdir(), 'xmbl-ledger-vec-'));
+  const open = async () => {
+    const l = new Ledger({ dbPath: join(dir, 'ledger'), bootCompact: false });
+    l.on('cube:complete', (e) => { e.cube.stateRoot = STATE_ROOT; });
+    await l.ready();
+    return l;
+  };
+  const dump = async (l) => { const out = []; for await (const [k, v] of l.db.iterator()) out.push([k.toString(), v.toString()]); return out; };
+  const mem = (l) => ({
+    blocks: l.blocks.size,
+    block_ids: [...l.blocks.keys()].sort(),
+    pool: l._membershipPool.map((b) => b.id),
+    persisted_pool: [...l._persistedPool].sort(),
+    anchor_keys: [...l._anchorKeys].sort(),
+    evicted: [...l._evicted].sort(),
+    slot_faces: (l._slotFaces || [[], [], []]).map((s) => [...s]),
+    seal_seq: l._sealSeq,
+    replay: l._replay ? { ok: l._replay.ok, reason: l._replay.reason ?? null, seals: l._replay.seals ?? null, cubes: l._replay.cubes ?? null, rows: l._replay.rows } : null,
+    cubes: [...l.cubes].map(([key, c]) => ({ key, index: c.index, id: c.id, average: c.getAverageTimestamp().toString(), state_root: c.stateRoot ?? null,
+      faces: [...c.faces.values()].map((f) => ({ index: f.index, root: f.getMerkleRoot(), ids: [...f.blocks.values()].map((b) => b.id) })) })),
+    faces_in_memory: [...l.cubes.values()].reduce((n, c) => n + c.faces.size, 0),
+  });
+  let led = await open();
+  for (const [k, v] of seed) await led.db.put(k, v);
+  await led.close();
+  const steps = [];
+  led = await open();
+  steps.push({ op: 'boot', mem: mem(led), rows: await dump(led) });
+  const r1 = await led.rebuildFromAnchors(set1);
+  steps.push({ op: 'rebuild', anchors: set1, reply: r1, mem: mem(led), rows: await dump(led) });
+  const a1 = await led.appendFromAnchors(delta1);
+  steps.push({ op: 'append', anchors: delta1, reply: a1, mem: mem(led), rows: await dump(led) });
+  const a2 = await led.appendFromAnchors(delta2);
+  steps.push({ op: 'append', anchors: delta2, reply: a2, mem: mem(led), rows: await dump(led) });
+  const rf = await led.rebuildFromAnchors(untypedOnly);
+  steps.push({ op: 'rebuild', anchors: untypedOnly, reply: rf, mem: mem(led), rows: await dump(led) });
+  await led.close();
+  led = await open();
+  steps.push({ op: 'boot', mem: mem(led), rows: await dump(led) });
+  const a3 = await led.appendFromAnchors(delta3);
+  steps.push({ op: 'append', anchors: delta3, reply: a3, mem: mem(led), rows: await dump(led) });
+  await led.close();
+  rmSync(dir, { recursive: true, force: true });
+
+  const canon = set1.slice(0, 12).filter((a) => a && typeof a.ts === 'string').map((a, i) => ({ ...a, seq: i + 1 }));
+  const runs = [
+    ['whole', canon, CANON_D0, 0],
+    ['tail', canon.slice(3), canonRoot(canon.slice(0, 3)), 3],
+    ['empty', [], CANON_D0, 0],
+    ['gap', [canon[0], canon[2]], CANON_D0, 0],
+    ['seq as text', [{ ...canon[0], seq: '1' }], CANON_D0, 0],
+    ['no ts', [{ ...canon[0], ts: undefined }], CANON_D0, 0],
+    ['number ts', [{ ...canon[0], ts: 5 }], CANON_D0, 0],
+    ['null row', [null], CANON_D0, 0],
+    ['no nonce or prior', [{ seq: 1, event: 'e', hash: 'h', ts: 't', xid: 'x' }], CANON_D0, 0],
+    ['nonce 0, null xid', [{ seq: 1, event: 'e', hash: 'h', ts: 't', xid: null, nonce: 0, prior: null }], CANON_D0, 0],
+  ];
+  put('xmbl-cubic-ledger', 'ledger', {
+    state_root: STATE_ROOT,
+    seed,
+    steps,
+    canon: { d0: CANON_D0, root_whole: canonRoot(canon), runs: runs.map(([name, rows, prev, from]) => ({ name, rows, prev, from, out: verifyCanonRun(rows, prev, from) })) },
+  });
+}
+
 // ── state-machine: the state machine (block -> state changes, diffs, canonical rebuild/append, forget, cube commit) ──
 // `changes`: _stateChangesFor over blocks of every type with fields mutated across JS's value kinds (truthiness,
 // `??`, template-literal coercion). `scenarios`: scripts of ops on one StateMachine (a temp LevelDB; the in-memory
