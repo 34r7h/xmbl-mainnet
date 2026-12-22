@@ -493,7 +493,9 @@ impl Contracts {
                 "contract_ops": true, "anchors_receipts": true, "replays_from_blocks": true,
                 "staged_bigints_tagged": true, "wasm_max_bytes": WASM_MAX, "call_timeout_ms": CALL_TIMEOUT_MS,
                 "hosts": { "byteState": "lng", "wordAbi": "lng", "compose": "lng", "crypto": "lng", "utxo": "lng",
-                           "zk": "wasm", "he": "wasm", "fhe": "wasm", "air": "wasm" },
+                           // The JS node answers "wasm" for these four; this node does not carry them (a module that
+                           // imports one is refused at call), so it says so rather than advertise them.
+                           "zk": false, "he": false, "fhe": false, "air": false },
                 "lng_backends": LNG_BACKENDS,
             },
             "state_root": self.root(),

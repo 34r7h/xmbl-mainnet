@@ -183,7 +183,7 @@ every row below is done. Each row is an op or role those callers depend on, the 
 | 19 | `status` pid (handoff-lib `xmblNodeRunningFrom`) | pid | done |
 | 20 | `apply_backfill` (broker xop) | state_root_before, started, applied | done |
 | 21 | `state_tree {key}` (broker xop) | mode, key path | done |
-| 22 | `contracts` (broker xop, the inventory whose ok is the gate) | ok | done (the JS capabilities and hosts; zk, he, fhe and air are `wasm`, not on the Rust node) |
+| 22 | `contracts` (broker xop, the inventory whose ok is the gate) | ok | done (the JS capabilities; hosts zk, he, fhe and air are `false`: the JS node says `wasm`, the Rust node does not carry them) |
 | 23 | `contract_deploy` (broker xop) | receipt | done (LNG source or wasm, the 262144-byte cap, every JS refusal) |
 | 24 | `contract_call` (broker xop) | result, write_set, state_root_before/after | done (30 s deadline, revert leaves the root, receipt anchored) |
 | 25 | `settlement_chains` (broker xop) | chains | done (no role; the JS reply, chains in `@xmbl/identity` order) |

@@ -2726,7 +2726,13 @@ fn daemon_runs_contracts() {
         assert_eq!(caps[k], json!(true), "{k}");
     }
     assert_eq!(caps["hosts"]["crypto"], json!("lng"));
-    assert_eq!(caps["hosts"]["zk"], json!("wasm"));
+    for h in ["zk", "he", "fhe", "air"] {
+        assert_eq!(
+            caps["hosts"][h],
+            json!(false),
+            "{h}: not carried by the Rust node"
+        );
+    }
     assert_eq!(caps["wasm_max_bytes"], json!(262144));
 
     // raw wasm: the same bytes place at the same content-addressed id
@@ -2929,6 +2935,109 @@ fn daemon_runs_contracts() {
     );
     assert_eq!(c3["result"], json!("8"), "the persisted 7 + 1: {c3}");
     assert_eq!(run(&cfg, &lock, "stop").status.code(), Some(0));
+    drop(node);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The node as handoff's `coord-xmbl-node.mjs` launches it: every role it writes
+/// (`validate,relay,storage,lead,compute,contracts`), `start --config <cfg> --ppid <launcher>`, and its env
+/// (`XPC_CONSENSUS_V2=1`, `XPC_TX_TTL_MS=900000`). Contract traffic and submitted txs share one ledger: both seal,
+/// both reach the state machine, and the ops the coordinator reads answer.
+#[test]
+fn daemon_runs_every_role_the_coordinator_turns_on() {
+    const COUNTER: &str = "~contract `C {\n  ~state { ~public { `count ~u256 0 } }\n  ~on `bump(`n ~u256) { `count = `count + `n; return `count }\n}";
+    let Some(mut js) = js_identity() else { return };
+    let root = scratch("coord");
+    let master = "5a".repeat(32);
+    let id = root.join("keys/xmbl.json");
+    let made = js.call(json!({ "op": "ensure_at_path", "path": id, "master": master }));
+    let roles = json!({ "validate": true, "relay": true, "storage": true, "lead": true, "compute": true, "contracts": true });
+    let mut cfg: Value =
+        serde_json::from_str(&std::fs::read_to_string(write_config(&root, "n", roles)).unwrap())
+            .unwrap();
+    cfg["identity_path"] = json!(id.display().to_string());
+    let cfg_path = root.join("n.json");
+    std::fs::write(&cfg_path, cfg.to_string()).unwrap();
+    let sock = root.join("n/node.sock");
+    let mut c = node_cmd(&cfg_path, &root.join("machine.lock"), "start");
+    c.args(["--ppid", &std::process::id().to_string()])
+        .env("HOME", &root)
+        .env("HANDOFF_XMBL_MASTER_KEY", &master)
+        .env("XMBL_MDNS", "0")
+        .env("XPC_CONSENSUS_V2", "1")
+        .env("XPC_TX_TTL_MS", "900000");
+    let node = start_cmd(c, &sock);
+
+    let st = ok(&sock, json!({ "op": "status" }));
+    assert_eq!(st["address"], made["address"], "{st}");
+    let r = ok(&sock, json!({ "op": "roles" }))["roles"].clone();
+    for role in ["validate", "storage", "lead", "compute", "contracts"] {
+        assert_eq!(r[role], json!(true), "{role}: {r}");
+    }
+    assert!(ok(&sock, json!({ "op": "ledger_capabilities" }))["capabilities"].is_object());
+    assert!(ok(&sock, json!({ "op": "settlement_chains" }))["chains"].is_array());
+    let inv = ok(&sock, json!({ "op": "contracts" }));
+    let root0 = inv["state_root"].clone();
+    let chain0 = ok(&sock, json!({ "op": "chain" }));
+
+    // contracts: a deploy and eight calls, nine anchors on the ledger the lead seals into
+    let dep = ok(
+        &sock,
+        json!({ "op": "contract_deploy", "lng_source": COUNTER, "slots": [0] }),
+    );
+    let cid = dep["contract_id"].as_str().unwrap().to_string();
+    assert_eq!(dep["anchored"], json!(true), "{dep}");
+    let mut sum = 0;
+    for n in 1..=8 {
+        sum += n;
+        let r = ok(
+            &sock,
+            json!({ "op": "contract_call", "contract_id": cid, "method": "bump", "params": [n] }),
+        );
+        assert_eq!(r["result"], json!(sum.to_string()), "{r}");
+        assert_eq!(r["anchored"], json!(true), "{r}");
+    }
+
+    // the validate and lead roles: nine anchors through the consensus pipeline
+    let anchor = |i: usize| {
+        use sha2::Digest;
+        let hash: String = sha2::Sha256::digest(format!("coord-{i}").as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        json!({ "type": "anchor", "event": "task.created", "hash": hash, "ts": i })
+    };
+    let txs: Vec<Value> = (0..9).map(anchor).collect();
+    let r = ok(
+        &sock,
+        json!({ "op": "submit_batch", "params": { "txs": txs } }),
+    );
+    assert_eq!(r["accepted"], json!(9), "{r}");
+    let ch = chain_until(&sock, 90, |c| {
+        c["cube_curve"]["validations_completed"].as_u64() >= Some(9)
+            && c["cube_curve"]["faces_sealed_since_boot"].as_u64() >= Some(2)
+    });
+    assert!(
+        ch["cube_curve"]["faces_sealed_since_boot"].as_u64() >= Some(2),
+        "{ch}"
+    );
+    assert!(
+        ch["cube_curve"]["blocks_persisted"].as_u64() >= Some(18),
+        "{ch}"
+    );
+    assert!(
+        ch["applied_tx_count"].as_u64() > chain0["applied_tx_count"].as_u64(),
+        "sealed faces reach the state machine: {ch}"
+    );
+    assert_ne!(ch["state_root"], chain0["state_root"], "{ch}");
+    let after = ok(&sock, json!({ "op": "contracts" }));
+    assert_ne!(after["state_root"], root0, "{after}");
+    assert_eq!(after["count"], json!(1), "{after}");
+    let r = ok(
+        &sock,
+        json!({ "op": "contract_call", "contract_id": cid, "method": "bump", "params": [1] }),
+    );
+    assert_eq!(r["result"], json!((sum + 1).to_string()), "{r}");
     drop(node);
     let _ = std::fs::remove_dir_all(&root);
 }
