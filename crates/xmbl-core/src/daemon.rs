@@ -1271,12 +1271,23 @@ impl Daemon {
         match req["op"].as_str().unwrap_or("") {
             "status" => {
                 let mut m = self.status();
-                m.insert("versions".into(), json!({ "xmbl-core": VERSION, "xmbl-storage-compute": VERSION, "xmbl-networking": VERSION }));
+                // The JS node's version proof: `versions` under its package names, `build` the running code's digest
+                // (here the binary's sha256, the digest `chain` signs).
+                m.insert("versions".into(), ledger_ops::running_versions());
+                m.insert("build".into(), json!(ledger_ops::build_digest()));
+                m.insert("implementation".into(), json!("rust"));
+                m.insert("suspended".into(), Value::Null);
+                m.insert("ota".into(), Value::Null);
                 ok(m)
             }
-            "release" => {
-                json!({ "ok": true, "versions": { "xmbl-core": VERSION }, "implementation": "rust" })
-            }
+            "release" => json!({
+                "ok": true,
+                "versions": ledger_ops::running_versions(),
+                "build": { "digest": ledger_ops::build_digest(), "kind": "binary-sha256" },
+                "implementation": "rust",
+                "suspended": null,
+                "ota": null,
+            }),
             "roles" => json!({ "ok": true, "roles": self.cfg["roles"] }),
             "detach" => self.detach(),
             op if ledger_ops::OPS.contains(&op) => self.ledger.handle(req),

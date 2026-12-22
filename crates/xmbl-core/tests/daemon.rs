@@ -167,6 +167,30 @@ fn daemon_serves_storage_and_compute() {
     let st = ok(&sock, json!({ "op": "status" }));
     let peer_id = st["peer_id"].as_str().unwrap().to_string();
     assert_eq!(st["implementation"], json!("rust"));
+    // The version proof, in the JS node's shape: `versions.core` and the running code's digest (the binary's sha256).
+    let exe = std::fs::read(BIN).unwrap();
+    let digest: String = <sha2::Sha256 as sha2::Digest>::digest(&exe)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(
+        st["versions"]["core"],
+        json!(env!("CARGO_PKG_VERSION")),
+        "{st}"
+    );
+    assert_eq!(
+        st["versions"]["storage-compute"],
+        json!(env!("CARGO_PKG_VERSION"))
+    );
+    assert_eq!(
+        st["build"],
+        json!(digest),
+        "status.build is the binary's sha256"
+    );
+    let rel = ok(&sock, json!({ "op": "release" }));
+    assert_eq!(rel["versions"], st["versions"]);
+    assert_eq!(rel["build"]["digest"], json!(digest), "{rel}");
+    assert_eq!(rel["suspended"], Value::Null);
     assert_eq!(ok(&sock, json!({ "op": "roles" }))["roles"], roles);
     let addrs = ok(&sock, json!({ "op": "addrs" }));
     let addr = addrs["addrs"][0].as_str().unwrap().to_string();
