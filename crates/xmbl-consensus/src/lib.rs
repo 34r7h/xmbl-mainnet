@@ -11,8 +11,9 @@
 //!
 //! PORTED against JS-emitted vectors (`tests/js_parity.rs`): [`seal_agreement`] (candidate prefix, set hash,
 //! quorum decision), [`seal_round`] (the stateful round orchestrator, driven over a scripted bus) and
-//! [`leader_election`] (explicit clock). [`gossip`] (the wire format and presence registry; the transport is xmbl-networking). NOT ported: the transaction workflow (SQLite), the
-//! validation worker, and signer keys (MAYO) — see `crates/PORTING.md`.
+//! [`leader_election`] (explicit clock). [`gossip`] (the wire format and presence registry; the transport is
+//! xmbl-networking). [`workflow`] and [`node`] (the transaction workflow, validation worker and lead finalize and
+//! seal) replayed against the JS pipeline; [`signer_keys`]. See `crates/PORTING.md`.
 
 pub mod gossip;
 pub mod js;

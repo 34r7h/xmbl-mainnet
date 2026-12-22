@@ -314,7 +314,7 @@ impl<K: Kv> Workflow<K> {
     }
 
     /// `_deleteRawTx(leader, id)` with its `onRawTxRemoved` hook.
-    fn delete_raw_tx(&mut self, leader: &str, id: &str) {
+    pub fn delete_raw_tx(&mut self, leader: &str, id: &str) {
         if self.raw_tx_to_id.get(id).map(String::as_str) == Some(leader) {
             self.raw_tx_to_id.shift_remove(id);
             self.tasks.clear_tasks_for_raw_tx(&mut self.mempool, id);

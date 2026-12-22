@@ -16,10 +16,13 @@
 //! With feature `net` (unix, Rust 1.88+): [`daemon`] and the `xmbl-node` binary — the storage and compute node.
 //! It serves `/xmbl/shard/1.0.0` and `/xmbl/compute/1.0.0` (wire-compatible with JS nodes, tested both ways), keeps
 //! the JS pidfile, status file and machine lock, and answers the JS control-socket ops `status`, `roles`, `peers`,
-//! `addrs`, `connect`, `compute_capacity` (slots and live leases), `xsc` and `store_shard`. NOT ported: the
-//! validator, leader and contracts roles (the daemon refuses a config that turns them on) and the rest of the
-//! runtime that boots those modules.
+//! `addrs`, `connect`, `compute_capacity` (slots and live leases), `xsc` and `store_shard`, the ledger ops, and
+//! with a keystore record the validate and lead roles ([`consensus_ops`]: `submit_tx`, `submit_batch`,
+//! `validations`). NOT ported: the contracts role (the daemon refuses a config that turns it on) and the rest of
+//! the runtime that boots it.
 
+#[cfg(all(feature = "net", unix))]
+pub mod consensus_ops;
 #[cfg(all(feature = "net", unix))]
 pub mod daemon;
 #[cfg(all(feature = "net", unix))]
