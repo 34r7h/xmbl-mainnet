@@ -498,6 +498,8 @@ pub struct LedgerOps {
     /// The mempool reading `chain` reports, `{stats, recent_tx, validations_completed}`, set by the consensus
     /// thread (see [`crate::consensus_ops`]); `None` on a node that runs none.
     mempool: Mutex<Option<Value>>,
+    /// The XZK face commitments (`XZK_COMMIT=1`, see [`crate::zk_commit`]); `None` when off.
+    zk: Option<crate::zk_commit::Records>,
 }
 
 impl LedgerOps {
@@ -506,6 +508,12 @@ impl LedgerOps {
         let (jobs, rx) = mpsc::channel::<Job>();
         let (otx, orx) = mpsc::channel::<Result<(Value, Arc<RwLock<HashSet<String>>>), String>>();
         let dir: PathBuf = dir.to_path_buf();
+        let (faces, zk) = if crate::zk_commit::enabled() {
+            let (tx, recs) = crate::zk_commit::spawn(signer.address.as_deref())?;
+            (Some(tx), Some(recs))
+        } else {
+            (None, None)
+        };
         std::thread::Builder::new()
             .name("xmbl-ledger".into())
             .spawn(move || {
@@ -519,8 +527,17 @@ impl LedgerOps {
                         return;
                     }
                 };
+                if faces.is_some() {
+                    stores.ledger.collect_faces();
+                }
                 while let Ok(job) = rx.recv() {
                     let _ = catch_unwind(AssertUnwindSafe(|| job(&mut stores)));
+                    // `face:complete` → the commitment thread, off this one (`setImmediate`)
+                    if let Some(tx) = &faces {
+                        for f in stores.ledger.take_faces() {
+                            let _ = tx.send(f);
+                        }
+                    }
                 }
                 stores.flush();
             })
@@ -535,6 +552,7 @@ impl LedgerOps {
             evicted,
             boot,
             mempool: Mutex::new(None),
+            zk,
         };
         // the first settled reading, so a write that lands before any `chain` read still answers signed
         let first = ops.chain();
@@ -551,6 +569,11 @@ impl LedgerOps {
     }
 
     /// Faces this node sealed as lead since boot (`leadBatchesSealed`).
+    /// The `zk` op: the XZK face commitments this node has made (`getZkCommitments`).
+    pub fn zk(&self, req: &Value) -> Value {
+        crate::zk_commit::answer(self.zk.is_some(), self.zk.as_deref(), req)
+    }
+
     pub fn faces_sealed(&self) -> u64 {
         self.lock().faces_sealed
     }

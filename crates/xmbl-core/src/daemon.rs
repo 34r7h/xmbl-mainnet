@@ -1466,10 +1466,7 @@ impl Daemon {
             "earnings" => self.earnings(),
             "modules" => self.modules(),
             "identity_status" => self.identity_status(),
-            // zk commitments (`XZK_COMMIT`) are a JS-node feature: the Rust node makes none
-            "zk" => {
-                json!({ "ok": true, "enabled": false, "count": 0, "verified": 0, "recent": [] })
-            }
+            "zk" => self.ledger.zk(req),
             "publish" => self.publish(req),
             "compute_job" => match &self.compute {
                 Some(c) => c.op(req),

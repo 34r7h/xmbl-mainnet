@@ -18,6 +18,7 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
 xmbl-identity = { version = "0.1.54", path = "../xmbl-identity" }
 xmbl-networking = { version = "0.1.54", path = "../xmbl-networking" }
+num-bigint = { version = "0.4", optional = true }
 xmbl-cubic-ledger = { version = "0.1.54", path = "../xmbl-cubic-ledger" }
 xmbl-state-machine = { version = "0.1.54", path = "../xmbl-state-machine" }
 xmbl-consensus = { version = "0.1.54", path = "../xmbl-consensus" }
@@ -31,7 +32,7 @@ xmbl-zero-knowledge = { version = "0.1.54", path = "../xmbl-zero-knowledge" }
 default = []
 # The storage and compute node daemon (`xmbl-node`): serves /xmbl/shard/1.0.0 and /xmbl/compute/1.0.0 over
 # xmbl-networking's libp2p node, with the control socket. Needs a newer toolchain than the default MSRV; see PORTING.md.
-net = ["xmbl-networking/net", "xmbl-storage-compute/net", "xmbl-storage-compute/contracts", "xmbl-identity/mayo", "xmbl-identity/settlement", "dep:futures", "dep:tokio", "dep:libc"]
+net = ["xmbl-networking/net", "xmbl-storage-compute/net", "xmbl-storage-compute/contracts", "xmbl-identity/mayo", "xmbl-identity/settlement", "dep:futures", "dep:tokio", "dep:libc", "dep:num-bigint"]
 
 [[bin]]
 name = "xmbl-node"

@@ -1008,6 +1008,20 @@ pub struct Ledger<K: Kv> {
     agreed: Vec<CubeRec>,
     /// `_pendingFacesWritten`: the last `pool:pendingfaces` value written.
     pending_written: Option<String>,
+    /// The faces sealed since the last [`Ledger::take_faces`] (`face:complete`), while someone listens
+    /// ([`Ledger::collect_faces`]); `None` keeps nothing.
+    faces_done: Option<Vec<FaceDone>>,
+}
+
+/// A `face:complete` event: a face `_finalizeFace` sealed outside a boot replay. `points` is each block's
+/// `String(b.hash || b.id || i)`, in the face's position order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FaceDone {
+    /// `faceIndex`: the slot the face went into.
+    pub face_index: usize,
+    /// `cubeId`: the `cube#k` key of the cube it joined.
+    pub cube_id: String,
+    pub points: Vec<String>,
 }
 
 fn refused(at: &str, reason: &str) -> String {
@@ -1044,6 +1058,7 @@ impl<K: Kv> Ledger<K> {
             pending: Vec::new(),
             agreed: Vec::new(),
             pending_written: None,
+            faces_done: None,
         };
         l.rehydrate();
         l
@@ -1551,6 +1566,29 @@ impl<K: Kv> Ledger<K> {
                 if a || b {
                     self.arena[i].update_coordinates();
                 }
+            }
+        }
+        if !self.replaying {
+            if let Some(done) = self.faces_done.as_mut() {
+                let points = blocks
+                    .iter()
+                    .enumerate()
+                    .map(|(n, &i)| {
+                        let b = &self.arena[i];
+                        if rtruthy_opt(b.hash.as_ref()) {
+                            rstr_opt(b.hash.as_ref())
+                        } else if rtruthy_opt(b.id.as_ref()) {
+                            rstr_opt(b.id.as_ref())
+                        } else {
+                            n.to_string()
+                        }
+                    })
+                    .collect();
+                done.push(FaceDone {
+                    face_index: slot,
+                    cube_id: key.clone(),
+                    points,
+                });
             }
         }
         if self.cubes[k].faces.len() == 3 {
@@ -2674,6 +2712,19 @@ impl<K: Kv> Ledger<K> {
     /// state machine (`_handleLedgerBlock`). A canonical rebuild or append seals quietly and adds none.
     pub fn take_sealed(&mut self) -> Vec<Value> {
         std::mem::take(&mut self.sealed)
+    }
+
+    /// Keep each `face:complete` from now on, for [`Ledger::take_faces`].
+    pub fn collect_faces(&mut self) {
+        self.faces_done.get_or_insert_with(Vec::new);
+    }
+
+    /// The faces sealed since the last call (none unless [`Ledger::collect_faces`] was called).
+    pub fn take_faces(&mut self) -> Vec<FaceDone> {
+        self.faces_done
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
     }
 
     /// `addTransaction(tx)` under the legacy local seal, for a tx this node built itself and did not sign (a

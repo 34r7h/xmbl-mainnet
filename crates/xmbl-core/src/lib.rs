@@ -36,6 +36,8 @@ pub mod modules;
 pub mod node_config;
 #[cfg(all(feature = "net", unix))]
 pub mod repair;
+#[cfg(all(feature = "net", unix))]
+pub mod zk_commit;
 
 pub use xmbl_consensus as consensus;
 pub use xmbl_cubic_ledger as cubic_ledger;

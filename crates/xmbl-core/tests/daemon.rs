@@ -2414,7 +2414,8 @@ fn daemon_validates_leads_and_seals_submitted_txs() {
         let mut c = node_cmd(cfg, &root.join(lock), "start");
         c.env("HOME", &root)
             .env("HANDOFF_XMBL_MASTER_KEY", &master)
-            .env("XMBL_MDNS", "0");
+            .env("XMBL_MDNS", "0")
+            .env("XZK_COMMIT", "1");
         c
     };
     let (cfg_a, sock_a, made_a) = node("agent-a", json!({}));
@@ -2538,6 +2539,48 @@ fn daemon_validates_leads_and_seals_submitted_txs() {
     assert!(seen.contains(&first.as_str()), "{v}");
     assert_eq!(v["validations"][0]["validator"], made_a["address"]);
 
+    // XZK_COMMIT=1: each sealed face is committed and proved off the ledger thread
+    let faces = ch["cube_curve"]["faces_sealed_since_boot"]
+        .as_u64()
+        .unwrap();
+    let until = Instant::now() + Duration::from_secs(300);
+    let mut zk = ok(&sock_a, json!({ "op": "zk" }));
+    while Instant::now() < until && zk["count"].as_u64() < Some(faces) {
+        std::thread::sleep(Duration::from_millis(500));
+        zk = ok(&sock_a, json!({ "op": "zk" }));
+    }
+    assert_eq!(zk["enabled"], json!(true), "{zk}");
+    assert_eq!(zk["count"].as_u64(), Some(faces), "{zk}");
+    assert_eq!(zk["verified"], zk["count"], "{zk}");
+    let rec = &zk["recent"][0];
+    let keys: Vec<&str> = rec
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "faceIndex",
+            "cubeId",
+            "rootP",
+            "rootC",
+            "verified",
+            "blocks",
+            "at"
+        ],
+        "{rec}"
+    );
+    assert_eq!(rec["blocks"], json!(9), "{rec}");
+    assert!(
+        rec["cubeId"].as_str().unwrap().starts_with("cube#"),
+        "{rec}"
+    );
+    assert_eq!(rec["rootP"].as_str().unwrap().len(), 64, "{rec}");
+    let one = ok(&sock_a, json!({ "op": "zk", "limit": 1 }));
+    assert_eq!(one["recent"].as_array().unwrap().len(), 1, "{one}");
+
     // the mempool is on disk: a restart on the same data restores it
     let tx_count = ch["tx_count"].clone();
     assert_eq!(
@@ -2548,6 +2591,11 @@ fn daemon_validates_leads_and_seals_submitted_txs() {
     let a = start_cmd(cmd(&cfg_a, "a.lock"), &sock_a);
     let ch = ok(&sock_a, json!({ "op": "chain" }));
     assert_eq!(ch["tx_count"], tx_count, "{ch}");
+    // a face the boot replays was committed when it was sealed
+    assert_eq!(
+        ok(&sock_a, json!({ "op": "zk" })),
+        json!({ "ok": true, "enabled": true, "count": 0, "verified": 0, "recent": [] })
+    );
     assert!(
         ch["cube_curve"]["blocks_persisted"].as_u64() >= Some(9),
         "{ch}"
