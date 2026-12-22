@@ -32,7 +32,9 @@ use crate::cube_geometry::{
     js_to_number, merkle, BlockLocation, CubeIndex,
 };
 use crate::sha256_hex;
-use crate::tx_validator::{is_xid, js_string, validate_transaction};
+use crate::tx_validator::{
+    is_xid, js_string, micromine_body, validate_transaction, Refusal, RefusalCode,
+};
 
 const POOL_BATCH: usize = 1000;
 pub const CANON_CURSOR_KEY: &str = "canon:cursor";
@@ -818,6 +820,53 @@ impl Block {
         );
         b.timestamp = ts;
         Ok(b)
+    }
+
+    /// `Block.fromTransaction(tx, { validationTimestamp })` as consensus calls it: the averaged validator clock
+    /// beside the tx, else one inside it, else the tx's own time, else `process.hrtime.bigint()` from `now_ms`.
+    /// The refusal keeps its code, which decides how the caller evicts.
+    pub fn from_transaction_with(
+        tx: &Value,
+        vt: Option<&Value>,
+        now_ms: f64,
+    ) -> Result<Block, Refusal> {
+        validate_transaction(tx)?;
+        let body = consensus_body(Some(tx)).ok_or_else(|| Refusal {
+            code: None,
+            message: format!("untyped {}: no consensus body", js_string(tx.get("type").unwrap_or(&Value::Null))),
+        })?;
+        let hash = sha256_hex(body.as_bytes());
+        let id = hash[..16].to_string();
+        let digital_root = match tx.get("digitalRoot") {
+            Some(v) if truthy(v) => v.clone(),
+            _ => json!(0),
+        };
+        let vt = match vt.filter(|v| !v.is_null()) {
+            Some(v) => v.clone(),
+            None => tx
+                .get("validationTimestamp")
+                .filter(|v| !v.is_null())
+                .cloned()
+                .unwrap_or(Value::Null),
+        };
+        let ts = if rtruthy(&vt) {
+            vt.clone()
+        } else {
+            match tx.get("timestamp").filter(|v| rtruthy(v)) {
+                Some(t) => t.clone(),
+                None => big(format!("{}000000", now_ms as i64)),
+            }
+        };
+        Ok(Block::new(
+            Some(json!(id)),
+            Some(tx.clone()),
+            Some(json!(hash)),
+            Some(digital_root),
+            Some(ts),
+            Some(Value::Null),
+            Some(vt),
+            now_ms,
+        ))
     }
 
     /// `serialize()`.
@@ -2133,6 +2182,119 @@ impl<K: Kv> Ledger<K> {
             self.persist_pool(false);
         }
         json!({ "evicted": true, "rows_deleted": rows, "pooled": self.pool.len() })
+    }
+}
+
+/// `_forgedKey(tx)`: where a refused forgery is recorded, from its own bytes, never under the xid it claims.
+pub fn forged_key(tx: &Value) -> String {
+    let field = |k: &str| tx.get(k).filter(|v| !v.is_null()).cloned().unwrap_or(Value::Null);
+    let body = micromine_body(tx).unwrap_or(Value::Null);
+    let material = jsjson::stringify(&json!({
+        "xid": field("xid"), "nonce": field("nonce"), "type": field("type"), "body": body,
+    }));
+    format!("forged:{}", sha256_hex(material.as_bytes()))
+}
+
+/// What `addSealedBatch` returns: the faces it sealed, the pool left, and the first refusal it met. JS throws
+/// that refusal after sealing, so a caller that sees one must not count `sealed_faces`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealedBatch {
+    pub sealed_faces: usize,
+    pub pooled: usize,
+    pub error: Option<String>,
+}
+
+/// Signature check for `addSealedBatch`: `Some(false)` when the sender's key resolves and the signature does
+/// not verify, `None` when no key resolves.
+pub type SigCheck<'a> = &'a dyn Fn(&Value) -> Option<bool>;
+
+impl<K: Kv> Ledger<K> {
+    /// The pooled blocks' ids, in pool order.
+    pub fn pool_ids(&self) -> Vec<String> {
+        self.pool.iter().map(|&i| self.arena[i].id_text()).collect()
+    }
+
+    /// `addSealedBatch(txs, { validationTimestamp })` under the legacy local seal: pool each tx's block and
+    /// seal every full nine. `verify` is given only when the ledger has an identity (`this.xid`); `at` is the
+    /// ISO time an eviction records. `Err` is the batch-wide throw of a bad signature.
+    pub fn add_sealed_batch(
+        &mut self,
+        txs: &[Value],
+        vt: Option<&Value>,
+        verify: Option<SigCheck>,
+        at: &str,
+        hook: CubeHook,
+    ) -> Result<SealedBatch, String> {
+        let mut first_error: Option<String> = None;
+        for tx in txs {
+            let ckey = content_key(Some(tx));
+            let xkey = tx.get("xid").and_then(Value::as_str).map(|x| format!("xid:{x}"));
+            if ckey.as_ref().is_some_and(|k| self.evicted.contains(k))
+                || xkey.as_ref().is_some_and(|k| self.evicted.contains(k))
+            {
+                continue;
+            }
+            if tx.get("type").and_then(Value::as_str) == Some("anchor")
+                && truthy_opt(tx.get("event"))
+                && truthy_opt(tx.get("hash"))
+            {
+                let akey = format!(
+                    "{}:{}",
+                    js_string(&tx["event"]),
+                    js_string(&tx["hash"])
+                );
+                if self.anchor_keys.contains(&akey) {
+                    continue;
+                }
+                self.anchor_keys.insert(akey);
+            }
+            if let Some(check) = verify {
+                if truthy_opt(tx.get("sig")) && truthy_opt(tx.get("from")) && check(tx) == Some(false) {
+                    return Err(format!(
+                        "Invalid signature for transaction from {}",
+                        js_string(&tx["from"])
+                    ));
+                }
+            }
+            let block = match Block::from_transaction_with(tx, vt, self.now_ms()) {
+                Ok(b) => b,
+                Err(e) => {
+                    if let Some(k) = &ckey {
+                        self.anchor_keys.remove(k);
+                    }
+                    if e.code != Some(RefusalCode::Untyped) {
+                        let ekey = if e.code == Some(RefusalCode::XidMismatch) {
+                            Some(forged_key(tx))
+                        } else {
+                            ckey.clone()
+                        };
+                        if let Some(k) = ekey {
+                            self.evict(&k, &e.message, at);
+                        }
+                    }
+                    first_error.get_or_insert(e.message);
+                    continue;
+                }
+            };
+            let id = block.id_text();
+            let k = block.key();
+            let already = self.pool.iter().any(|&i| self.arena[i].id_text() == id);
+            let row = block.serialize();
+            let i = self.push_block(block);
+            self.blocks.insert(k, i);
+            if already {
+                continue;
+            }
+            self.pool.push(i);
+            let _ = self.kv.batch(vec![KvOp::Put(format!("block:{id}"), row)]);
+            self.persist_pool(false);
+        }
+        let sealed_faces = self.seal_ready_faces(hook)?;
+        Ok(SealedBatch {
+            sealed_faces,
+            pooled: self.pool.len(),
+            error: first_error,
+        })
     }
 }
 
