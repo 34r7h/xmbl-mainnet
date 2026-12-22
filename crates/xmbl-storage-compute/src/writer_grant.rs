@@ -83,7 +83,10 @@ impl WriterGrant {
     /// Does this grant admit `peer` at `now` (unix ms), given the holder's `authorities`?
     pub fn verify(&self, peer: &str, authorities: &[String], now: u64) -> Result<(), String> {
         if !authorities.iter().any(|a| a == &self.by) {
-            return Err(format!("{} is not a writer authority on this node", self.by));
+            return Err(format!(
+                "{} is not a writer authority on this node",
+                self.by
+            ));
         }
         if self.writer != peer {
             return Err(format!("grant is for {}, not {peer}", self.writer));
@@ -133,9 +136,15 @@ mod tests {
         let back = WriterGrant::from_json(&g.to_json()).unwrap();
         assert_eq!(back, g);
         assert_eq!(back.verify(&w, &auth, 1_999), Ok(()));
-        assert!(back.verify(&w, &auth, 2_000).unwrap_err().contains("expired"));
+        assert!(back
+            .verify(&w, &auth, 2_000)
+            .unwrap_err()
+            .contains("expired"));
         let stranger = id(&Keypair::generate_ed25519());
-        assert!(back.verify(&stranger, &auth, 1).unwrap_err().contains("not "));
+        assert!(back
+            .verify(&stranger, &auth, 1)
+            .unwrap_err()
+            .contains("not "));
         assert!(back
             .verify(&w, &[id(&other)], 1)
             .unwrap_err()

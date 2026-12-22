@@ -496,6 +496,7 @@ const put = (crate, name, obj) => {
     { ...good, roles: { contracts: true, compute: true }, resource_caps: { compute_mem_mb: 64 } },
     { ...good, storage_writers: ['12D3KooWa', '12D3KooWb'], compute_lessees: ['12D3KooWc'], dial_timeout_ms: 30000 },
     { ...good, storage_writers: 'p1' }, { ...good, compute_lessees: [1] }, { ...good, dial_timeout_ms: '5s' },
+    { ...good, storage_writer_authorities: ['12D3KooWd'] }, { ...good, storage_writer_authorities: 'p2' },
     { ...good, compute_slots: { slot_mem_mb: 2048, slot_cpus: 2 } }, { ...good, compute_slots: { slot_mem_mb: -1 } },
     { ...good, compute_slots: { slot_mb: 1 } }, { ...good, compute_slots: 'big' },
     { ...good, failure_domain: 'rack-b', roles: { storage: true, compute: true }, resource_caps: { disk_mb: 4096 },

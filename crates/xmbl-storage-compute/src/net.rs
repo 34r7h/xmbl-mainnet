@@ -284,7 +284,10 @@ impl ShardClient {
         payload: Option<Vec<u8>>,
     ) -> Result<(Value, Option<Vec<u8>>), CallError> {
         let key = peer.to_string();
-        if matches!(req.get("op").and_then(Value::as_str), Some("put" | "unref" | "list")) {
+        if matches!(
+            req.get("op").and_then(Value::as_str),
+            Some("put" | "unref" | "list")
+        ) {
             if let Some(g) = lock(&self.grant).clone() {
                 req["grant"] = g;
             }

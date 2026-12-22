@@ -1,0 +1,5 @@
+---
+"@xmbl/core": patch
+---
+
+Storage writer grants. A new config field, `storage_writer_authorities`, lists peer ids whose signed grant admits a writer who is not on `storage_writers`, so a new host can write without each storage peer's config being edited and the peer restarted. A put, unref or list request may carry `grant: { writer, by, expires, sig }`. `expires` is in unix milliseconds. `sig` is hex: the authority's libp2p signature over `xmbl-storage-writer-grant/1\n<by>\n<writer>\n<expires>`. A holder admits the request when `by` is one of its authorities, `writer` is the calling peer, the grant has not expired and the signature verifies. A grant never overrides `acceptPeerPuts` being off. The only way to revoke a grant is to let it expire. In Rust, `xmbl_storage_compute::writer_grant::WriterGrant::sign` makes a grant, `ShardClient::with_grant` or `set_grant` attaches it to every put, unref and list, and `xmbl-node` reports its authorities in `xsc` as `storage.writer_authorities`. Only the Rust `xmbl-node` enforces grants; the JS node accepts the field and ignores it.
