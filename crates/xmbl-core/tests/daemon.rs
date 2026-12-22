@@ -875,6 +875,29 @@ fn daemon_signs_as_the_identity_the_js_keystore_made() {
     let st = ok(&sock, json!({ "op": "status" }));
     assert_eq!(st["address"], made["address"]);
     assert_eq!(st["signing"]["can_sign"], json!(true));
+    // `chain` carries the statement the broker checks (verifyChainClaim): v 1, this node's address, a fresh ts,
+    // signed with the key that address derives from.
+    let ch = ok(&sock, json!({ "op": "chain" }));
+    let (stmt, sig, pk) = (
+        ch["stmt"].as_str().unwrap(),
+        ch["sig"].as_str().unwrap(),
+        ch["pk"].as_str().unwrap(),
+    );
+    assert!(
+        xmbl_identity::mayo::verify_b64(stmt.as_bytes(), sig, pk),
+        "{ch}"
+    );
+    let claim: Value = serde_json::from_str(stmt).unwrap();
+    assert_eq!(claim["v"], json!(1));
+    assert_eq!(claim["node_address"], made["address"]);
+    assert_eq!(
+        json!(xmbl_identity::address_of(pk).unwrap().0),
+        made["address"]
+    );
+    assert_eq!(claim["state_root"], ch["state_root"]);
+    assert_eq!(claim["height"], ch["cube_curve"]["blocks_persisted"]);
+    assert!(claim["ts"].as_str().unwrap().ends_with('Z'), "{claim}");
+    assert_eq!(claim["build"].as_str().map(str::len), Some(64), "{claim}");
     drop(run);
 
     // From the master key file under HOME, with no env (where the JS keystore keeps it).
@@ -1550,4 +1573,379 @@ fn now() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64
+}
+
+/// Start the daemon under `sh`, which passes its own pid as `--ppid` and waits: the shell is the launcher.
+fn start_under_shell(cfg: &Path, lock: &Path, sock: &Path) -> Running {
+    let mut c = Command::new("sh");
+    c.args([
+        "-c",
+        r#""$0" start --config "$1" --ppid $$ & wait"#,
+        BIN,
+        &cfg.display().to_string(),
+    ])
+    .env("XMBL_MACHINE_LOCK", lock)
+    .env_remove("XMBL_ALLOW_COLOCATED_NODES");
+    start_cmd(c, sock)
+}
+
+fn gone_within(pid: i32, within: Duration) -> bool {
+    let until = Instant::now() + within;
+    while Instant::now() < until {
+        // SAFETY: signal 0 only checks the pid.
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
+#[test]
+fn daemon_follows_its_launcher_unless_detached() {
+    let root = scratch("ppid");
+    let lock = root.join("machine.lock");
+    let roles = json!({ "storage": true, "compute": false, "validate": false, "lead": false, "contracts": false });
+    let cfg = write_config(&root, "node-p", roles);
+    let sock = root.join("node-p/node.sock");
+
+    // No --ppid: nothing to detach, which is a success for the caller.
+    let node = start(&cfg, &lock, &sock);
+    assert_eq!(
+        ok(&sock, json!({ "op": "detach" })),
+        json!({ "ok": true, "armed": false })
+    );
+    assert_eq!(run(&cfg, &lock, "stop").status.code(), Some(0));
+    drop(node);
+
+    // The launcher dies: the node stops cleanly within a watch period or two.
+    let shell = start_under_shell(&cfg, &lock, &sock);
+    let pid = ok(&sock, json!({ "op": "status" }))["pid"]
+        .as_i64()
+        .unwrap() as i32;
+    assert_ne!(pid, shell.pid as i32);
+    unsafe { libc::kill(shell.pid as i32, libc::SIGKILL) };
+    assert!(
+        gone_within(pid, Duration::from_secs(10)),
+        "the node outlived its launcher"
+    );
+    assert!(!root.join("node-p/node.pid").exists(), "a clean stop");
+    assert!(!sock.exists(), "a clean stop");
+    drop(shell);
+
+    // Detached first: the node survives its launcher.
+    let shell = start_under_shell(&cfg, &lock, &sock);
+    let pid = ok(&sock, json!({ "op": "status" }))["pid"]
+        .as_i64()
+        .unwrap() as i32;
+    assert_eq!(
+        ok(&sock, json!({ "op": "detach" })),
+        json!({ "ok": true, "armed": true, "was": shell.pid })
+    );
+    assert_eq!(
+        ok(&sock, json!({ "op": "detach" })),
+        json!({ "ok": true, "already": true })
+    );
+    unsafe { libc::kill(shell.pid as i32, libc::SIGKILL) };
+    assert!(
+        !gone_within(pid, Duration::from_secs(7)),
+        "a detached node outlives its launcher"
+    );
+    ok(&sock, json!({ "op": "status" }));
+    assert_eq!(run(&cfg, &lock, "stop").status.code(), Some(0));
+    assert!(gone_within(pid, Duration::from_secs(5)));
+    drop(shell);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn anchors(n: usize, tag: &str) -> Vec<Value> {
+    (0..n)
+        .map(|i| json!({ "event": "task.created", "hash": format!("{tag}{i}"), "ts": i, "xid": format!("x-{tag}{i}") }))
+        .collect()
+}
+
+/// The root a state machine holds after a canonical rebuild of `set`, computed here on its own store.
+fn canonical_root(dir: &Path, set: &[Value]) -> String {
+    let (mut p, _) = xmbl_state_machine::persist::PersistentStateMachine::open(dir, 4).unwrap();
+    p.rebuild_from_canonical(&Value::Array(set.to_vec()), 1.0);
+    let root = p.get_state_root();
+    p.close().unwrap();
+    root
+}
+
+/// The ledger ops the coordinator sends: `ledger_capabilities` vetoes a wipe, `apply_canonical` makes the tree the
+/// canonical set less the durably evicted rows (and leaves the block store alone), a repeat answers `unchanged`,
+/// one write at a time (a second set is refused `busy`, the same set joins, `chain` answers the settled reading
+/// marked `during_write`), `apply_backfill` reads the block rows, `state_tree` reads the tree, `evict` removes keys
+/// from both stores for good, and the tree and the evicted set are the same after a restart. A stored canonical cursor is dropped at boot (this node does not replay the seal log).
+#[test]
+fn daemon_answers_the_coordinators_ledger_ops() {
+    let root = scratch("ldg");
+    let lock = root.join("l.lock");
+    let roles = json!({ "storage": true, "compute": false, "validate": false, "lead": false, "contracts": false });
+    let cfg = write_config(&root, "n", roles);
+    let sock = root.join("n/node.sock");
+    // The ledger store as a JS node left it: one evicted anchor, one block row, a canonical cursor.
+    {
+        let lp = root.join("n/ledger");
+        std::fs::create_dir_all(&lp).unwrap();
+        let mut db = rusty_leveldb::DB::open(
+            &lp,
+            rusty_leveldb::Options {
+                compressor: 1,
+                ..rusty_leveldb::Options::default()
+            },
+        )
+        .unwrap();
+        db.put(b"evicted:task.created:c1", br#"{"reason":"test","at":1}"#)
+            .unwrap();
+        db.put(
+            b"block:b1",
+            json!({ "id": "b1", "tx": { "type": "anchor", "event": "task.created", "hash": "blk1", "ts": 7 } })
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+        db.put(
+            b"canon:cursor",
+            br#"{"gen":"g","seq":3,"root":"r","at":"t","canon_n":3}"#,
+        )
+        .unwrap();
+        db.close().unwrap();
+    }
+    // Every ledger write holds the lock 1.5 s first, so the second write below meets a running one.
+    let mut cmd = node_cmd(&cfg, &lock, "start");
+    cmd.env("XMBL_LEDGER_WRITE_HOLD_MS", "1500");
+    let run = start_cmd(cmd, &sock);
+
+    let caps = ok(&sock, json!({ "op": "ledger_capabilities" }));
+    assert_eq!(
+        caps["capabilities"]["rescues_non_anchor_blocks"],
+        json!(false),
+        "{caps}"
+    );
+    assert_eq!(caps["capabilities"]["appends_canonical"], json!(false));
+    assert_eq!(caps["capabilities"]["requires_typed_anchors"], json!(false));
+    assert_eq!(caps["capabilities"]["canon_digest"], json!("v1"));
+    assert_eq!(
+        caps["canon_cursor"],
+        Value::Null,
+        "the stored cursor is dropped: {caps}"
+    );
+    assert_eq!(caps["writing"], Value::Null);
+    assert_eq!(caps["versions"]["state-machine"], caps["version"]);
+
+    let c0 = ok(&sock, json!({ "op": "chain" }));
+    assert_eq!(c0["cube_curve"]["blocks_persisted"], json!(1), "{c0}");
+    assert_eq!(c0["cube_curve"]["cubes_persisted"], json!(0));
+    assert_eq!(c0["tx_count"], json!(0));
+    assert!(c0.get("stmt").is_none(), "no identity, no signature: {c0}");
+
+    let e = ask(&sock, json!({ "op": "apply_canonical", "anchors": [] })).unwrap();
+    assert_eq!(
+        (e["ok"].clone(), e["error"].clone()),
+        (json!(false), json!("apply_canonical requires anchors[]"))
+    );
+
+    let set = anchors(3, "c");
+    let r = ok(&sock, json!({ "op": "apply_canonical", "anchors": set }));
+    let kept: Vec<Value> = set
+        .iter()
+        .filter(|a| a["hash"] != json!("c1"))
+        .cloned()
+        .collect();
+    let want = canonical_root(&root.join("ref"), &kept);
+    assert_eq!(
+        (
+            r["evicted_skipped"].clone(),
+            r["applied"].clone(),
+            r["state_root"].clone()
+        ),
+        (json!(1), json!(2), json!(want)),
+        "{r}"
+    );
+    assert_eq!(r["state_root_before"], c0["state_root"]);
+    let again = ok(&sock, json!({ "op": "apply_canonical", "anchors": set }));
+    assert_eq!(again["unchanged"], json!(true), "{again}");
+    assert_eq!(again["state_root"], json!(want));
+    let c1 = ok(&sock, json!({ "op": "chain" }));
+    assert_eq!(c1["state_root"], json!(want));
+    assert_eq!(
+        c1["cube_curve"]["blocks_persisted"],
+        json!(1),
+        "the block store is untouched: {c1}"
+    );
+
+    let shape = ok(&sock, json!({ "op": "state_tree" }));
+    assert_eq!(shape["total_keys"], json!(2), "{shape}");
+    assert_eq!(shape["root"], json!(want));
+    let key = ok(
+        &sock,
+        json!({ "op": "state_tree", "key": "anchor:task.created:c0" }),
+    );
+    assert_eq!(
+        (key["mode"].clone(), key["present"].clone()),
+        (json!("key"), json!(true)),
+        "{key}"
+    );
+    let gone = ask(
+        &sock,
+        json!({ "op": "state_tree", "key": "anchor:task.created:c1" }),
+    )
+    .unwrap();
+    assert_eq!(gone["present"], json!(false), "{gone}");
+
+    // One write at a time: a large set holds the lock while a second set is refused and the same set joins.
+    let big = anchors(8000, "z");
+    let (s1, s2, b1, b2) = (sock.clone(), sock.clone(), big.clone(), big.clone());
+    let first = std::thread::spawn(move || {
+        ask(&s1, json!({ "op": "apply_canonical", "anchors": b1 })).unwrap()
+    });
+    let until = Instant::now() + Duration::from_secs(20);
+    while ok(&sock, json!({ "op": "ledger_capabilities" }))["writing"].is_null() {
+        assert!(Instant::now() < until, "the write never showed as running");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let joined = std::thread::spawn(move || {
+        ask(&s2, json!({ "op": "apply_canonical", "anchors": b2 })).unwrap()
+    });
+    let busy = ask(
+        &sock,
+        json!({ "op": "apply_canonical", "anchors": anchors(2, "q") }),
+    )
+    .unwrap();
+    let during = ok(&sock, json!({ "op": "chain" }));
+    let (first, joined) = (first.join().unwrap(), joined.join().unwrap());
+    assert_eq!(
+        (
+            busy["ok"].clone(),
+            busy["busy"].clone(),
+            busy["running"].clone()
+        ),
+        (json!(false), json!(true), json!("apply_canonical")),
+        "{busy}"
+    );
+    assert_eq!(
+        during["during_write"]["op"],
+        json!("apply_canonical"),
+        "{during}"
+    );
+    assert_eq!(
+        during["state_root"],
+        json!(want),
+        "the settled reading, not a half-written tree"
+    );
+    assert_eq!(first["applied"], json!(8000), "{first}");
+    // The JS VerkleStateTree's root for these 8000 keys (`anchor:task.created:z<i>` -> `{ts: i}`).
+    assert_eq!(
+        first["state_root"],
+        json!("7af5528e52b90b7cb7bb12c72ca8d12156d760ed7aec8bed0700351943c7ba4a")
+    );
+    assert_eq!(joined, first);
+
+    let bf = ok(&sock, json!({ "op": "apply_backfill" }));
+    assert_eq!(
+        (bf["scanned"].clone(), bf["failed"].clone()),
+        (json!(1), json!(0)),
+        "{bf}"
+    );
+    assert_eq!(bf["state_root_before"], first["state_root"]);
+    assert_eq!(
+        ok(&sock, json!({ "op": "chain" }))["state_root"],
+        bf["state_root"]
+    );
+
+    // evict: the coordinator's xop channel opens on `evict_op`.
+    assert_eq!(caps["capabilities"]["evict_op"], json!(true));
+    assert_eq!(
+        caps["capabilities"]["eviction_survives_rebuild"],
+        json!(true)
+    );
+    let e = ask(&sock, json!({ "op": "evict" })).unwrap();
+    assert_eq!(
+        (e["ok"].clone(), e["error"].clone()),
+        (
+            json!(false),
+            json!("evict requires keys[] (anchor:<event>:<hash> or <event>:<hash>)")
+        )
+    );
+    let many: Vec<String> = (0..501).map(|i| format!("task.created:m{i}")).collect();
+    let e = ask(&sock, json!({ "op": "evict", "keys": many })).unwrap();
+    assert_eq!(
+        e["error"],
+        json!("evict capped at 500 keys per call (got 501)")
+    );
+    let ev = ok(
+        &sock,
+        json!({ "op": "evict", "keys": ["task.created:blk1", "anchor:task.created:z0", 42], "reason": "bad" }),
+    );
+    assert_eq!(
+        (
+            ev["requested"].clone(),
+            ev["evicted"].clone(),
+            ev["blocks_deleted"].clone(),
+            ev["state_keys_present"].clone(),
+            ev["root_moved"].clone()
+        ),
+        (json!(3), json!(2), json!(1), json!(2), json!(true)),
+        "{ev}"
+    );
+    assert_eq!(ev["state_root_before"], bf["state_root"]);
+    assert_eq!(
+        ev["keys"][0],
+        json!({ "key": "task.created:blk1", "content_key": "task.created:blk1",
+                "state_key": "anchor:task.created:blk1", "evicted": true, "block_deleted": 1, "was_present": true })
+    );
+    assert_eq!(ev["keys"][1]["content_key"], json!("task.created:z0"));
+    assert_eq!(ev["keys"][1]["block_deleted"], json!(0));
+    assert_eq!(ev["keys"][2]["error"], json!("not a key"));
+    // The same tree minus those two keys, built from scratch.
+    assert_eq!(
+        ev["state_root"],
+        json!(canonical_root(&root.join("ref3"), &big[1..]))
+    );
+    let c2 = ok(&sock, json!({ "op": "chain" }));
+    assert_eq!(c2["state_root"], ev["state_root"]);
+    assert_eq!(c2["cube_curve"]["blocks_persisted"], json!(0), "{c2}");
+    let after = ev["state_root"].clone();
+
+    // The tree and the evicted set are on disk: a restart reads back the same root and still refuses z0.
+    let out = run_stop(&cfg, &lock);
+    assert!(out.status.success(), "{out:?}");
+    drop(run);
+    let run = start(&cfg, &lock, &sock);
+    assert_eq!(ok(&sock, json!({ "op": "chain" }))["state_root"], after);
+    let r = ok(
+        &sock,
+        json!({ "op": "apply_canonical", "anchors": anchors(2, "z") }),
+    );
+    assert_eq!(
+        (r["evicted_skipped"].clone(), r["applied"].clone()),
+        (json!(1), json!(1)),
+        "{r}"
+    );
+    assert_eq!(
+        r["state_root"],
+        json!(canonical_root(&root.join("ref2"), &anchors(2, "z")[1..]))
+    );
+    let _ = run_stop(&cfg, &lock);
+    drop(run);
+    let mut db = rusty_leveldb::DB::open(
+        root.join("n/ledger"),
+        rusty_leveldb::Options {
+            compressor: 1,
+            ..rusty_leveldb::Options::default()
+        },
+    )
+    .unwrap();
+    let row: Value =
+        serde_json::from_slice(&db.get(b"evicted:task.created:blk1").unwrap()).unwrap();
+    assert_eq!(row["reason"], json!("bad"));
+    assert!(db.get(b"block:b1").is_none());
+    drop(db);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn run_stop(cfg: &Path, lock: &Path) -> Output {
+    run(cfg, lock, "stop")
 }

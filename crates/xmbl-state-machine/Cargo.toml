@@ -25,3 +25,8 @@ xmbl-identity = { version = "0.1.48", path = "../xmbl-identity" }
 xmbl-cubic-ledger = { version = "0.1.48", path = "../xmbl-cubic-ledger" }
 # persistence: the `state:`, `diff:`, `canon:` and `transactionLog` rows, in the store the JS node keeps
 rusty-leveldb.workspace = true
+
+# The tree's root hashes 8 KiB rows per level: on 64-bit ARM the SHA-256 instructions (sha2's `asm`) make it
+# about four times faster than the portable code (x86 picks SHA-NI at run time without it).
+[target.'cfg(all(target_arch = "aarch64", not(windows)))'.dependencies]
+sha2 = { workspace = true, features = ["asm"] }

@@ -395,6 +395,26 @@ impl PersistentStateMachine {
         self.sm.get_statistics()
     }
 
+    /// The canonical key set's size (`_canonKeys.size`), `None` when no set is held.
+    pub fn canon_count(&self) -> Option<usize> {
+        self.sm.canon_keys().map(|k| k.len())
+    }
+
+    /// [`VerkleStateTree::key_path`](crate::verkle_tree::VerkleStateTree::key_path), a read.
+    pub fn key_path(&mut self, key: &str) -> crate::verkle_tree::KeyPath {
+        self.sm.state_tree.key_path(key)
+    }
+
+    /// [`VerkleStateTree::get_tree_shape`](crate::verkle_tree::VerkleStateTree::get_tree_shape), a read.
+    pub fn tree_shape(
+        &mut self,
+        max_depth: usize,
+        max_nodes: usize,
+        at: &[f64],
+    ) -> Result<crate::verkle_tree::TreeShape, crate::verkle_tree::ShapeError> {
+        self.sm.state_tree.get_tree_shape(max_depth, max_nodes, at)
+    }
+
     /// Every row in the store, in byte order.
     pub fn rows(&mut self) -> Result<Rows, String> {
         let mut it = self.db.new_iter().map_err(|e| e.to_string())?;
