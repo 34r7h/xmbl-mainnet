@@ -2691,6 +2691,38 @@ if (!CHECK && (SNP || !existsSync(snpFile))) {
     await run({ op: 'deploy', as: 'n', wasm: W(SIGS), slots: [], opts: { byteState: true, wordAbi: true } });
     await run({ op: 'call', id: 'n', fn: 'check', args: [], opts: { crypto: { cubicSig } } });
   });
+  // HE host: `go(a, b, o, k)` adds the ciphertexts at a and b into o through env.xmbl_he_add, then returns the
+  // status negated, or on success the i64 at o + k. The data segment holds A = (u [3000, 5], v 2^255 + 17) at 0 and
+  // B = (u [400, 3328], v 9) at 96, n = 2 words of u then v, 32-byte little-endian.
+  const leWord = (x) => { const b = []; let t = BigInt(x); for (let i = 0; i < 32; i++) { b.push(Number(t & 0xffn)); t >>= 8n; } return b; };
+  const HE_DATA = [3000, 5, (1n << 255n) + 17n, 400, 3328, 9].flatMap(leWord);
+  const HE = mod(
+    sect(1, vec([ftype([I32, I32, I32], [I32]), ftype([I32, I32, I32, I32], [I64])])),
+    sect(2, vec([imp('env', 'xmbl_he_add', 0)])),
+    sect(3, vec([[1]])),
+    sect(5, vec([[0x01, 1, 1]])),
+    sect(7, vec([[...wname('memory'), 0x02, 0], exp('go', 1)])),
+    sect(10, vec([func([[1, I32]], [...G(0), ...G(1), ...G(2), ...CALL(0), 0x21, 4, ...G(4), 0x45, 0x04, I64, ...G(2), ...G(3), 0x6a, 0x29, 3, 0, 0x05, 0x42, 0, ...G(4), 0xac, 0x7d, 0x0b])])),
+    sect(11, vec([[0x00, ...C(0), 0x0b, ...uleb(HE_DATA.length), ...HE_DATA]])),
+  );
+  await script('he host', async (run) => {
+    await run({ op: 'deploy', as: 'h', wasm: W(HE), slots: [], opts: { heHost: true } });
+    for (const k of [0, 8, 32, 64]) await run({ op: 'call', id: 'h', fn: 'go', args: [0, 96, 192, k], opts: { he: { n: 2 } } });
+    for (const q of [97, '97', { __bigint__: '97' }, -7, { __bigint__: ((1n << 200n) + 1n).toString() }, 0, '']) await run({ op: 'call', id: 'h', fn: 'go', args: [0, 96, 192, 64], opts: { he: { n: 2, q } } });
+    for (const q of ['0', 1.5, 'abc', { __bigint__: '0' }]) await run({ op: 'call', id: 'h', fn: 'go', args: [0, 96, 192, 0], opts: { he: { n: 2, q } } });
+    await run({ op: 'call', id: 'h', fn: 'go', args: [0, 96, 0, 0], opts: { he: { n: '2' } } });
+    await run({ op: 'call', id: 'h', fn: 'go', args: [0, 96, 192, 0], opts: { he: { n: 1 } } });
+    await run({ op: 'call', id: 'h', fn: 'go', args: [0, 96, 192, 0] });
+    await run({ op: 'call', id: 'h', fn: 'go', args: [0, 96, 192, 0], opts: { he: { n: 0 } } });
+    await run({ op: 'call', id: 'h', fn: 'go', args: [0, 96, 192, 0], opts: { he: { n: -3 } } });
+    await run({ op: 'call', id: 'h', fn: 'go', args: [0, 96, 192, 0], opts: { he: { n: { __bigint__: '2' } } } });
+    await run({ op: 'call', id: 'h', fn: 'go', args: [0, 96, 65536 - 95, 0], opts: { he: { n: 2 } } });
+    await run({ op: 'call', id: 'h', fn: 'go', args: [-1, 96, 192, 0], opts: { he: { n: 2 } } });
+    await run({ op: 'call', id: 'h', fn: 'go', args: [0, 96, 192, 0], opts: { he: { n: 5000 } } });
+    await run({ op: 'call', id: 'h', fn: 'go', args: [0, 96, 192, 0], opts: { he: 'x' } });
+    await run({ op: 'deploy', as: 'n', wasm: W(HE), slots: [], opts: {} });
+    await run({ op: 'call', id: 'n', fn: 'go', args: [0, 96, 192, 0], opts: { he: { n: 2 } } });
+  });
   put('xmbl-storage-compute', 'xcl', { maxMemory: MAX_MEMORY, maxTime: MAX_TIME, scripts });
 }
 

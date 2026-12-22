@@ -388,6 +388,7 @@ impl Contracts {
                 .map(|a| a.iter().map(|x| js_string(&JsVal::from_json(x))).collect())
                 .unwrap_or_default(),
             crypto: req.get("crypto").cloned().unwrap_or(Value::Null),
+            he: req.get("he").cloned().unwrap_or(Value::Null),
             auth: req.get("auth").cloned(),
             deadline: Some(Duration::from_millis(CALL_TIMEOUT_MS)),
             ..CallOpts::default()
@@ -493,9 +494,9 @@ impl Contracts {
                 "contract_ops": true, "anchors_receipts": true, "replays_from_blocks": true,
                 "staged_bigints_tagged": true, "wasm_max_bytes": WASM_MAX, "call_timeout_ms": CALL_TIMEOUT_MS,
                 "hosts": { "byteState": "lng", "wordAbi": "lng", "compose": "lng", "crypto": "lng", "utxo": "lng",
-                           // The JS node answers "wasm" for these four; this node does not carry them (a module that
-                           // imports one is refused at call), so it says so rather than advertise them.
-                           "zk": false, "he": false, "fhe": false, "air": false },
+                           // The JS node answers "wasm" for all four; the ones still false are not carried here (a
+                           // module that imports one is refused at call), so it says so rather than advertise them.
+                           "zk": false, "he": "wasm", "fhe": false, "air": false },
                 "lng_backends": LNG_BACKENDS,
             },
             "state_root": self.root(),

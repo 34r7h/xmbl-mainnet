@@ -34,6 +34,8 @@ pub(crate) struct Stage {
     pub peers_len: usize,
     pub foreign_i32: HashMap<String, i32>,
     pub foreign_word: HashMap<String, String>,
+    /// `ctx.data.he`: the additive-HE public parameters `{ n, q }`.
+    pub he: Value,
 }
 
 /// Which host ABIs this frame composes (`parts` and `inits` in `_runFrame`).
@@ -94,6 +96,7 @@ enum HostFn {
     SendWord,
     CubicSig,
     Mayo,
+    HeAdd,
 }
 
 struct HostState {
@@ -104,6 +107,8 @@ struct HostState {
     ready: bool,
     err: Option<String>,
     limits: StoreLimits,
+    /// The HE binding's `(n, q)`, fixed when the binding is made (the JS init reads `ctx.data.he` once).
+    he: Option<(i32, BigInt)>,
 }
 
 /// The sandbox limits: `ComputeRuntime({ maxMemory, maxTime })`.
@@ -553,6 +558,40 @@ fn host_call(caller: &mut Caller<'_, HostState>, f: HostFn, a: &[JsVal]) -> Resu
             };
             Ok(Num(if ok { 1.0 } else { 0.0 }))
         }
+        HostFn::HeAdd => {
+            let (ap, bp, op) = (num(a, 0)?, num(a, 1)?, num(a, 2)?);
+            let Some((n, q)) = caller.data().he.clone() else {
+                return Ok(Num(1.0));
+            };
+            if n <= 0 {
+                return Ok(Num(1.0));
+            }
+            let Some(m) = mem else { return Ok(Num(1.0)) };
+            let v = m.data_mut(&mut *caller);
+            let span = (f64::from(n) + 1.0) * WORD as f64;
+            let len = v.len() as f64;
+            for p in [ap, bp, op] {
+                if p < 0.0 || p + span > len {
+                    return Ok(Num(2.0));
+                }
+            }
+            // `v[ptr + i]` past an integral offset is `undefined`, which `BigInt(...)` refuses.
+            if [ap, bp, op].iter().any(|p| p.fract() != 0.0) {
+                return Err("Cannot convert undefined to a BigInt".into());
+            }
+            if q.is_zero() {
+                return Err("Division by zero".into());
+            }
+            let (ap, bp, op) = (ap as usize, bp as usize, op as usize);
+            let n = n as usize;
+            let sum: Vec<BigInt> = (0..=n)
+                .map(|i| (word_at(v, ap + i * WORD) + word_at(v, bp + i * WORD)) % &q)
+                .collect();
+            for (i, x) in sum.iter().enumerate() {
+                put_word(v, op + i * WORD, &js_mod(x, &q));
+            }
+            Ok(Num(0.0))
+        }
     }
 }
 
@@ -596,14 +635,62 @@ fn host_table(abis: &Abis) -> HashMap<&'static str, HostFn> {
         t.insert("env.xmbl_cubic_sig_verify", HostFn::CubicSig);
         t.insert("env.xmbl_mayo_verify", HostFn::Mayo);
     }
+    if abis.he {
+        t.insert("env.xmbl_he_add", HostFn::HeAdd);
+    }
     t
+}
+
+/// A JS value's truthiness.
+fn js_truthy(v: &JsVal) -> bool {
+    match v {
+        JsVal::Undefined | JsVal::Null => false,
+        JsVal::Bool(b) => *b,
+        JsVal::Num(x) => *x != 0.0 && !x.is_nan(),
+        JsVal::Str(s) => !s.is_empty(),
+        JsVal::Big(b) => !b.is_zero(),
+        JsVal::Json(_) => true,
+    }
+}
+
+/// The HE init's reading of `ctx.data.he`: `n = he.n | 0`, `q = he.q ? BigInt(he.q) : 3329n`. A `q` that `BigInt`
+/// refuses fails the call, as the JS init's throw does.
+fn he_params(he: &Value) -> Result<(i32, BigInt), String> {
+    let field = |k: &str| he.get(k).map_or(JsVal::Undefined, JsVal::from_json);
+    // `he.n | 0` on a BigInt is a mixed-type `|`, not a number conversion.
+    let n = match field("n") {
+        JsVal::Big(_) => {
+            return Err("Cannot mix BigInt and other types, use explicit conversions".into())
+        }
+        v => js::to_int32(js::to_number(&v)?),
+    };
+    let q = field("q");
+    let q = if js_truthy(&q) {
+        js::bigint_ctor(&q)?
+    } else {
+        BigInt::from(3329)
+    };
+    Ok((n, q))
+}
+
+/// `((x % q) + q) % q` with JS BigInt's truncating remainder.
+fn js_mod(x: &BigInt, q: &BigInt) -> BigInt {
+    ((x % q) + q) % q
+}
+
+/// `writeWord`: the low 32 bytes of `t`'s two's-complement form, little-endian.
+fn put_word(v: &mut [u8], p: usize, t: &BigInt) {
+    let full = (BigInt::from(1) << (WORD * 8)) - 1;
+    let (_, le) = (t & &full).to_bytes_le();
+    v[p..p + WORD].fill(0);
+    let k = le.len().min(WORD);
+    v[p..p + k].copy_from_slice(&le[..k]);
 }
 
 /// The capability hosts a Rust node does not carry. A JS node binds these only when the guest declares the import,
 /// so a contract that sets the flag but never imports the function runs here too.
-const NOT_CARRIED: [(&str, &str); 6] = [
+const NOT_CARRIED: [(&str, &str); 5] = [
     ("env.xmbl_zk_verify", "zk"),
-    ("env.xmbl_he_add", "he"),
     ("env.xmbl_fhe_add", "fhe"),
     ("env.xmbl_fhe_mul", "fhe"),
     ("env.xmbl_fhe_digest", "fhe"),
@@ -659,7 +746,6 @@ pub(crate) fn execute(
     for (name, host) in NOT_CARRIED {
         let flagged = match host {
             "zk" => abis.zk,
-            "he" => abis.he,
             "fhe" => abis.fhe,
             _ => abis.air,
         };
@@ -669,6 +755,11 @@ pub(crate) fn execute(
             ));
         }
     }
+    let he = if abis.he && declared.iter().any(|d| d == "env.xmbl_he_add") {
+        Some(he_params(&stage.he)?)
+    } else {
+        None
+    };
     let table = host_table(&abis);
     let mut linker = <Linker<HostState>>::new(engine);
     for (i, imp) in module.imports().enumerate() {
@@ -717,6 +808,7 @@ pub(crate) fn execute(
         limits: StoreLimitsBuilder::new()
             .memory_size((limits.max_pages * PAGE) as usize)
             .build(),
+        he,
     };
     let mut store = Store::new(engine, state);
     store.limiter(|s| &mut s.limits);
@@ -862,6 +954,7 @@ pub fn run_job(
         limits: StoreLimitsBuilder::new()
             .memory_size((limits.max_pages * PAGE) as usize)
             .build(),
+        he: None,
     };
     let mut store = Store::new(&engine, state);
     store.limiter(|s| &mut s.limits);

@@ -65,6 +65,7 @@ fn call_opts(o: &Value) -> Result<CallOpts, String> {
             })
             .unwrap_or_default(),
         crypto: o.get("crypto").cloned().unwrap_or(Value::Null),
+        he: o.get("he").cloned().unwrap_or(Value::Null),
         auth: o.get("auth").cloned(),
         fee: bigint_or_zero(o.get("fee"))?,
         max_frames: o.get("maxFrames").and_then(Value::as_u64).unwrap_or(0) as usize,

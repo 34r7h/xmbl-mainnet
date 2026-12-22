@@ -204,6 +204,8 @@ pub struct CallOpts {
     pub inputs: Vec<String>,
     /// The staged signatures the crypto host verifies against (`opts.crypto`).
     pub crypto: Value,
+    /// The additive-HE public parameters `{ n, q }` (`opts.he`).
+    pub he: Value,
     /// A delegation presentation (`opts.auth`): a Rust node has no authorizer, so a gated call fails closed.
     pub auth: Option<Value>,
     pub fee: BigInt,
@@ -673,6 +675,9 @@ impl ContractHost {
         }
         if c.opts.crypto_host && crate::js::truthy(Some(&opts.crypto)) {
             stage.crypto = opts.crypto.clone();
+        }
+        if c.opts.he_host && crate::js::truthy(Some(&opts.he)) {
+            stage.he = opts.he.clone();
         }
         let abis = Abis {
             byte_state: c.opts.byte_state,
