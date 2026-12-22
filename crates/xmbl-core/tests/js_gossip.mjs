@@ -42,6 +42,7 @@ const out = (o) => process.stdout.write(JSON.stringify(o) + '\n');
 out({ ready: true, peer: xn.getPeerId().toString(), address: self, addrs: xn.getAddresses().map(String).filter((a) => !a.includes('p2p-circuit')) });
 
 let impostor = null;
+const heard = [];
 const cmds = {
   // Announce someone else's address every second (a second node on the same keystore).
   impersonate: async ({ address, roles: r }) => {
@@ -58,6 +59,11 @@ const cmds = {
   raw_presence: async ({ address }) => rawPresence.get(address) || null,
   set_extra: async ({ fields }) => { extra = fields || {}; announce(); return true; },
   can_batch: async () => everyLivePeerHas(peerRegistry, self, 'batch', 20000),
+  // Pubsub as the JS control socket's publish/subscribe use it (XNNode floodsub, JSON payloads); heard messages
+  // queue until `heard` takes them.
+  sub: async ({ topic }) => { await xn.subscribe(topic); xn.on(`message:${topic}`, (data) => heard.push({ topic, data })); return true; },
+  pub: async ({ topic, data }) => { await xn.publish(topic, data); return true; },
+  heard: async () => heard.splice(0),
   quit: async () => { setTimeout(async () => { clearInterval(timer); clearInterval(impostor); await xn.stop?.(); process.exit(0); }, 10); return true; },
 };
 

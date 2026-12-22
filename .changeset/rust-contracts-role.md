@@ -12,5 +12,5 @@ boot, and stuck raw txs and this node's reports are re-gossiped by the validatio
 `identity_status`, `zk`, `publish`, `subscribe` and `compute_job` (wasm jobs metered to `resource_caps`, also over
 `compute:job_request` / `compute:job_response`) new. Coordinator checklist: 29 of 29.
 Not on the Rust node: the zk / he / fhe / air contract host ABIs (`contracts` reports them false), zk commitments
-(`zk` reports enabled false), and relay as a live module. Rust to JS pubsub (gossipsub with floodsub support) has no
-cross-implementation test.
+(`zk` reports enabled false), and relay as a live module. Pubsub and compute jobs cross to a JS (floodsub) node
+both ways (tested).

@@ -3591,3 +3591,97 @@ fn daemon_answers_every_js_control_op() {
     drop(a);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// The daemon's `publish` / `subscribe` and its compute topics with a JS node's floodsub (XNNode, as the JS control
+/// socket uses it): JS hears what the daemon publishes, the daemon's `subscribe` stream hears what JS publishes, and
+/// a JS `compute:job_request` is run by the daemon and answered on `compute:job_response`.
+#[test]
+fn daemon_pubsub_and_compute_jobs_with_a_js_node() {
+    let Some(script) = js_gossip_peer() else {
+        return;
+    };
+    let root = scratch("jspub");
+    let roles = json!({ "storage": true, "compute": true });
+    let mut cfg: Value =
+        serde_json::from_str(&std::fs::read_to_string(write_config(&root, "a", roles)).unwrap())
+            .unwrap();
+    cfg["resource_caps"] = json!({ "disk_mb": 64, "compute_cpu_ms": 400, "compute_mem_mb": 64 });
+    let cfg_a = root.join("a.json");
+    std::fs::write(&cfg_a, cfg.to_string()).unwrap();
+    let sock = root.join("a/node.sock");
+    let mut c = node_cmd(&cfg_a, &root.join("a.lock"), "start");
+    c.args(["--ppid", &std::process::id().to_string()])
+        .env("HOME", &root)
+        .env("XMBL_MDNS", "0")
+        .env_remove("HANDOFF_XMBL_MASTER_KEY");
+    let a = start_cmd(c, &sock);
+    let mut js = JsGossip::spawn(&script, "xmbjs0000000000000000000000000000000000000");
+    let addr = ok(&sock, json!({ "op": "addrs" }))["addrs"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    js.call(json!({ "cmd": "connect", "addr": addr }));
+    js.call(json!({ "cmd": "sub", "topic": "relay:xmbl-js" }));
+    js.call(json!({ "cmd": "sub", "topic": "compute:job_response" }));
+    let heard = |js: &mut JsGossip, want: &dyn Fn(&Value) -> bool| -> Option<Value> {
+        js.call(json!({ "cmd": "heard" }))
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| want(m))
+            .cloned()
+    };
+
+    // daemon -> JS
+    let until = Instant::now() + Duration::from_secs(30);
+    let got = loop {
+        assert!(Instant::now() < until, "JS never heard the daemon");
+        ok(
+            &sock,
+            json!({ "op": "publish", "topic": "relay:xmbl-js", "data": { "from": "rust" } }),
+        );
+        std::thread::sleep(Duration::from_millis(300));
+        if let Some(m) = heard(&mut js, &|m| m["topic"] == "relay:xmbl-js") {
+            break m;
+        }
+    };
+    assert_eq!(got["data"], json!({ "from": "rust" }));
+
+    // JS -> daemon's subscribe stream
+    let rx = subscribe(&sock, "relay:xmbl-rs");
+    let until = Instant::now() + Duration::from_secs(30);
+    let got = loop {
+        assert!(Instant::now() < until, "the daemon never heard JS");
+        js.call(json!({ "cmd": "pub", "topic": "relay:xmbl-rs", "data": { "from": "js" } }));
+        if let Ok(m) = rx.recv_timeout(Duration::from_millis(300)) {
+            break m;
+        }
+    };
+    assert_eq!(
+        got,
+        json!({ "ok": true, "event": "message", "topic": "relay:xmbl-rs", "data": { "from": "js" } })
+    );
+
+    // a JS client's compute job, run by the daemon
+    let job = json!({ "jobId": "j-js", "wasmCode": b64(ADD_WASM), "functionName": "add", "args": [20, 22] });
+    let until = Instant::now() + Duration::from_secs(30);
+    let got = loop {
+        assert!(Instant::now() < until, "no compute:job_response for JS");
+        js.call(json!({ "cmd": "pub", "topic": "compute:job_request", "data": job }));
+        std::thread::sleep(Duration::from_millis(300));
+        if let Some(m) = heard(&mut js, &|m| m["data"]["jobId"] == "j-js") {
+            break m;
+        }
+    };
+    assert_eq!(
+        (&got["data"]["ok"], &got["data"]["result"]),
+        (&json!(true), &json!(42)),
+        "{got}"
+    );
+    assert_eq!(got["data"]["metrics"]["killed"], json!(false), "{got}");
+    let x = ok(&sock, json!({ "op": "xsc" }));
+    assert!(x["compute"]["jobs_run"].as_u64().unwrap() >= 1, "{x}");
+    drop(js);
+    drop(a);
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -201,5 +201,7 @@ drops the listener, not the topic, as JS); `compute_job` and the `compute:job_re
 topics (`ComputeNode.runJob`: wasm on the XCL engine, metered to `resource_caps.compute_cpu_ms` and
 `compute_mem_mb`, no imports, a killed job billed, the market price). Not on the Rust node: zk commitments (`zk`
 reports `enabled: false`), the circuit relay as a `modules` row reports `live: false`, and the zk / he / fhe / air
-contract host ABIs. Pubsub with a JS node is gossipsub with floodsub support (`xmbl-networking`), tested Rust to
-Rust only; the validation retry sweep matches JS by reading, with no test of its own.
+contract host ABIs. Pubsub with a JS node is gossipsub with floodsub support (`xmbl-networking`):
+`daemon_pubsub_and_compute_jobs_with_a_js_node` has a JS XNNode hear the daemon's `publish`, the daemon's `subscribe`
+hear JS, and a JS `compute:job_request` answered on `compute:job_response`. The validation retry sweep matches JS by
+reading, with no test of its own.
