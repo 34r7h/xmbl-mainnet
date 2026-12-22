@@ -357,3 +357,62 @@ fn mdns_finds_a_lan_peer_when_on_and_holds_no_socket_when_off() {
     a.shutdown();
     b.shutdown();
 }
+
+#[test]
+fn restarted_peer_drops_stale_known_addrs() {
+    let a = node();
+    let key_b = Keypair::generate_ed25519();
+    let peer_b = key_b.public().to_peer_id();
+
+    let b1 = NetNode::start(key_b.clone(), opts(false)).unwrap();
+    let addr_b1 = tcp_addr(&b1);
+    block_on(b1.dial(tcp_addr(&a))).expect("b1 dials a");
+    let until = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < until {
+        if block_on(a.known_addrs(peer_b)).unwrap().contains(&addr_b1) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        block_on(a.known_addrs(peer_b)).unwrap().contains(&addr_b1),
+        "a learned b1's address"
+    );
+
+    b1.shutdown();
+    let until = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < until && block_on(a.peers()).unwrap().contains(&peer_b) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        block_on(a.live_addrs(peer_b)).unwrap().is_empty(),
+        "live_addrs is empty while disconnected"
+    );
+
+    // Restart b with the same peer key on a new port; b2 dials a.
+    let b2 = NetNode::start(key_b, opts(false)).unwrap();
+    let addr_b2 = tcp_addr(&b2);
+    assert_ne!(addr_b1, addr_b2);
+    block_on(b2.dial(tcp_addr(&a))).expect("b2 dials a");
+
+    let until = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < until {
+        if block_on(a.live_addrs(peer_b)).unwrap().contains(&addr_b2) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let known = block_on(a.known_addrs(peer_b)).unwrap();
+    let live = block_on(a.live_addrs(peer_b)).unwrap();
+    assert!(
+        known.contains(&addr_b2) && !known.contains(&addr_b1),
+        "known_addrs kept only live addr: known={known:?} old={addr_b1} new={addr_b2}"
+    );
+    assert!(
+        live.contains(&addr_b2) && !live.contains(&addr_b1),
+        "live_addrs kept only live addr: live={live:?} old={addr_b1} new={addr_b2}"
+    );
+
+    b2.shutdown();
+    a.shutdown();
+}

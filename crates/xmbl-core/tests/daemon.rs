@@ -4249,3 +4249,127 @@ fn daemon_repair_does_not_drop_concurrent_client_reads_with_holder_down() {
     drop(_a);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn presence_drops_stale_addresses_after_peer_restart() {
+    let root = scratch("prs");
+    let roles = json!({ "storage": true, "compute": false, "validate": false, "lead": false, "contracts": false, "relay": false });
+    let mk_id = |name: &str, pk_bytes: &[u8], pk_b64: &str| {
+        let p = root.join(format!("keys/{name}/xmbl.json"));
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(
+            &p,
+            json!({
+                "address": js_address(pk_bytes),
+                "public_key": pk_b64,
+                "secret_key_encrypted": "not read"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        p
+    };
+    let id_a = mk_id("a", b"NODE-A-PK", "Tk9ERS1BLVBL");
+    let id_b = mk_id("b", b"NODE-B-PK", "Tk9ERS1CLVBL");
+
+    let mut cfg_a_val: Value = serde_json::from_str(
+        &std::fs::read_to_string(write_config(&root, "a", roles.clone())).unwrap(),
+    )
+    .unwrap();
+    cfg_a_val["identity_path"] = json!(id_a.display().to_string());
+    cfg_a_val["listen_addrs"] = json!(["/ip4/127.0.0.1/tcp/0"]);
+    let cfg_a = root.join("a.json");
+    std::fs::write(&cfg_a, cfg_a_val.to_string()).unwrap();
+    let (lock_a, sock_a) = (root.join("a.lock"), root.join("a/node.sock"));
+    let a = start(&cfg_a, &lock_a, &sock_a);
+    let addr_a = ok(&sock_a, json!({ "op": "addrs" }))["addrs"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // b bootstraps onto a and listens on an ephemeral port; restarting b keeps its identity and peer key on a new port.
+    let mut cfg_b_val: Value =
+        serde_json::from_str(&std::fs::read_to_string(write_config(&root, "b", roles)).unwrap())
+            .unwrap();
+    cfg_b_val["identity_path"] = json!(id_b.display().to_string());
+    cfg_b_val["listen_addrs"] = json!(["/ip4/127.0.0.1/tcp/0"]);
+    cfg_b_val["bootstrap_peers"] = json!([addr_a]);
+    let cfg_b = root.join("b.json");
+    std::fs::write(&cfg_b, cfg_b_val.to_string()).unwrap();
+    let (lock_b, sock_b) = (root.join("b.lock"), root.join("b/node.sock"));
+
+    let b1 = start(&cfg_b, &lock_b, &sock_b);
+    let b_xmbl_addr = ok(&sock_b, json!({ "op": "status" }))["address"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let b_peer_id = ok(&sock_b, json!({ "op": "status" }))["peer_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let addr_b1 = ok(&sock_b, json!({ "op": "addrs" }))["addrs"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Wait until a sees b1's presence with addr_b1.
+    let wait_presence = |want: &str| -> Vec<String> {
+        let until = Instant::now() + Duration::from_secs(25);
+        let mut last = Vec::new();
+        while Instant::now() < until {
+            let p = ok(&sock_a, json!({ "op": "presence" }));
+            if let Some(arr) = p["peers"][&b_xmbl_addr]["multiaddrs"].as_array() {
+                last = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect();
+                if last.iter().any(|s| s == want) {
+                    return last;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        panic!("presence for {b_xmbl_addr} never showed {want}; last={last:?}");
+    };
+    let seen1 = wait_presence(&addr_b1);
+    assert_eq!(seen1, vec![addr_b1.clone()]);
+
+    // Stop b1 cleanly and restart b2 on the same data_dir/config (same peer_id, new port).
+    assert_eq!(run(&cfg_b, &lock_b, "stop").status.code(), Some(0));
+    assert_eq!(b1.exit_code(Duration::from_secs(5)), Some(0));
+    let until = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < until {
+        let peers = ok(&sock_a, json!({ "op": "peers" }))["peers"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if !peers.iter().any(|p| p.as_str() == Some(b_peer_id.as_str())) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let b2 = start(&cfg_b, &lock_b, &sock_b);
+    assert_eq!(
+        ok(&sock_b, json!({ "op": "status" }))["peer_id"],
+        json!(b_peer_id)
+    );
+    let addr_b2 = ok(&sock_b, json!({ "op": "addrs" }))["addrs"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(addr_b1, addr_b2, "restarted peer got a new port");
+
+    let seen2 = wait_presence(&addr_b2);
+    assert_eq!(
+        seen2,
+        vec![addr_b2.clone()],
+        "restarted peer must be announced with only its live address (stale={addr_b1})"
+    );
+
+    for (cfg, lock, n) in [(&cfg_b, &lock_b, b2), (&cfg_a, &lock_a, a)] {
+        assert_eq!(run(cfg, lock, "stop").status.code(), Some(0));
+        assert_eq!(n.exit_code(Duration::from_secs(5)), Some(0));
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
