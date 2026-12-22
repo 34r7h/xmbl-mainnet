@@ -833,7 +833,10 @@ impl Block {
         validate_transaction(tx)?;
         let body = consensus_body(Some(tx)).ok_or_else(|| Refusal {
             code: None,
-            message: format!("untyped {}: no consensus body", js_string(tx.get("type").unwrap_or(&Value::Null))),
+            message: format!(
+                "untyped {}: no consensus body",
+                js_string(tx.get("type").unwrap_or(&Value::Null))
+            ),
         })?;
         let hash = sha256_hex(body.as_bytes());
         let id = hash[..16].to_string();
@@ -2187,7 +2190,12 @@ impl<K: Kv> Ledger<K> {
 
 /// `_forgedKey(tx)`: where a refused forgery is recorded, from its own bytes, never under the xid it claims.
 pub fn forged_key(tx: &Value) -> String {
-    let field = |k: &str| tx.get(k).filter(|v| !v.is_null()).cloned().unwrap_or(Value::Null);
+    let field = |k: &str| {
+        tx.get(k)
+            .filter(|v| !v.is_null())
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
     let body = micromine_body(tx).unwrap_or(Value::Null);
     let material = jsjson::stringify(&json!({
         "xid": field("xid"), "nonce": field("nonce"), "type": field("type"), "body": body,
@@ -2228,7 +2236,10 @@ impl<K: Kv> Ledger<K> {
         let mut first_error: Option<String> = None;
         for tx in txs {
             let ckey = content_key(Some(tx));
-            let xkey = tx.get("xid").and_then(Value::as_str).map(|x| format!("xid:{x}"));
+            let xkey = tx
+                .get("xid")
+                .and_then(Value::as_str)
+                .map(|x| format!("xid:{x}"));
             if ckey.as_ref().is_some_and(|k| self.evicted.contains(k))
                 || xkey.as_ref().is_some_and(|k| self.evicted.contains(k))
             {
@@ -2238,18 +2249,17 @@ impl<K: Kv> Ledger<K> {
                 && truthy_opt(tx.get("event"))
                 && truthy_opt(tx.get("hash"))
             {
-                let akey = format!(
-                    "{}:{}",
-                    js_string(&tx["event"]),
-                    js_string(&tx["hash"])
-                );
+                let akey = format!("{}:{}", js_string(&tx["event"]), js_string(&tx["hash"]));
                 if self.anchor_keys.contains(&akey) {
                     continue;
                 }
                 self.anchor_keys.insert(akey);
             }
             if let Some(check) = verify {
-                if truthy_opt(tx.get("sig")) && truthy_opt(tx.get("from")) && check(tx) == Some(false) {
+                if truthy_opt(tx.get("sig"))
+                    && truthy_opt(tx.get("from"))
+                    && check(tx) == Some(false)
+                {
                     return Err(format!(
                         "Invalid signature for transaction from {}",
                         js_string(&tx["from"])
