@@ -20,6 +20,9 @@ libp2p-stream = { version = "0.2.0-alpha", optional = true }
 futures = { version = "0.3", optional = true }
 tokio = { version = "1", optional = true, features = ["rt-multi-thread", "sync", "time", "macros", "net", "io-util"] }
 
+[dev-dependencies]
+socket2 = { version = "0.5", features = ["all"] }
+
 [features]
 default = []
 # The libp2p node (tcp + noise + yamux, identify, ping, raw protocol streams). Needs a newer toolchain than the

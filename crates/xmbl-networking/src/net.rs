@@ -392,7 +392,10 @@ async fn run(
                         }
                         book.entry(p).or_default().insert(addr.clone());
                     }
-                    let opts = DialOpts::unknown_peer_id().address(addr.clone()).build();
+                    // A new local port per dial: reusing the listen port (libp2p's default) gives every redial to one address
+                    // the same 4-tuple, which macOS refuses with EADDRINUSE while the last connection is in TIME_WAIT, and
+                    // libp2p-tcp only falls back to a new port on EADDRNOTAVAIL. Nothing here hole-punches, so reuse buys nothing.
+                    let opts = DialOpts::unknown_peer_id().address(addr.clone()).allocate_new_port().build();
                     let id = opts.connection_id();
                     match swarm.dial(opts) {
                         Ok(()) => { dials.insert(id, tx); }
@@ -412,7 +415,7 @@ async fn run(
                     let first = !connects.contains_key(&peer);
                     connects.entry(peer).or_default().push(tx);
                     if first {
-                        if let Err(e) = swarm.dial(DialOpts::peer_id(peer).addresses(addrs).build()) {
+                        if let Err(e) = swarm.dial(DialOpts::peer_id(peer).addresses(addrs).allocate_new_port().build()) {
                             for tx in connects.remove(&peer).unwrap_or_default() {
                                 let _ = tx.send(Err(format!("dial {peer}: {e}")));
                             }
