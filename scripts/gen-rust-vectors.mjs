@@ -1991,18 +1991,19 @@ if (!CHECK && (SNP || !existsSync(snpFile))) {
     n.wf = new ConsensusWorkflow({ dbPath: join(dir, 'xpc'), xid: n.led.xid, xclt: n.led,
       batchSealer: (t, o) => n.lw.handleFinalizedTx(t, o), finalizes: true, getPublicKeyByAddress: resolve, getLiveLeaders: live });
     const emit = n.wf.emit.bind(n.wf);
-    n.wf.emit = (ev, d) => { n.events.push([ev, evSummary(ev, d)]); return emit(ev, d); };
+    // an event's payload is stringified when it is emitted: its task objects are live and change after
+    n.wf.emit = (ev, d) => { n.events.push(JSON.stringify([ev, evSummary(ev, d)])); return emit(ev, d); };
     n.lw.start(n.wf);
     n.ready = await n.wf.ready;
     await settle();
     n.vw = new ValidationWorker({ workflow: n.wf, identityAddress: ident.address, onValidationCompleted: (r) => n.validations.push(r) });
     n.vw.on('validation:reported', ({ rawTxId, taskId, validatorId, timestamp }) => {
-      n.events.push(['validation:reported', { rawTxId, taskId, validatorId, timestamp }]);
+      n.events.push(JSON.stringify(['validation:reported', { rawTxId, taskId, validatorId, timestamp }]));
       n.applied.add(`${rawTxId}:${validatorId}`);
       n.myReports.set(rawTxId, { rawTxId, taskId, validatorId, timestamp });
       n.out.push({ type: 'validation_report', rawTxId, taskId, validatorId, timestamp, ts: Date.now() });   // gossip.js broadcastValidationReport
     });
-    n.vw.on('validation:rejected', (d) => n.events.push(['validation:rejected', d]));
+    n.vw.on('validation:rejected', (d) => n.events.push(JSON.stringify(['validation:rejected', d])));
     n.vw.start();
     await settle();
     n.applyReport = async (rawTxId, taskId, timestamp, validatorId) => {
@@ -2083,7 +2084,7 @@ if (!CHECK && (SNP || !existsSync(snpFile))) {
   const record = async (step, nodes, solo = false) => {
     step.nodes = {};
     for (const n of nodes) {
-      step.nodes[n.name] = { events: n.events.splice(0).map((e) => JSON.stringify(e)).sort(), outbox: n.out.slice(), mem: memOf(n),
+      step.nodes[n.name] = { events: n.events.splice(0).sort(), outbox: n.out.slice(), mem: memOf(n),
         mempool: diff(`${n.name}/mempool`, await dumpDb(n.wf.mempool.db)), ledger: diff(`${n.name}/ledger`, await dumpDb(n.led.db)) };
       if (solo) n.out.length = 0;
     }
