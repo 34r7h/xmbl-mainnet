@@ -1,5 +1,15 @@
 # @xmbl/contracts
 
+## 0.1.53
+
+### Patch Changes
+
+- @xmbl/identity@0.1.53
+- @xmbl/lng@0.1.53
+- @xmbl/state-machine@0.1.53
+- @xmbl/storage-compute@0.1.53
+- @xmbl/zero-knowledge@0.1.53
+
 ## 0.1.52
 
 ### Patch Changes
