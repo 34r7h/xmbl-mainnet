@@ -104,8 +104,8 @@ attestation decision until the chain check is ported.
   `rehydration`, `restart-append`, `state-diff-confinement`, `verkle-integration` run it on LevelDB over the
   JS cubic-ledger `Ledger` and its events. `StateMachine`, its LevelDB store and the `Ledger` are ported (above),
   and the daemon hands each sealed cube to the state machine; these suites drive the JS objects themselves.
-- **networking** (12): libp2p — `node.js` (join, random walk, mDNS, WAN discovery, peer cache;
-  dial, accept, streams, the circuit relay server and client and dcutr ARE ported as `xmbl_networking::net`, feature
+- **networking** (12): libp2p — `node.js` (join, random walk, peer cache;
+  dial, accept, streams, WebSockets, kad-dht on `/xmbl/kad/1.0.0`, mDNS, the circuit relay server and client and dcutr ARE ported as `xmbl_networking::net`, feature
   `net`, and the relay election as `xmbl_core::daemon::relay_server`), `@libp2p/crypto` keys (`peer-identity`), `@multiformats/multiaddr` (`own-logic`, `join-warn-throttle`
   via `discovery.js`).
 - **zero-knowledge** (2): `air` and `xzk` test the AIR/FRI prover (`air.js` 354 + `fri.js` 306 + `xzk.js` 120 lines,
@@ -192,6 +192,7 @@ every row below is done. Each row is an op or role those callers depend on, the 
 | 28 | `XPC_CONSENSUS_V2=1` (the launcher always sets it): no local seal on a count; L1 and L2 seal rounds agree the face and cube sets over `seal_proposal` gossip (`sealAgreedBlocks`, `sealAgreedCube`, `pool:pendingfaces`, agreed faces replayed at boot), and the validation retry sweep | seal stamps `k: 'a'`, `c` | done (quorum a strict majority of `XPC_LEAD_ALLOWLIST`, one when unset; the agreed keyspace byte-identical to the JS ledger's; an agreed face does not count in `faces_sealed_since_boot`, as JS) |
 | 29 | every op of `packages/core/control-socket.js` (35 `case` ops and `subscribe`) | no `unknown op` | done (`daemon_answers_every_js_control_op` reads the op list from the JS source; also `wallet`, `leaders`, `list_cube_keys`, `earnings`, `modules`, `identity_status`, `zk`, `publish`, `subscribe` and `compute_job` with the JS replies) |
 | 30 | WebSockets: listen on a `/ws` listen address; dial `/ws`, `/wss` and `/tls/ws` by IP or DNS name, including the JS `/http-path/<path>` form a broker's `mesh_join` gives (`/dns4/h/tcp/443/tls/ws/http-path/xmbl-p2p/p2p/<id>`) | `connect` that address, peers on both ends | done (`daemon_dials_tls_ws_http_path_and_listens_on_ws`: through a TLS WebSocket reverse proxy, as the broker's nginx; the certificate checked against the webpki roots and `XMBL_TLS_CA_FILE`, an untrusted one refused; a JS node and the daemon over `/ws` both ways. `/wss` listening is not: it needs a server certificate, which the proxy holds) |
+| 31 | Peer discovery: kad-dht on the mesh's own `/xmbl/kad/1.0.0` (server mode, every address kept, as the JS `passthroughMapper`), mDNS unless `XMBL_MDNS=0`, every discovered peer dialled once, `connect` to a peer with no known address asks the DHT | peers found that no one gave the node | done (`xmbl-networking/tests/discovery.rs`: Rust nodes given only a hub meet; two Rust nodes given only a JS node meet through the JS DHT; a JS node given only a Rust node finds a third through the Rust DHT and dials it; `connect` by peer id alone; mDNS meets on the LAN, and with `XMBL_MDNS=0` no UDP 5353 socket) |
 
 Rows 29's ops, as the JS node answers them: `wallet` (address, public key); `identity_status` (a real MAYO sign and
 verify, no key material); `leaders` (live leads, `seal_quorum`, `required_validations` from `XPC_VALIDATIONS`,

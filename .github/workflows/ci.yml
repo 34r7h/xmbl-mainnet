@@ -74,6 +74,9 @@ jobs:
       - run: cargo test --workspace --all-features
         env:
           XMBL_INTEROP_REQUIRED: "1"
+          # Test nodes stay off mDNS (the discovery test turns it on for its own two nodes, and must see them meet).
+          XMBL_MDNS: "0"
+          XMBL_MDNS_REQUIRED: "1"
       - run: cargo fmt --all -- --check
         continue-on-error: true
       - run: cargo clippy --workspace -- -D warnings

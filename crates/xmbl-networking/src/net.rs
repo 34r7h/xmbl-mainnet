@@ -24,20 +24,23 @@
 //! checked against the webpki roots and any certificate in the PEM file `XMBL_TLS_CA_FILE`). [`parse_addr`] reads the
 //! JS `/http-path/<path>` form, e.g. a broker's `/dns4/h/tcp/443/tls/ws/http-path/xmbl-p2p/p2p/<id>`.
 //!
-//! NOT here: kad-dht and mdns. A Rust node reaches a peer it has an address for (dialled, or learned through identify)
-//! and nothing else.
+//! Peer discovery, as the JS node runs it: kad-dht on the mesh's own protocol [`XMBL_KAD_PROTOCOL`] (not the public
+//! IPFS DHT), in server mode, every address kept (the JS `passthroughMapper`: a NAT'd member is reachable only at a
+//! `/p2p-circuit` or private address); and mDNS on the LAN unless [`NodeOptions::mdns`] is off (by default
+//! `XMBL_MDNS=0` turns it off, as [`mdns_enabled`]). Every peer either finds is dialled once (the JS auto-dial on
+//! `peer:discovery`), and [`NetNode::connect`] to a peer with no known address asks the DHT for it.
 use futures::StreamExt;
 use libp2p::core::transport::ListenerId;
 use libp2p::swarm::behaviour::toggle::Toggle;
-use libp2p::swarm::dial_opts::DialOpts;
+use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
 use libp2p::swarm::{ConnectionId, NetworkBehaviour, SwarmEvent};
-use libp2p::{dcutr, gossipsub, identify, noise, ping, relay, tcp, yamux};
+use libp2p::{dcutr, gossipsub, identify, kad, mdns, noise, ping, relay, tcp, yamux};
 pub use libp2p::{
     identity::Keypair, identity::PublicKey, multiaddr::Protocol, Multiaddr, PeerId, Stream,
     StreamProtocol,
 };
 pub use libp2p_stream::{Control, IncomingStreams};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -100,6 +103,20 @@ pub struct NodeOptions {
     pub idle_timeout: Duration,
     /// Run the circuit relay v2 server (the JS `circuitRelayServer`), hopping connections for peers that reserve.
     pub relay_server: bool,
+    /// Find peers on the LAN by mDNS. LAN multicast reaches every node on the segment, a live one included, so a node
+    /// a test starts keeps it off: the default is [`mdns_enabled`] of the environment (`XMBL_MDNS=0` is off).
+    pub mdns: bool,
+    /// Dial only these of the peers mDNS or the DHT finds; `None` dials every one. A test on a shared LAN names its
+    /// own nodes here, so a discovery test never dials a live node.
+    pub dial_discovered_only: Option<HashSet<PeerId>>,
+}
+
+/// The mesh's own Kademlia protocol, the JS `XMBL_KAD_PROTOCOL`.
+pub const XMBL_KAD_PROTOCOL: &str = "/xmbl/kad/1.0.0";
+
+/// Whether mDNS is on when no option says: on, unless `XMBL_MDNS` is `0` (the JS `mdnsEnabled`).
+pub fn mdns_enabled(xmbl_mdns: Option<&str>) -> bool {
+    xmbl_mdns != Some("0")
 }
 
 impl Default for NodeOptions {
@@ -109,6 +126,8 @@ impl Default for NodeOptions {
             agent: format!("xmbl-node-rs/{}", env!("CARGO_PKG_VERSION")),
             idle_timeout: Duration::from_secs(3600),
             relay_server: false,
+            mdns: mdns_enabled(std::env::var("XMBL_MDNS").ok().as_deref()),
+            dial_discovered_only: None,
         }
     }
 }
@@ -122,6 +141,8 @@ struct Behaviour {
     relay: Toggle<relay::Behaviour>,
     relay_client: relay::client::Behaviour,
     dcutr: dcutr::Behaviour,
+    kad: kad::Behaviour<kad::store::MemoryStore>,
+    mdns: Toggle<mdns::tokio::Behaviour>,
 }
 
 /// The relay server's limits, as the JS node sets them: no reservation cap and no rate limits (a first-party mesh,
@@ -543,6 +564,7 @@ async fn run(
     };
     let agent = opts.agent.clone();
     let relay_server = opts.relay_server;
+    let use_mdns = opts.mdns;
     let swarm = swarm.with_behaviour(|k, relay_client| {
         // Floodsub peers (the JS node) take every message on a topic they subscribe to, and every message is signed
         // by its publisher: the JS floodsub drops an unsigned one. Message ids are publisher + seqno, as floodsub's.
@@ -567,6 +589,26 @@ async fn run(
             })),
             relay_client,
             dcutr: dcutr::Behaviour::new(k.public().to_peer_id()),
+            kad: {
+                let id = k.public().to_peer_id();
+                let cfg = kad::Config::new(StreamProtocol::new(XMBL_KAD_PROTOCOL));
+                let mut kad =
+                    kad::Behaviour::with_config(id, kad::store::MemoryStore::new(id), cfg);
+                // Server mode always (the JS `clientMode: false`): a client answers no query, and a mesh of clients
+                // finds nobody.
+                kad.set_mode(Some(kad::Mode::Server));
+                kad
+            },
+            mdns: Toggle::from(if use_mdns {
+                // A query every 10 s, as the JS @libp2p/mdns, not libp2p's 5 minutes.
+                let cfg = mdns::Config {
+                    query_interval: Duration::from_secs(10),
+                    ..mdns::Config::default()
+                };
+                Some(mdns::tokio::Behaviour::new(cfg, k.public().to_peer_id())?)
+            } else {
+                None
+            }),
         })
     });
     let mut swarm = match swarm {
@@ -624,8 +666,63 @@ async fn run(
     let mut connects: BTreeMap<PeerId, Vec<oneshot::Sender<Result<(), String>>>> = BTreeMap::new();
     // The one relay this node reserves on (JS `discoverRelays: 1`) and the listener that holds the reservation.
     let mut reserved: Option<(PeerId, ListenerId)> = None;
+    // DHT lookups for a peer `connect` was asked for with no address known.
+    let mut lookups: HashMap<kad::QueryId, PeerId> = HashMap::new();
+    // Targets asked for while the routing table was still empty (a peer is connected but its identify, which feeds
+    // the table, has not landed): the lookup starts on the first routing update, or fails at the deadline.
+    let mut awaiting: HashMap<PeerId, std::time::Instant> = HashMap::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(500));
+    // Peers redialled once from a fresh port after a failed dial (see OutgoingConnectionError).
+    let mut retried: HashSet<PeerId> = HashSet::new();
+    let me = *swarm.local_peer_id();
+    let only = opts.dial_discovered_only.clone();
+    // Dial a peer discovery found, once: not this node, not a peer already connected or being dialled.
+    let discovered = |swarm: &mut libp2p::Swarm<Behaviour>,
+                      book: &mut HashMap<PeerId, BTreeSet<Multiaddr>>,
+                      peer: PeerId,
+                      addrs: Vec<Multiaddr>| {
+        if peer == me || addrs.is_empty() || only.as_ref().is_some_and(|o| !o.contains(&peer)) {
+            return;
+        }
+        let set = book.entry(peer).or_default();
+        let addrs: Vec<Multiaddr> = addrs
+            .into_iter()
+            .map(|a| {
+                if peer_of(&a).is_some() {
+                    a
+                } else {
+                    a.with(Protocol::P2p(peer))
+                }
+            })
+            .collect();
+        set.extend(addrs.iter().cloned());
+        if swarm.is_connected(&peer) {
+            return;
+        }
+        let _ = swarm.dial(
+            DialOpts::peer_id(peer)
+                .condition(PeerCondition::DisconnectedAndNotDialing)
+                .addresses(addrs)
+                .allocate_new_port()
+                .build(),
+        );
+    };
     loop {
         tokio::select! {
+            _ = tick.tick(), if !awaiting.is_empty() => {
+                let now = std::time::Instant::now();
+                let gone: Vec<PeerId> = awaiting.iter().filter(|(_, d)| **d <= now).map(|(p, _)| *p).collect();
+                for target in gone {
+                    awaiting.remove(&target);
+                    if swarm.is_connected(&target) {
+                        for tx in connects.remove(&target).unwrap_or_default() { let _ = tx.send(Ok(())); }
+                    } else {
+                        for tx in connects.remove(&target).unwrap_or_default() {
+                            let _ = tx.send(Err(format!("{target}: not connected, no address known, and no DHT peer to ask")));
+                        }
+                    }
+                }
+            }
             cmd = rx.recv() => match cmd {
                 None | Some(Cmd::Shutdown) => break,
                 Some(Cmd::Dial(addr, tx)) => {
@@ -653,13 +750,19 @@ async fn run(
                         continue;
                     }
                     let addrs: Vec<Multiaddr> = book.get(&peer).map(|s| s.iter().cloned().collect()).unwrap_or_default();
-                    if addrs.is_empty() {
-                        let _ = tx.send(Err(format!("{peer}: not connected and no address known")));
-                        continue;
-                    }
                     let first = !connects.contains_key(&peer);
                     connects.entry(peer).or_default().push(tx);
-                    if first {
+                    if addrs.is_empty() {
+                        // No address: ask the DHT (the JS peer routing). The answer dials it, or fails the connect.
+                        if first {
+                            let empty = swarm.behaviour_mut().kad.kbuckets().all(|b| b.num_entries() == 0);
+                            if empty && swarm.connected_peers().next().is_some() {
+                                awaiting.insert(peer, std::time::Instant::now() + Duration::from_secs(10));
+                            } else {
+                                lookups.insert(swarm.behaviour_mut().kad.get_closest_peers(peer), peer);
+                            }
+                        }
+                    } else if first {
                         if let Err(e) = swarm.dial(DialOpts::peer_id(peer).addresses(addrs).allocate_new_port().build()) {
                             for tx in connects.remove(&peer).unwrap_or_default() {
                                 let _ = tx.send(Err(format!("dial {peer}: {e}")));
@@ -698,11 +801,23 @@ async fn run(
                         book.entry(peer_id).or_default().insert(a);
                     }
                     if let Some(tx) = dials.remove(&connection_id) { let _ = tx.send(Ok(peer_id)); }
+                    awaiting.remove(&peer_id);
+                    retried.remove(&peer_id);
                     for tx in connects.remove(&peer_id).unwrap_or_default() { let _ = tx.send(Ok(())); }
                 }
                 SwarmEvent::OutgoingConnectionError { connection_id, peer_id, error } => {
                     let msg = error.to_string();
-                    if let Some(tx) = dials.remove(&connection_id) { let _ = tx.send(Err(format!("dial: {msg}"))); }
+                    let user = dials.remove(&connection_id);
+                    if let Some(tx) = user { let _ = tx.send(Err(format!("dial: {msg}"))); }
+                    // Two nodes that learn of each other at once (a DHT query each way) dial from their listen ports, and
+                    // the identical 4-tuples collide into one TCP simultaneous open that neither handshake survives. Redial
+                    // such a peer once from a fresh port; nothing else would retry it before the next bootstrap.
+                    if let (Some(p), libp2p::swarm::DialError::Transport(tried)) = (peer_id, &error) {
+                        if !swarm.is_connected(&p) && retried.insert(p) {
+                            let addrs: Vec<Multiaddr> = tried.iter().map(|(a, _)| a.clone()).collect();
+                            discovered(&mut swarm, &mut book, p, addrs);
+                        }
+                    }
                     if let Some(p) = peer_id {
                         if !swarm.is_connected(&p) {
                             for tx in connects.remove(&p).unwrap_or_default() { let _ = tx.send(Err(format!("dial {p}: {msg}"))); }
@@ -719,6 +834,12 @@ async fn run(
                 }
                 SwarmEvent::Behaviour(BehaviourEvent::Identify(identify::Event::Received { peer_id, info, .. })) => {
                     let hop = info.protocols.iter().any(|p| p.as_ref() == relay::HOP_PROTOCOL_NAME.as_ref());
+                    if info.protocols.iter().any(|p| p.as_ref() == XMBL_KAD_PROTOCOL) {
+                        // Every address the peer states, circuit and private ones included (the JS passthroughMapper).
+                        for a in info.listen_addrs.iter().take(16) {
+                            swarm.behaviour_mut().kad.add_address(&peer_id, a.clone());
+                        }
+                    }
                     let set = book.entry(peer_id).or_default();
                     for a in info.listen_addrs.into_iter().take(16) {
                         if a.iter().any(|p| p == Protocol::P2pCircuit) {
@@ -738,6 +859,42 @@ async fn run(
                             }
                         }
                     }
+                }
+                SwarmEvent::Behaviour(BehaviourEvent::Kad(kad::Event::RoutingUpdated { peer, addresses, .. })) => {
+                    discovered(&mut swarm, &mut book, peer, addresses.into_vec());
+                    for (target, _) in awaiting.drain() {
+                        lookups.insert(swarm.behaviour_mut().kad.get_closest_peers(target), target);
+                    }
+                }
+                SwarmEvent::Behaviour(BehaviourEvent::Kad(kad::Event::OutboundQueryProgressed {
+                    id, result: kad::QueryResult::GetClosestPeers(r), step, ..
+                })) => {
+                    let peers = match r {
+                        Ok(ok) => ok.peers,
+                        Err(kad::GetClosestPeersError::Timeout { peers, .. }) => peers,
+                    };
+                    let target = lookups.get(&id).copied();
+                    for p in peers {
+                        discovered(&mut swarm, &mut book, p.peer_id, p.addrs);
+                    }
+                    if let (Some(target), true) = (target, step.last) {
+                        lookups.remove(&id);
+                        let addrs: Vec<Multiaddr> = book.get(&target).map(|s| s.iter().cloned().collect()).unwrap_or_default();
+                        if swarm.is_connected(&target) {
+                            for tx in connects.remove(&target).unwrap_or_default() { let _ = tx.send(Ok(())); }
+                        } else if addrs.is_empty() {
+                            for tx in connects.remove(&target).unwrap_or_default() {
+                                let _ = tx.send(Err(format!("{target}: not connected, no address known, and the DHT does not know it")));
+                            }
+                        } else if let Err(e) = swarm.dial(DialOpts::peer_id(target).addresses(addrs).allocate_new_port().build()) {
+                            for tx in connects.remove(&target).unwrap_or_default() { let _ = tx.send(Err(format!("dial {target}: {e}"))); }
+                        }
+                    }
+                }
+                SwarmEvent::Behaviour(BehaviourEvent::Mdns(mdns::Event::Discovered(list))) => {
+                    let mut by: HashMap<PeerId, Vec<Multiaddr>> = HashMap::new();
+                    for (p, a) in list { by.entry(p).or_default().push(a); }
+                    for (p, addrs) in by { discovered(&mut swarm, &mut book, p, addrs); }
                 }
                 SwarmEvent::ListenerClosed { listener_id, .. } | SwarmEvent::ListenerError { listener_id, .. }
                     if reserved.map(|(_, l)| l) == Some(listener_id) =>
