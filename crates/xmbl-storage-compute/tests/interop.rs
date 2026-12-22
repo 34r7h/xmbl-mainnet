@@ -849,3 +849,104 @@ fn writer_grant_admits_a_writer_off_every_holders_allowlist() {
     assert!(e.to_string().contains("acceptPeerPuts is off"), "{e}");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn concurrent_clients_do_not_drop_inbound_shard_streams() {
+    let server = rust_peer(Some("rack-s"));
+    let sid = server.id();
+    let saddr = server.addr();
+    let clients: Vec<RustPeer> = (0..4).map(|_| rust_peer(None)).collect();
+    for cl in &clients {
+        block_on(cl.node.dial(saddr.parse().unwrap())).unwrap();
+    }
+    let data = bytes(11, 32 * 1024);
+    let sc0 = ShardClient::new(clients[0].node.clone()).with_timeout(Duration::from_secs(10));
+    let id =
+        block_on(sc0.push_shard(&sid, json!(0), data.clone(), Map::new(), Some("conc"))).unwrap();
+
+    // Burst concurrent fetch_shard calls across 4 separate connections to the same holder,
+    // mirroring a background node repairer + mbx-store client hitting one holder at once.
+    let handles: Vec<_> = clients
+        .iter()
+        .map(|cl| {
+            let sc = ShardClient::new(cl.node.clone()).with_timeout(Duration::from_secs(10));
+            let sid = sid.clone();
+            let id = id.clone();
+            let expect = data.clone();
+            std::thread::spawn(move || -> Result<(), String> {
+                for round in 0..40 {
+                    let (_, got) = block_on(sc.fetch_shard(&sid, &id))
+                        .map_err(|e| format!("round {round}: [{}] {}", e.code, e.message))?;
+                    if got != expect {
+                        return Err(format!("round {round}: data mismatch"));
+                    }
+                }
+                Ok(())
+            })
+        })
+        .collect();
+    let mut errs = Vec::new();
+    for h in handles {
+        if let Err(e) = h.join().unwrap() {
+            errs.push(e);
+        }
+    }
+    assert!(errs.is_empty(), "dropped inbound streams: {errs:?}");
+}
+
+#[test]
+fn placement_get_unrecoverable_reports_per_shard_errors() {
+    let root = scratch("geterr");
+    let client = rust_peer(None);
+    let holders: Vec<RustPeer> = (0..3)
+        .map(|i| rust_peer_in(Some(&format!("rack-{i}")), Some(root.join(format!("h{i}")))))
+        .collect();
+    for h in &holders {
+        block_on(client.node.dial(h.addr().parse().unwrap())).unwrap();
+    }
+    let ids: Vec<String> = holders.iter().map(RustPeer::id).collect();
+    let p = Placement::new(
+        ShardClient::new(client.node.clone()).with_timeout(Duration::from_secs(10)),
+        PlacementOptions {
+            k: 2,
+            m: 1,
+            peers: Some(ids.clone()),
+            stat_cache_ms: 0,
+            ..PlacementOptions::default()
+        },
+    )
+    .unwrap();
+    let data = bytes(13, 8192);
+    let rec = block_on(p.put("obj-err", &data, None)).unwrap();
+    let shards = rec["shards"].as_array().unwrap();
+    // Forget shard 0 on its holder (PEER_REFUSED: Shard not found) and shut down shard 1's holder (NET).
+    let s0_peer = shards[0]["peer"].as_str().unwrap().to_string();
+    let s0_id = shards[0]["shardId"].as_str().unwrap().to_string();
+    let s1_peer = shards[1]["peer"].as_str().unwrap().to_string();
+    holders
+        .iter()
+        .find(|h| h.id() == s0_peer)
+        .unwrap()
+        .store
+        .lock()
+        .unwrap()
+        .delete_shard(&s0_id);
+    holders
+        .iter()
+        .find(|h| h.id() == s1_peer)
+        .unwrap()
+        .node
+        .shutdown();
+    let err = block_on(p.get(&rec)).unwrap_err();
+    assert!(
+        err.starts_with("unrecoverable: only 1 of the needed 2 shards are reachable ("),
+        "{err}"
+    );
+    assert!(
+        err.contains(&format!("shard 0 ({s0_peer}) [PEER_REFUSED]"))
+            && err.contains("Shard not found"),
+        "{err}"
+    );
+    assert!(err.contains(&format!("shard 1 ({s1_peer}) [NET]")), "{err}");
+    let _ = std::fs::remove_dir_all(&root);
+}

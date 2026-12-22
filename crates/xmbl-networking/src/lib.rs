@@ -17,6 +17,8 @@
 pub mod dial;
 #[cfg(feature = "net")]
 pub mod net;
+#[cfg(feature = "net")]
+pub mod stream;
 pub use dial::{dial_timeouts, DialTimeouts};
 
 /// A libp2p peer id (base58btc multihash string in the JS reference).

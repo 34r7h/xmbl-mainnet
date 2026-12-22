@@ -29,6 +29,9 @@
 //! `/p2p-circuit` or private address); and mDNS on the LAN unless [`NodeOptions::mdns`] is off (by default
 //! `XMBL_MDNS=0` turns it off, as [`mdns_enabled`]). Every peer either finds is dialled once (the JS auto-dial on
 //! `peer:discovery`), and [`NetNode::connect`] to a peer with no known address asks the DHT for it.
+pub use crate::stream::{
+    AlreadyRegistered, Control, IncomingStreams, OpenStreamError, MAX_YAMUX_STREAMS,
+};
 use futures::StreamExt;
 use libp2p::core::transport::ListenerId;
 use libp2p::swarm::behaviour::toggle::Toggle;
@@ -39,7 +42,6 @@ pub use libp2p::{
     identity::Keypair, identity::PublicKey, multiaddr::Protocol, Multiaddr, PeerId, Stream,
     StreamProtocol,
 };
-pub use libp2p_stream::{Control, IncomingStreams};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
@@ -136,13 +138,21 @@ impl Default for NodeOptions {
 struct Behaviour {
     identify: identify::Behaviour,
     ping: ping::Behaviour,
-    stream: libp2p_stream::Behaviour,
+    stream: crate::stream::Behaviour,
     pubsub: gossipsub::Behaviour,
     relay: Toggle<relay::Behaviour>,
     relay_client: relay::client::Behaviour,
     dcutr: dcutr::Behaviour,
     kad: kad::Behaviour<kad::store::MemoryStore>,
     mdns: Toggle<mdns::tokio::Behaviour>,
+}
+
+/// Yamux config shared by TCP, WebSocket, and circuit-relay transports. Explicitly caps concurrent substreams per
+/// connection at [`MAX_YAMUX_STREAMS`]; `crate::stream`'s unbounded inbound queue relies on this cap.
+fn yamux_config() -> yamux::Config {
+    let mut cfg = yamux::Config::default();
+    cfg.set_max_num_streams(MAX_YAMUX_STREAMS);
+    cfg
 }
 
 /// The relay server's limits, as the JS node sets them: no reservation cap and no rate limits (a first-party mesh,
@@ -267,7 +277,7 @@ fn ws_transport(
     Ok(ws
         .upgrade(libp2p::core::upgrade::Version::V1Lazy)
         .authenticate(noise)
-        .multiplex(yamux::Config::default()))
+        .multiplex(yamux_config()))
 }
 
 /// The DER bytes of each `CERTIFICATE` block of a PEM text.
@@ -542,7 +552,7 @@ async fn run(
         .with_tcp(
             tcp::Config::default().nodelay(true),
             noise::Config::new,
-            yamux::Config::default,
+            yamux_config,
         );
     let swarm = match swarm {
         Ok(s) => s,
@@ -558,7 +568,7 @@ async fn run(
         Ok(s) => s,
         Err(e) => return fail(format!("websocket transport: {e}")),
     };
-    let swarm = match swarm.with_relay_client(noise::Config::new, yamux::Config::default) {
+    let swarm = match swarm.with_relay_client(noise::Config::new, yamux_config) {
         Ok(s) => s,
         Err(e) => return fail(e.to_string()),
     };
@@ -582,7 +592,7 @@ async fn run(
                 identify::Config::new("ipfs/0.1.0".into(), k.public()).with_agent_version(agent),
             ),
             ping: ping::Behaviour::default(),
-            stream: libp2p_stream::Behaviour::new(),
+            stream: crate::stream::Behaviour::new(),
             pubsub,
             relay: Toggle::from(relay_server.then(|| {
                 relay::Behaviour::new(k.public().to_peer_id(), relay_config(relay_data_limit()))
