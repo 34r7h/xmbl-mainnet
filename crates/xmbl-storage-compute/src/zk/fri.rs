@@ -102,7 +102,7 @@ pub fn e_mul(a: &E, b: &E) -> E {
 pub fn e_str(a: &E) -> String {
     format!("{},{},{},{}", a[0], a[1], a[2], a[3])
 }
-fn e_json(a: &E) -> Value {
+pub(crate) fn e_json(a: &E) -> Value {
     Value::Array(a.iter().map(tag).collect())
 }
 
@@ -307,7 +307,7 @@ impl Ev {
         )
     }
     /// `eEq(this, e)` against a reduced element: each limb `===` as BigInts.
-    fn eq(&self, e: &E) -> bool {
+    pub(crate) fn eq(&self, e: &E) -> bool {
         self.raw.iter().zip(e).all(|(r, x)| *r == BigInt::from(*x))
     }
 }
@@ -315,11 +315,15 @@ impl Ev {
 pub(crate) fn mverify(root: Option<&Value>, val: &Fv, idx: usize, path: Option<&Value>) -> bool {
     mverify_tagged(root, h(&format!("l:{}", val.raw)), idx, path)
 }
-fn mverify_ext(root: Option<&Value>, val: &Ev, idx: usize, path: Option<&Value>) -> bool {
+pub(crate) fn mverify_ext(
+    root: Option<&Value>,
+    val: &Ev,
+    idx: usize,
+    path: Option<&Value>,
+) -> bool {
     mverify_tagged(root, h(&format!("e:{}", val.s())), idx, path)
 }
 /// `mverifySalted`: a salt shorter than 32 characters (or not a string) is no salt.
-#[allow(dead_code)]
 pub(crate) fn mverify_salted(
     root: Option<&Value>,
     val: &Fv,

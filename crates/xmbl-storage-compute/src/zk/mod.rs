@@ -8,6 +8,7 @@
 //! reads it with JS semantics: a value it hashes is hashed as its `toString()`, a value it does arithmetic on must
 //! be a BigInt (anything else throws, and a throw is a rejection), and a comparison is `===`. The verifiers here read
 //! the same JSON the same way, so a node of either kind reaches the same verdict on the same staged bytes.
+pub mod air;
 pub mod fri;
 pub mod xzk;
 

@@ -15,6 +15,7 @@ import { mkdtempSync, writeFileSync, readFileSync, rmSync, existsSync, mkdirSync
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { ReedSolomon } from '../packages/storage-compute/src/reed-solomon.js';
 import { chunkCDC, chunkCDCStream, GEAR, canonicalJSON, EncryptedChunkStore } from '../packages/storage-compute/src/chunk-store.js';
 import { Identity, signingMessage } from '../packages/identity/src/identity.js';
@@ -61,6 +62,20 @@ export const stream = (label, n) => {
   return out;
 };
 let drift = 0;
+// The AIR prover draws its blinds, salts and mask from `randomBytes`. Under `withSeededRandom(seed, f)` call c of
+// n bytes is the first n bytes of sha256(`air-vec:${seed}:${c}`), so a proof is reproducible (and the Rust prover,
+// fed the same stream, must rebuild it byte for byte).
+const withSeededRandom = (seed, f) => {
+  const nc = createRequire(import.meta.url)('node:crypto');
+  const real = nc.randomBytes;
+  let c = 0;
+  nc.randomBytes = (n) => {
+    if (n > 32) throw new Error(`seeded randomBytes: ${n} > 32`);
+    return createHash('sha256').update(`air-vec:${seed}:${c++}`).digest().subarray(0, n);
+  };
+  syncBuiltinESMExports();
+  try { return f(); } finally { nc.randomBytes = real; syncBuiltinESMExports(); }
+};
 const put = (crate, name, obj) => {
   const file = join(ROOT, 'crates', crate, 'tests', 'vectors', `${name}.json`);
   const text = JSON.stringify(obj, null, 1) + '\n';
@@ -2894,6 +2909,125 @@ if (!CHECK && (SNP || !existsSync(snpFile))) {
     okForged: xz.verify(dctx, { proof: dProof, publicPoints: dPub, derivedX: dDx, derivedY: fr.add(dc.derivedY, 1n) }),
   };
   put('xmbl-storage-compute', 'zk', { small, proofs, tampers, ext, shipped });
+}
+
+
+// ── storage-compute: AIR (general zero knowledge), seeded randomness so the proofs are reproducible ──
+{
+  const air = await import('../packages/zero-knowledge/src/air.js');
+  const fr = await import('../packages/zero-knowledge/src/fri.js');
+  const tagJ = (v) => JSON.parse(JSON.stringify(v, (k, x) => (typeof x === 'bigint' ? { __bigint__: x.toString() } : x)));
+  const revive = (v) => {
+    if (v === null || typeof v !== 'object') return v;
+    if (typeof v.__bigint__ === 'string') return BigInt(v.__bigint__);
+    if (Array.isArray(v)) return v.map(revive);
+    const o = {}; for (const k of Object.keys(v)) o[k] = revive(v[k]); return o;
+  };
+  const B = (x) => ({ __bigint__: String(x) });
+  const P = fr.p;
+  const mutate = (proof, m) => {
+    const out = JSON.parse(JSON.stringify(proof));
+    if (!m.path) return out;
+    let cur = out; for (const k of m.path.slice(0, -1)) cur = cur[k];
+    const last = m.path[m.path.length - 1];
+    if (m.push) cur[last].push(m.value); else if (m.del) delete cur[last]; else cur[last] = m.value;
+    return out;
+  };
+  const S = air.STATEMENTS;
+  const fibTrace = (T) => { const t = []; let a = 1n, b = 1n; for (let r = 0; r < T; r++) { t.push([a, b]); const nb = fr.add(a, b); a = b; b = nb; } return t; };
+  const chainTrace = (T, x) => { const t = []; for (let r = 0; r < T; r++) { t.push([x]); x = fr.add(fr.mul(fr.mul(x, x), x), 987654321n); } return t; };
+  const ctxView = (c) => ({ T: c.T, W: c.W, D: c.D, K: c.K, N: c.N, blowup: c.blowup, nq: c.nq, nc: c.nc, grind: c.grind, blindDeg: c.blindDeg, g: String(c.g), step: c.step });
+  const cellsJ = (b) => b.map((c) => ({ row: c.row, col: c.col, value: String(c.value) }));
+  // Small systems, proofs inline: [name, params, statement whose transitions it uses, trace, boundary].
+  const ft = fibTrace(8), bad = ft.map((r) => r.slice()); bad[3][1] = fr.add(bad[3][1], 1n);
+  const ct = chainTrace(8, 1234567n);
+  const fibB = (t) => [{ row: 0, col: 0, value: 1n }, { row: 0, col: 1, value: 1n }, { row: 7, col: 0, value: t[7][0] }];
+  const smallFib = { traceLen: 8, width: 2, constraintDeg: 1, blowup: 4, nq: 4, nc: 3, grindBits: 4 };
+  const smallChain = { traceLen: 8, width: 1, constraintDeg: 3, blowup: 4, nq: 4, nc: 3, grindBits: 4 };
+  const systems = [
+    { name: 'fib-8', params: smallFib, rules: 'fib-32', trace: ft, boundary: fibB(ft), seed: 'air-a' },
+    { name: 'fib-8 broken trace', params: smallFib, rules: 'fib-32', trace: bad, boundary: fibB(ft), seed: 'air-b' },
+    { name: 'chain-8', params: smallChain, rules: 'hashchain-16', trace: ct, boundary: [{ row: 7, col: 0, value: ct[7][0] }], seed: 'air-c' },
+  ].map((s) => {
+    const ctx = air.setup(s.params), transitions = S[s.rules].transitions;
+    const proof = withSeededRandom(s.seed, () => air.prove(ctx, { trace: s.trace, transitions, boundary: s.boundary }));
+    const again = withSeededRandom(s.seed, () => air.prove(ctx, { trace: s.trace, transitions, boundary: s.boundary }));
+    if (JSON.stringify(tagJ(proof)) !== JSON.stringify(tagJ(again))) throw new Error('air: seeded prove is not deterministic');
+    return { name: s.name, params: s.params, rules: s.rules, ctx: ctxView(ctx), trace: s.trace.map((r) => r.map(String)), boundary: cellsJ(s.boundary), seed: s.seed,
+      proof: tagJ(proof), ok: air.verify(ctx, { proof, transitions, boundary: s.boundary }) };
+  });
+  // Staged mutations of the fib-8 proof, each with the JS verdict over the revived staged JSON.
+  const p0 = systems[0].proof, o0 = p0.opens[0];
+  const claimed = ft[7][0];
+  const m = [
+    { name: 'genuine' },
+    { name: 'claimed + 1', claimed: claimed + 1n },
+    { name: 'claimed + p (same field point, other transcript)', claimed: claimed + P },
+    { name: 'roots one short', path: ['roots'], value: p0.roots.slice(1) },
+    { name: 'roots as an object', path: ['roots'], value: { 0: p0.roots[0], 1: p0.roots[1], length: 2 } },
+    { name: 'roots[1] null', path: ['roots', 1], value: null },
+    { name: 'rootM empty', path: ['rootM'], value: '' },
+    { name: 'rootM a number', path: ['rootM'], value: 7 },
+    { name: 'rootM missing', path: ['rootM'], del: true },
+    { name: 'rootD changed', path: ['rootD'], value: '0'.repeat(64) },
+    { name: 'friC.roots[0] changed', path: ['friC', 'roots', 0], value: '0'.repeat(64) },
+    { name: 'friC null', path: ['friC'], value: null },
+    { name: 'friC nonce + 1', path: ['friC', 'nonce'], value: p0.friC.nonce + 1 },
+    { name: 'friC extInput false', path: ['friC', 'extInput'], value: false },
+    { name: 'opens one short', path: ['opens'], value: p0.opens.slice(1) },
+    { name: 'opens extra entry', path: ['opens'], push: true, value: o0 },
+    { name: 'opens as an object', path: ['opens'], value: Object.assign(Object.fromEntries(p0.opens.map((o, i) => [String(i), o])), { length: p0.opens.length }) },
+    { name: 'opens null', path: ['opens'], value: null },
+    { name: 'open i as string', path: ['opens', 0, 'i'], value: String(o0.i) },
+    { name: 'open i + 1', path: ['opens', 0, 'i'], value: o0.i + 1 },
+    { name: 'sCur missing', path: ['opens', 0, 'sCur'], del: true },
+    { name: 'sCur as an object', path: ['opens', 0, 'sCur'], value: { 0: o0.sCur[0], 1: o0.sCur[1] } },
+    { name: 'sCur extra salt', path: ['opens', 0, 'sCur'], push: true, value: 'ab' },
+    { name: 'sCur[0] short', path: ['opens', 0, 'sCur', 0], value: o0.sCur[0].slice(0, 31) },
+    { name: 'sNxt[1] a number', path: ['opens', 0, 'sNxt', 1], value: 5 },
+    { name: 'cur[0] as decimal string', path: ['opens', 0, 'cur', 0], value: o0.cur[0].__bigint__ },
+    { name: 'cur[0] as a number', path: ['opens', 0, 'cur', 0], value: Number(o0.cur[0].__bigint__) },
+    { name: 'cur[0] unreduced', path: ['opens', 0, 'cur', 0], value: B(BigInt(o0.cur[0].__bigint__) + P) },
+    { name: 'cur as an object', path: ['opens', 0, 'cur'], value: { 0: o0.cur[0], 1: o0.cur[1] } },
+    { name: 'cur extra value', path: ['opens', 0, 'cur'], push: true, value: B(9) },
+    { name: 'nxt[1] + 1', path: ['opens', 0, 'nxt', 1], value: B(fr.add(BigInt(o0.nxt[1].__bigint__), 1n)) },
+    { name: 'pCur[0] as one string', path: ['opens', 0, 'pCur', 0], value: o0.pCur[0].join('') },
+    { name: 'pNxt missing', path: ['opens', 0, 'pNxt'], del: true },
+    { name: 'Dv limb + 1', path: ['opens', 0, 'Dv', 2], value: B(fr.add(BigInt(o0.Dv[2].__bigint__), 1n)) },
+    { name: 'Dv limb unreduced', path: ['opens', 0, 'Dv', 0], value: B(BigInt(o0.Dv[0].__bigint__) + P) },
+    { name: 'Dv fifth limb', path: ['opens', 0, 'Dv'], push: true, value: B(1) },
+    { name: 'Dv as an object', path: ['opens', 0, 'Dv'], value: Object.fromEntries(o0.Dv.map((v, i) => [String(i), v])) },
+    { name: 'Dv limb a number', path: ['opens', 0, 'Dv', 1], value: Number(o0.Dv[1].__bigint__) },
+    { name: 'Mv fifth limb', path: ['opens', 0, 'Mv'], push: true, value: B(1) },
+    { name: 'Mv limb as string', path: ['opens', 0, 'Mv', 3], value: o0.Mv[3].__bigint__ },
+    { name: 'pM null', path: ['opens', 0, 'pM'], value: null },
+  ];
+  const ctx0 = air.setup(smallFib), fibT = S['fib-32'].transitions;
+  const tampers = m.map((t) => {
+    const proof = mutate(p0, t);
+    const c = t.claimed ?? claimed;
+    const boundary = [{ row: 0, col: 0, value: 1n }, { row: 0, col: 1, value: 1n }, { row: 7, col: 0, value: c }];
+    let ok; try { ok = air.verify(ctx0, { proof: revive(proof), transitions: fibT, boundary }); } catch { ok = false; }
+    return { name: t.name, path: t.path ?? null, value: t.value === undefined ? null : t.value, push: !!t.push, del: !!t.del, claimed: String(c), ok: !!ok };
+  });
+  // The registered statements at their shipped sizes: proofs pinned by hash (each is megabytes of JSON).
+  const shipped = [['fib-32', fibTrace(32), 'air-fib32'], ['hashchain-16', chainTrace(16, 1234567n), 'air-chain16']].map(([name, trace, seed]) => {
+    const st = S[name], ctx = air.statementCtx(name);
+    const claimedS = trace[st.params.traceLen - 1][0];
+    const proof = withSeededRandom(seed, () => air.prove(ctx, { trace, transitions: st.transitions, boundary: st.boundary(claimedS) }));
+    const json = JSON.stringify(tagJ(proof));
+    const other = name === 'fib-32' ? 'hashchain-16' : 'fib-32';
+    return { name, ctx: ctxView(ctx), trace: trace.map((r) => r.map(String)), claimed: String(claimedS), seed,
+      proofSha256: createHash('sha256').update(json).digest('hex'), proofBytes: json.length,
+      verdicts: {
+        genuine: air.verifyStatement(name, revive(JSON.parse(json)), claimedS),
+        plusOne: air.verifyStatement(name, revive(JSON.parse(json)), claimedS + 1n),
+        plusP: air.verifyStatement(name, revive(JSON.parse(json)), claimedS + P),
+        other: air.verifyStatement(other, revive(JSON.parse(json)), claimedS),
+        unknown: air.verifyStatement('nope', revive(JSON.parse(json)), claimedS),
+      } };
+  });
+  put('xmbl-storage-compute', 'air', { systems, tampers, shipped });
 }
 
 if (CHECK && drift) { console.log(`\n${drift} vector file(s) drifted from the JS reference — run node scripts/gen-rust-vectors.mjs`); process.exit(1); }
