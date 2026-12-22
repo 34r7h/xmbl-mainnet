@@ -329,7 +329,7 @@ fn js_plus_text(l: &Option<Value>, r: &Option<Value>) -> Result<String, String> 
 
 /// The face and cube merkle fold: pairs `left + (right || left)`, sha256 hex, until one is left. A leaf is the
 /// raw JSON value (`None` = `undefined`), so `||` and `+` follow JS for a `null`, `0` or missing hash.
-fn merkle(hashes: Vec<Option<Value>>) -> Result<String, String> {
+pub(crate) fn merkle(hashes: Vec<Option<Value>>) -> Result<String, String> {
     if hashes.len() == 1 {
         return Ok(hashes[0]
             .as_ref()

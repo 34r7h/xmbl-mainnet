@@ -10,40 +10,51 @@
 //! ledger answers `unchanged`. `chain` read while a write runs answers with the last settled, signed reading
 //! marked `during_write`.
 //!
-//! Not yet here: the cubic ledger's block and cube writes (`rebuild_ledger`, `append_canonical`, `evict`), so
-//! `ledger_capabilities` says `rescues_non_anchor_blocks: false` and `appends_canonical: false`, and a
-//! coordinator converges this node with `apply_canonical`, which never touches the block store.
+//! The cubic ledger is [`xmbl_cubic_ledger::ledger::Ledger`] over the LevelDB store: `rebuild_ledger` rebuilds
+//! the block rows, faces and cubes from the canonical set and keeps the rows that are not anchors,
+//! `append_canonical` extends both stores by a journal delta from the canonical cursor, and `evict` removes a
+//! content key from every row. The cursor is stored with the key-set size it was written over and comes back at
+//! boot only when the ledger replayed its seal log and the state machine holds that many canonical keys
+//! (`restoreCanonCursor`). What the engine leaves out is listed in its module doc.
 
-use rusty_leveldb::{LdbIterator, Options, DB};
+use rusty_leveldb::{LdbIterator, Options, WriteBatch, DB};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::Instant;
+use xmbl_cubic_ledger::ledger::{canon_d0, verify_canon_run, Kv, KvOp, Ledger};
 use xmbl_identity::{jsjson, mayo};
 use xmbl_state_machine::persist::PersistentStateMachine;
 use xmbl_storage_compute::net::now_ms;
 use xmbl_storage_compute::shard_index::iso8601_ms;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-/// The row holding the canonical cursor (`CANON_CURSOR_KEY`).
-const CANON_CURSOR: &[u8] = b"canon:cursor";
 /// The total shards the JS node gives its state machine (`toCoreConfig`).
 const TOTAL_SHARDS: usize = 4;
 
 /// The ops this module answers.
-pub const OPS: [&str; 6] = [
+pub const OPS: [&str; 8] = [
     "chain",
     "ledger_capabilities",
+    "rebuild_ledger",
     "apply_canonical",
+    "append_canonical",
     "apply_backfill",
     "state_tree",
     "evict",
 ];
-/// The ops that write either store, one at a time (`LEDGER_WRITES`, less those not ported yet).
-const WRITES: [&str; 3] = ["apply_canonical", "apply_backfill", "evict"];
+/// The ops that write either store, one at a time (`LEDGER_WRITES`).
+const WRITES: [&str; 5] = [
+    "rebuild_ledger",
+    "apply_canonical",
+    "append_canonical",
+    "apply_backfill",
+    "evict",
+];
 /// The most keys one `evict` takes (`EVICT_MAX`).
 const EVICT_MAX: usize = 500;
 
@@ -156,10 +167,46 @@ fn number(v: &Value) -> Option<f64> {
     (!x.is_nan()).then_some(x)
 }
 
+/// The ledger's LevelDB store, as the engine's [`Kv`].
+pub struct LdbKv(pub RefCell<DB>);
+
+impl Kv for LdbKv {
+    fn get(&self, key: &str) -> Result<Option<String>, String> {
+        Ok(self
+            .0
+            .borrow_mut()
+            .get(key.as_bytes())
+            .map(|v| String::from_utf8_lossy(&v).into_owned()))
+    }
+    fn scan(&self, lo: &str, hi: &str) -> Result<Vec<(String, String)>, String> {
+        Ok(
+            range(&mut self.0.borrow_mut(), lo.as_bytes(), hi.as_bytes())?
+                .into_iter()
+                .map(|(k, v)| {
+                    (
+                        String::from_utf8_lossy(&k).into_owned(),
+                        String::from_utf8_lossy(&v).into_owned(),
+                    )
+                })
+                .collect(),
+        )
+    }
+    fn batch(&mut self, ops: Vec<KvOp>) -> Result<(), String> {
+        let mut b = WriteBatch::default();
+        for op in ops {
+            match op {
+                KvOp::Put(k, v) => b.put(k.as_bytes(), v.as_bytes()),
+                KvOp::Del(k) => b.delete(k.as_bytes()),
+            }
+        }
+        self.0.get_mut().write(b, false).map_err(|e| e.to_string())
+    }
+}
+
 /// What the ledger thread owns.
 pub struct Stores {
     pub xvsm: PersistentStateMachine,
-    pub ledger: DB,
+    pub ledger: Ledger<LdbKv>,
     /// The durable `evicted:` set's keys, read without the ledger thread (a write's key is computed while
     /// another write runs).
     pub evicted: Arc<RwLock<HashSet<String>>>,
@@ -175,34 +222,25 @@ impl Stores {
         };
         let lpath = dir.join("ledger");
         std::fs::create_dir_all(&lpath).map_err(|e| format!("{}: {e}", lpath.display()))?;
-        let mut ledger =
-            DB::open(&lpath, opts).map_err(|e| format!("ledger {}: {e}", lpath.display()))?;
+        let db = DB::open(&lpath, opts).map_err(|e| format!("ledger {}: {e}", lpath.display()))?;
         let (xvsm, report) = PersistentStateMachine::open(dir.join("xvsm"), TOTAL_SHARDS)
             .map_err(|e| format!("state machine {}: {e}", dir.join("xvsm").display()))?;
-        let evicted = range(&mut ledger, b"evicted:", b"evicted;")?
-            .into_iter()
-            .map(|(k, _)| String::from_utf8_lossy(&k[b"evicted:".len()..]).into_owned())
-            .collect::<HashSet<_>>();
-        // A cursor is restored only over a ledger whose seal log replayed (restoreCanonCursor); this node does
-        // not replay it yet, so a stored cursor is dropped and the next set is a full one.
-        let cursor = if ledger.get(CANON_CURSOR).is_some() {
-            match ledger.delete(CANON_CURSOR) {
-                Ok(()) => {
-                    json!({ "restored": false, "reason": "the ledger's seal log is not replayed by this node; the stored cursor was deleted" })
-                }
-                Err(e) => {
-                    json!({ "restored": false, "reason": format!("the stored cursor could not be deleted ({e})") })
-                }
-            }
-        } else {
-            json!({ "restored": false, "reason": "no cursor stored" })
-        };
+        let mut ledger = Ledger::open(LdbKv(RefCell::new(db)), Box::new(|| now_ms() as f64));
+        let evicted = ledger.evicted().clone();
+        let cursor = restore_cursor(&mut ledger, &xvsm);
+        let replay = ledger.replay().map(|r| {
+            json!({ "ok": r.ok, "reason": r.reason, "seals": r.seals, "cubes": r.cubes, "rows": r.rows })
+        });
         let boot = json!({
             "state_rows": report.state_rows,
             "diff_rows": report.diff_rows,
             "canon_restored": report.canon_restored,
             "sweep_error": report.sweep_error,
             "evicted": evicted.len(),
+            "blocks": ledger.blocks_len(),
+            "pooled": ledger.pool_len(),
+            "cubes": ledger.cubes_len(),
+            "replay": replay,
             "cursor": cursor,
         });
         Ok((
@@ -223,49 +261,22 @@ impl Stores {
         )
     }
 
-    /// The ledger half of `evict` (`XCLT.evict`): the durable `evicted:` row first, then every `block:` row whose
-    /// content key is `key`, with its `pool:m:` row. Answers the block rows deleted.
-    fn evict_rows(&mut self, key: &str, reason: &str) -> Result<u64, String> {
-        let at = iso8601_ms(now_ms());
-        let row = json!({ "reason": reason, "at": at }).to_string();
-        self.ledger
-            .put(format!("evicted:{key}").as_bytes(), row.as_bytes())
-            .map_err(|e| format!("the evicted row could not be written: {e}"))?;
-        self.evicted
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(key.to_string());
-        let mut doomed = Vec::new();
-        for (k, v) in range(&mut self.ledger, b"block:", b"block;")? {
-            let Ok(raw) = jsjson::parse(&String::from_utf8_lossy(&v)) else {
-                continue;
-            };
-            if content_key(&raw["tx"]).as_deref() == Some(key) {
-                doomed.push(k[b"block:".len()..].to_vec());
-            }
-        }
-        let mut rows = 0;
-        for id in doomed {
-            if self
-                .ledger
-                .delete(&[b"block:".as_slice(), &id].concat())
-                .is_ok()
-            {
-                rows += 1;
-            }
-            let _ = self.ledger.delete(&[b"pool:m:".as_slice(), &id].concat());
-        }
-        Ok(rows)
-    }
-
     /// `clearStoredCursor`: an error stops the write before it starts.
     fn clear_cursor(&mut self) -> Result<(), String> {
-        if self.ledger.get(CANON_CURSOR).is_none() {
-            return Ok(());
-        }
         self.ledger
-            .delete(CANON_CURSOR)
+            .clear_cursor()
             .map_err(|e| format!("the canonical cursor row could not be deleted: {e}"))
+    }
+
+    /// `storeCursor`: the cursor with the canonical key count it was written over; `false` when there is no key
+    /// set to check it against at boot or the row could not be written.
+    fn store_cursor(&mut self, c: Option<&Value>) -> bool {
+        let Some(c) = c else { return false };
+        let Some(n) = self.xvsm.canon_count() else {
+            return false;
+        };
+        let row = json!({ "gen": c["gen"], "seq": c["seq"], "root": c["root"], "at": c["at"], "canon_n": n });
+        self.ledger.write_cursor(&row).is_ok()
     }
 
     /// Persisted block and cube rows, rescanned once `CHAIN_COUNT_RESCAN_MS` (default an hour) has passed.
@@ -280,8 +291,10 @@ impl Stores {
             Some((at, _, _)) => rescan > 0 && now.saturating_sub(at) > rescan,
         };
         if stale {
-            let b = count(&mut self.ledger, b"block:", b"block;");
-            let c = count(&mut self.ledger, b"cube:", b"cube;");
+            let mut db = self.ledger.kv.0.borrow_mut();
+            let b = count(&mut db, b"block:", b"block;");
+            let c = count(&mut db, b"cube:", b"cube;");
+            drop(db);
             match (b, c) {
                 (Ok(b), Ok(c)) => self.counts = Some((now, b, c)),
                 _ => return (None, None),
@@ -291,31 +304,100 @@ impl Stores {
             .map_or((None, None), |(_, b, c)| (Some(b), Some(c)))
     }
 
-    fn held(&mut self) -> u64 {
-        self.counts().0.unwrap_or(0)
+    /// `heldNow`: the blocks the ledger holds in memory and in its pool.
+    fn held(&self) -> u64 {
+        (self.ledger.blocks_len() + self.ledger.pool_len()) as u64
     }
 
     fn flush(&mut self) {
         let _ = self.xvsm.flush();
-        let _ = self.ledger.flush();
+        let _ = self.ledger.kv.0.borrow_mut().flush();
     }
 }
 
-/// `contentKey(tx)`: an anchor's `event:hash`, any other typed tx's `xid:<xid>`.
-fn content_key(tx: &Value) -> Option<String> {
-    if tx["type"] == json!("anchor") && truthy(tx.get("event")) && truthy(tx.get("hash")) {
-        return Some(format!(
-            "{}:{}",
-            template(&tx["event"]),
-            template(&tx["hash"])
+/// `Number.isSafeInteger(v) && v >= 0`.
+fn safe_uint(v: &Value) -> Option<u64> {
+    const MAX: u64 = 9_007_199_254_740_991;
+    let Value::Number(n) = v else { return None };
+    if let Some(u) = n.as_u64() {
+        return (u <= MAX).then_some(u);
+    }
+    let f = n.as_f64()?;
+    (f.is_finite() && f.fract() == 0.0 && (0.0..=MAX as f64).contains(&f)).then_some(f as u64)
+}
+
+/// A seq the canon digest computed (an `f64`), as the integer it is.
+fn seq_value(v: &Value) -> Value {
+    v.as_f64().map_or(Value::Null, |x| json!(x as u64))
+}
+
+/// `restoreCanonCursor`: the stored cursor back, if both stores are the ones it was written over. A row that
+/// fails any check is deleted.
+fn restore_cursor(ledger: &mut Ledger<LdbKv>, xvsm: &PersistentStateMachine) -> Value {
+    let Some(row) = ledger.read_cursor() else {
+        return json!({ "restored": false, "reason": "no cursor stored" });
+    };
+    let replay = ledger.replay().cloned();
+    let mut refuse = |mut reason: String| {
+        if let Err(e) = ledger.clear_cursor() {
+            reason.push_str(&format!("; the row could not be deleted ({e})"));
+        }
+        json!({ "restored": false, "reason": reason })
+    };
+    let gen = row["gen"].as_str().filter(|g| !g.is_empty());
+    let seq = safe_uint(&row["seq"]);
+    let root = row["root"].as_str().filter(|r| {
+        r.len() == 64
+            && r.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    });
+    let canon_n = safe_uint(&row["canon_n"]);
+    let (Some(gen), Some(seq), Some(root), Some(canon_n)) = (gen, seq, root, canon_n) else {
+        return refuse("the stored cursor is malformed".into());
+    };
+    if !replay.as_ref().is_some_and(|r| r.ok) {
+        let why = replay
+            .and_then(|r| r.reason)
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(|| "no replay".into());
+        return refuse(format!("the ledger did not replay its seal log ({why})"));
+    }
+    let Some(n) = xvsm.canon_count() else {
+        return refuse("the state machine holds no canonical key set".into());
+    };
+    if n as u64 != canon_n {
+        return refuse(format!(
+            "the state machine holds {n} canonical key(s), the cursor was written over {canon_n}"
         ));
     }
-    match tx.get("xid") {
-        Some(Value::String(x)) if xmbl_cubic_ledger::tx_validator::is_xid(x) => {
-            Some(format!("xid:{x}"))
-        }
-        _ => None,
+    let at = match &row["at"] {
+        Value::String(a) => a.clone(),
+        _ => iso8601_ms(now_ms()),
+    };
+    let cursor = json!({ "gen": gen, "seq": seq, "root": root, "at": at });
+    json!({ "restored": true, "reason": "seal log replayed and canonical key set matches", "cursor": cursor })
+}
+
+/// `cursorFromRebuild(req)`: the cursor a full set names, only when it carries a numbering and its rows chain
+/// from the start to the root the caller named.
+fn cursor_from_rebuild(req: &Value) -> Option<Value> {
+    let gen = req["gen"].as_str().filter(|g| !g.is_empty())?;
+    let anchors = req
+        .get("anchors")
+        .filter(|a| a.as_array().is_some_and(|a| !a.is_empty()))?;
+    let v = verify_canon_run(anchors, &canon_d0(), 0.0);
+    if v["ok"] != json!(true) {
+        return None;
     }
+    let root = v["root"].as_str()?.to_string();
+    if let Some(r) = req["root"].as_str() {
+        if !r.is_empty() && r.to_lowercase() != root {
+            return None;
+        }
+    }
+    Some(
+        json!({ "gen": gen, "seq": seq_value(&v["to_seq"]), "root": root, "at": iso8601_ms(now_ms()) }),
+    )
 }
 
 /// `isEvicted(key)`.
@@ -396,8 +478,8 @@ struct WriteState {
     settled: Option<Value>,
     /// The last `chain` reply of any kind, answered unsigned while a write runs and nothing is settled.
     last: Option<Value>,
-    /// `{gen, seq, root, at}`: where this ledger stands in the broker's journal. Only a full `rebuild_ledger`
-    /// sets one, so it stays `None` here.
+    /// `{gen, seq, root, at}`: where this ledger stands in the broker's journal. A full `rebuild_ledger` that
+    /// names its numbering sets it, `append_canonical` advances it, and a boot restores the stored one.
     cursor: Option<Value>,
     /// Faces sealed since boot (`leadBatchesSealed`).
     faces_sealed: u64,
@@ -451,6 +533,9 @@ impl LedgerOps {
         // the first settled reading, so a write that lands before any `chain` read still answers signed
         let first = ops.chain();
         let mut st = ops.lock();
+        if ops.boot["cursor"]["restored"] == json!(true) {
+            st.cursor = Some(ops.boot["cursor"]["cursor"].clone());
+        }
         if first["ok"] == json!(true) && first.get("stmt").is_some() {
             st.settled = Some(first.clone());
         }
@@ -505,22 +590,21 @@ impl LedgerOps {
             "versions": running_versions(),
             "implementation": "rust",
             "capabilities": {
-                // a VETO: this node does not rebuild its block store, so a coordinator converges it with
-                // apply_canonical, which leaves the blocks alone
-                "rescues_non_anchor_blocks": false,
-                "reports_wiped_count": false,
+                // rebuild_ledger keeps every block row that is not an anchor
+                "rescues_non_anchor_blocks": true,
+                "reports_wiped_count": true,
                 // the `evict` op writes a durable `evicted:` row, loaded at boot
                 "evicts_invalid_for_good": true,
                 "evict_op": true,
-                // apply_canonical, this node's only rebuild, drops every evicted row from the set it is fed
                 "eviction_survives_rebuild": true,
-                "content_addressed_block_ids": false,
+                "content_addressed_block_ids": true,
+                // the engine does not rekey legacy rows at boot (no compactToContentIds)
                 "rekeys_legacy_rows_on_boot": false,
-                "requires_typed_anchors": false,
-                "rebuild_counts_untyped": false,
-                "rebuild_is_content_addressed": false,
+                "requires_typed_anchors": true,
+                "rebuild_counts_untyped": true,
+                "rebuild_is_content_addressed": true,
                 "apply_canonical_accepts_untyped": true,
-                "appends_canonical": false,
+                "appends_canonical": true,
                 "canon_digest": "v1",
             },
             "canon_cursor": cursor_view(st.cursor.as_ref()),
@@ -572,6 +656,16 @@ impl LedgerOps {
         if op == "apply_backfill" {
             return Ok(op);
         }
+        if op == "append_canonical" {
+            let f = |k: &str| req.get(k).map_or_else(|| "undefined".to_string(), template);
+            return Ok(format!(
+                "{op}:{}:{}:{}:{}",
+                f("gen"),
+                f("since"),
+                f("to_seq"),
+                f("to_root")
+            ));
+        }
         if op == "evict" {
             let body = match &req["keys"] {
                 Value::Array(a) => Value::Array(a.clone()),
@@ -619,6 +713,21 @@ impl LedgerOps {
                     if la.held == held && la.root == root {
                         let mut r = la.result.clone();
                         r["unchanged"] = json!(true);
+                        if op == "rebuild_ledger" {
+                            // the same set over the same ledger: the cursor is the one this set names. The row
+                            // is written under the state lock, so no write can start until it lands.
+                            match cursor_from_rebuild(req) {
+                                None => r["canon_cursor"] = cursor_view(st.cursor.as_ref()),
+                                Some(c) => {
+                                    r["canon_cursor"] = cursor_view(Some(&c));
+                                    let row = c.clone();
+                                    r["canon_cursor_stored"] = json!(self
+                                        .run(move |s| s.store_cursor(Some(&row)))
+                                        .unwrap_or(false));
+                                    st.cursor = Some(c);
+                                }
+                            }
+                        }
                         return r;
                     }
                 }
@@ -645,6 +754,8 @@ impl LedgerOps {
             std::thread::sleep(std::time::Duration::from_millis(ms));
         }
         let r = match op.as_str() {
+            "rebuild_ledger" => self.rebuild_ledger(req),
+            "append_canonical" => self.append_canonical(req),
             "apply_canonical" => self.apply_canonical(req),
             "apply_backfill" => self.apply_backfill(),
             "evict" => self.evict(req),
@@ -652,7 +763,7 @@ impl LedgerOps {
         };
         // the write's last step: the reading of what it left, taken while it still holds the lock
         let settled = self.chain();
-        let applied = r["ok"] == json!(true) && op == "apply_canonical";
+        let applied = r["ok"] == json!(true) && (op == "apply_canonical" || op == "rebuild_ledger");
         let last = if applied {
             self.run(|s| (s.held(), s.xvsm.get_state_root())).ok()
         } else {
@@ -683,6 +794,214 @@ impl LedgerOps {
         *slot.v.lock().unwrap_or_else(|p| p.into_inner()) = Some(r.clone());
         slot.cv.notify_all();
         r
+    }
+
+    /// `rebuild_ledger {anchors, gen?, root?}`: rebuild the cube ledger and the tree from the canonical set, and
+    /// take the cursor the set names.
+    fn rebuild_ledger(&self, req: &Value) -> Value {
+        let anchors = req["anchors"].as_array().cloned().unwrap_or_default();
+        if anchors.is_empty() {
+            return json!({ "ok": false, "error": "rebuild_ledger requires anchors[]" });
+        }
+        // whatever happens below, the old position no longer describes this ledger
+        self.lock().cursor = None;
+        let req = req.clone();
+        let r = self.run(move |s| -> Result<(Value, Option<Value>), String> {
+            s.clear_cursor()?;
+            let all = Value::Array(anchors);
+            let ledger = {
+                let Stores { xvsm, ledger, .. } = &mut *s;
+                let mut hook = |e: &mut Value| {
+                    xvsm.handle_cube_complete(e);
+                };
+                ledger.rebuild(&all, &mut hook)?
+            };
+            if truthy(ledger.get("refused")) {
+                let mut out = Map::new();
+                out.insert("ok".into(), json!(false));
+                out.insert("error".into(), ledger["reason"].clone());
+                if let Value::Object(m) = ledger {
+                    out.extend(m);
+                }
+                return Ok((Value::Object(out), None));
+            }
+            let (kept, _) = s.drop_evicted(all.as_array().map_or(&[][..], Vec::as_slice));
+            let st = s
+                .xvsm
+                .rebuild_from_canonical(&Value::Array(kept), now_ms() as f64);
+            let state_root = st.state_root.filter(|r| !r.is_empty());
+            s.counts = None;
+            let cursor = state_root.as_ref().and_then(|_| cursor_from_rebuild(&req));
+            let stored = s.store_cursor(cursor.as_ref());
+            let mut out = Map::new();
+            out.insert("ok".into(), json!(true));
+            if let Value::Object(m) = ledger {
+                out.extend(m);
+            }
+            out.insert("state_root".into(), json!(state_root));
+            out.insert("canon_cursor".into(), cursor_view(cursor.as_ref()));
+            out.insert("canon_cursor_stored".into(), json!(stored));
+            Ok((Value::Object(out), cursor))
+        });
+        match r {
+            Ok(Ok((out, cursor))) => {
+                if out["ok"] == json!(true) {
+                    let mut st = self.lock();
+                    st.cursor = cursor;
+                    st.faces_sealed = out["faces_sealed"].as_u64().unwrap_or(0);
+                }
+                out
+            }
+            Ok(Err(e)) | Err(e) => json!({ "ok": false, "error": e }),
+        }
+    }
+
+    /// `append_canonical {gen, since, prev_root?, to_seq?, to_root?, anchors}`: extend both stores by a journal
+    /// delta, only when it extends exactly the set this node holds; anything else answers `reset` and touches
+    /// nothing.
+    fn append_canonical(&self, req: &Value) -> Value {
+        let cur = self.lock().cursor.clone();
+        let view = cursor_view(cur.as_ref());
+        let reset = |reason: String| {
+            json!({
+                "ok": false, "reset": true, "reason": reason,
+                "error": format!("append refused: {reason} — send the full set (rebuild_ledger with gen and root)"),
+                "canon_cursor": view,
+            })
+        };
+        let Some(c) = cur.clone() else {
+            return reset("this node holds no canonical cursor (no full rebuild with a numbering since it booted)".into());
+        };
+        let cgen = c["gen"].as_str().unwrap_or("").to_string();
+        let rgen = match req.get("gen") {
+            None | Some(Value::Null) => String::new(),
+            Some(v) => template(v),
+        };
+        if rgen != cgen {
+            let shown = req
+                .get("gen")
+                .map_or_else(|| "undefined".to_string(), template);
+            return reset(format!(
+                "gen {shown} is not the numbering this node holds ({cgen})"
+            ));
+        }
+        let since = match req.get("since").and_then(number) {
+            Some(x) if x.is_finite() && x.fract() == 0.0 && x >= 0.0 => x,
+            _ => return reset("since must be a non-negative integer".into()),
+        };
+        let cur_seq = c["seq"].as_f64().unwrap_or(0.0);
+        let cur_root = c["root"].as_str().unwrap_or("").to_string();
+        let to_root = req["to_root"].as_str().map(str::to_lowercase);
+        if since < cur_seq {
+            if req.get("to_seq").and_then(number) == Some(cur_seq)
+                && to_root.as_deref() == Some(cur_root.as_str())
+            {
+                return json!({ "ok": true, "unchanged": true, "appended": 0, "canon_cursor": view });
+            }
+            return json!({
+                "ok": false, "stale": true,
+                "reason": format!("since {} is behind this node's cursor {}", num_text(since), num_text(cur_seq)),
+                "error": format!("stale delta: this node is at seq {}", num_text(cur_seq)),
+                "canon_cursor": view,
+            });
+        }
+        if since > cur_seq {
+            return reset(format!(
+                "since {} is past this node's cursor {} — the rows between are missing",
+                num_text(since),
+                num_text(cur_seq)
+            ));
+        }
+        if let Some(p) = req["prev_root"].as_str() {
+            if p.to_lowercase() != cur_root {
+                return reset("prev_root is not the root this node holds".into());
+            }
+        }
+        let anchors = match &req["anchors"] {
+            Value::Array(a) => a.clone(),
+            _ => Vec::new(),
+        };
+        let n = anchors.len();
+        let all = Value::Array(anchors);
+        let v = verify_canon_run(&all, &cur_root, cur_seq);
+        if v["ok"] != json!(true) {
+            return reset(template(&v["reason"]));
+        }
+        let vroot = v["root"].as_str().unwrap_or("").to_string();
+        if let Some(tr) = to_root.as_deref().filter(|t| !t.is_empty()) {
+            if tr != vroot {
+                let p16 = |x: &str| x.chars().take(16).collect::<String>();
+                return reset(format!(
+                    "the delta's rows chain to {}…, not to_root {}…",
+                    p16(&vroot),
+                    p16(tr)
+                ));
+            }
+        }
+        let to_seq = v["to_seq"].as_f64().unwrap_or(cur_seq);
+        if let Some(ts) = req.get("to_seq").filter(|t| !t.is_null()) {
+            if number(ts) != Some(to_seq) {
+                return reset(format!(
+                    "to_seq {} does not match the {n} row(s) sent",
+                    template(ts)
+                ));
+            }
+        }
+        enum Out {
+            Done(Value, Value, u64),
+            Reset(String),
+        }
+        let gen = cgen.clone();
+        let r = self.run(move |s| -> Result<Out, String> {
+            // the in-memory cursor stays where it is until both stores have taken the delta
+            s.clear_cursor()?;
+            let ledger = {
+                let Stores { xvsm, ledger, .. } = &mut *s;
+                let mut hook = |e: &mut Value| {
+                    xvsm.handle_cube_complete(e);
+                };
+                ledger.append(&all, &mut hook)?
+            };
+            let (kept, _) = s.drop_evicted(all.as_array().map_or(&[][..], Vec::as_slice));
+            let st = s.xvsm.append_canonical(&Value::Array(kept), now_ms() as f64);
+            if !st.started {
+                return Ok(Out::Reset(
+                    st.error
+                        .filter(|e| !e.is_empty())
+                        .unwrap_or_else(|| "the state tree could not be extended".into()),
+                ));
+            }
+            let cursor = json!({ "gen": gen, "seq": to_seq as u64, "root": vroot, "at": iso8601_ms(now_ms()) });
+            let stored = s.store_cursor(Some(&cursor));
+            if let Some((_, b, c)) = s.counts.as_mut() {
+                *b += ledger["persisted_new"].as_u64().unwrap_or(0);
+                *c += ledger["cubes_new"].as_u64().unwrap_or(0);
+            }
+            let faces = ledger["faces_sealed"].as_u64().unwrap_or(0);
+            let mut out = Map::new();
+            out.insert("ok".into(), json!(true));
+            if let Value::Object(m) = ledger {
+                out.extend(m);
+            }
+            out.insert("state_root".into(), json!(st.state_root));
+            out.insert("forgot".into(), json!(st.forgot));
+            out.insert("canon_cursor".into(), cursor_view(Some(&cursor)));
+            out.insert("canon_cursor_stored".into(), json!(stored));
+            Ok(Out::Done(Value::Object(out), cursor, faces))
+        });
+        match r {
+            Ok(Ok(Out::Done(out, cursor, faces))) => {
+                let mut st = self.lock();
+                st.cursor = Some(cursor);
+                st.faces_sealed += faces;
+                out
+            }
+            Ok(Ok(Out::Reset(reason))) => {
+                self.lock().cursor = None;
+                reset(reason)
+            }
+            Ok(Err(e)) | Err(e) => json!({ "ok": false, "error": e }),
+        }
     }
 
     /// `apply_canonical {anchors}`: make the tree exactly the canonical set, less the evicted rows.
@@ -751,18 +1070,18 @@ impl LedgerOps {
                     Some(format!("anchor:{k}"))
                 };
                 let mut entry = json!({ "key": k, "content_key": content, "state_key": state_key });
-                match s.evict_rows(&content, &reason) {
-                    Ok(rows) => {
-                        entry["evicted"] = json!(true);
-                        entry["block_deleted"] = json!(rows);
-                        evicted += 1;
-                        blocks_deleted += rows;
-                    }
-                    Err(e) => {
-                        entry["evicted"] = json!(false);
-                        entry["block_deleted"] = json!(0);
-                        entry["error"] = json!(e);
-                    }
+                let r = s.ledger.evict(&content, &reason, &iso8601_ms(now_ms()));
+                let gone = r["evicted"] == json!(true);
+                let rows = r["rows_deleted"].as_u64().unwrap_or(0);
+                entry["evicted"] = json!(gone);
+                entry["block_deleted"] = json!(rows);
+                if gone {
+                    s.evicted
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(content.clone());
+                    evicted += 1;
+                    blocks_deleted += rows;
                 }
                 match &state_key {
                     Some(sk) => {
@@ -792,7 +1111,7 @@ impl LedgerOps {
     fn apply_backfill(&self) -> Value {
         self.run(|s| -> Value {
             let before = s.xvsm.get_state_root();
-            let rows = match range(&mut s.ledger, b"block:", b"block;") {
+            let rows = match range(&mut s.ledger.kv.0.borrow_mut(), b"block:", b"block;") {
                 Ok(r) => r,
                 Err(e) => return json!({ "ok": false, "error": e }),
             };
@@ -848,15 +1167,22 @@ impl LedgerOps {
             let root = s.xvsm.get_state_root();
             let stats = s.xvsm.get_statistics();
             let (blocks, cubes) = s.counts();
+            let mem = (
+                s.ledger.blocks_len(),
+                s.ledger.cubes_len(),
+                s.ledger.faces_in_memory(),
+                s.ledger.pool_len(),
+            );
             (
                 root,
                 stats.total_transactions,
                 stats.total_diffs,
                 blocks,
                 cubes,
+                mem,
             )
         });
-        let (state_root, applied, diffs, blocks, cubes) = match read {
+        let (state_root, applied, diffs, blocks, cubes, mem) = match read {
             Ok(r) => r,
             Err(e) => return json!({ "ok": false, "error": e }),
         };
@@ -864,13 +1190,13 @@ impl LedgerOps {
             let st = self.lock();
             (st.faces_sealed, st.cursor.clone())
         };
-        // this node keeps no mempool and no in-memory ledger: nothing pooled, nothing pending
+        // this node keeps no mempool: nothing pending
         let tx_count = 0u64;
         let cube_curve = json!({
-            "blocks_in_memory": 0,
-            "cubes_in_memory": 0,
-            "faces_in_memory": 0,
-            "pooled_blocks": 0,
+            "blocks_in_memory": mem.0,
+            "cubes_in_memory": mem.1,
+            "faces_in_memory": mem.2,
+            "pooled_blocks": mem.3,
             "blocks_persisted": blocks,
             "cubes_persisted": cubes,
             "faces_sealed_since_boot": faces_sealed,
@@ -943,6 +1269,11 @@ fn unsigned(mut r: Value) -> Value {
         m.remove("pk");
     }
     r
+}
+
+/// A number as a JS template literal prints it.
+fn num_text(x: f64) -> String {
+    jsjson::number_to_string(x)
 }
 
 fn cursor_view(c: Option<&Value>) -> Value {
