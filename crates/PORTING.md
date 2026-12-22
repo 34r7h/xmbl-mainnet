@@ -101,8 +101,9 @@ attestation decision until the chain check is ported.
   `rehydration`, `restart-append`, `state-diff-confinement`, `verkle-integration` run it on LevelDB over the
   JS cubic-ledger `Ledger` and its events. `StateMachine`, its LevelDB store and the `Ledger` are ported (above),
   and the daemon hands each sealed cube to the state machine; these suites drive the JS objects themselves.
-- **networking** (12): libp2p — `node.js` (join, relay election, random walk, mDNS, WAN discovery, peer cache;
-  dial, accept and streams ARE ported as `xmbl_networking::net`, feature `net`), `@libp2p/crypto` keys (`peer-identity`), `@multiformats/multiaddr` (`own-logic`, `join-warn-throttle`
+- **networking** (12): libp2p — `node.js` (join, random walk, mDNS, WAN discovery, peer cache;
+  dial, accept, streams, the circuit relay server and client and dcutr ARE ported as `xmbl_networking::net`, feature
+  `net`, and the relay election as `xmbl_core::daemon::relay_server`), `@libp2p/crypto` keys (`peer-identity`), `@multiformats/multiaddr` (`own-logic`, `join-warn-throttle`
   via `discovery.js`).
 - **zero-knowledge** (2): `air` and `xzk` test the AIR/FRI prover (`air.js` 354 + `fri.js` 306 + `xzk.js` 120 lines,
   `node:crypto` only). Portable, not yet ported; proofs draw `randomBytes`, so vectors need a seeded source first.
@@ -181,5 +182,6 @@ every row below is done. Each row is an op or role those callers depend on, the 
 | 22 | `contracts` (broker xop, the inventory whose ok is the gate) | ok | todo |
 | 23 | `contract_deploy` (broker xop) | receipt | todo |
 | 24 | `contract_call` (broker xop) | result, write_set, state_root_before/after | todo |
-| 25 | `settlement_chains` (broker xop) | chains | todo |
+| 25 | `settlement_chains` (broker xop) | chains | done (no role; the JS reply, chains in `@xmbl/identity` order) |
 | 26 | `settlement_seal` (broker xop) | sealed key | todo |
+| 27 | role `relay` (circuit relay server) and the relay client | reserve, `/p2p-circuit` addrs | done (forced, `roles.relay` or self-elected on a public own address, as `node.js`; every node reserves on a relay it meets, plus dcutr) |

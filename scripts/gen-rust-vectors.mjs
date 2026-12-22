@@ -39,6 +39,8 @@ import { Cube } from '../packages/cubic-ledger/src/cube.js';
 import { sealBlocksIntoFaces } from '../packages/cubic-ledger/src/face-sealing.js';
 import { extractCube, serializeExtraction } from '../packages/cubic-ledger/src/cube-extraction.js';
 import { dialTimeouts } from '../packages/networking/src/node.js';
+import { isPublicMultiaddr } from '../packages/networking/src/addr.js';
+import { SUPPORTED_CHAINS } from '../packages/identity/src/settlement.js';
 import { ComputeSlots } from '../packages/storage-compute/src/compute-slots.js';
 import { StorageNode, PeerDownError } from '../packages/storage-compute/src/storage-node.js';
 import { parseVmStat, parseMemAvailable } from '../packages/storage-compute/src/host-memory.js';
@@ -483,6 +485,38 @@ const put = (crate, name, obj) => {
   const cases = [];
   for (const options of opts) for (const env of envs) cases.push({ options, env, out: dialTimeouts(options, env) });
   put('xmbl-networking', 'dial', { cases });
+}
+
+// ── core: relay server election (isPublicMultiaddr, and node.js's forced / role / self-elected rule) ──
+{
+  const addrs = ['/ip4/8.8.8.8/tcp/4001', '/ip4/0.0.0.0/tcp/4001', '/ip4/127.0.0.1/tcp/1', '/ip4/10.0.0.1/tcp/1', '/ip4/010.0.0.1/tcp/1',
+    '/ip4/10/tcp/1', '/ip4/169.254.1.1/tcp/1', '/ip4/169.25.1.1/tcp/1', '/ip4/192.168.1.77/tcp/1', '/ip4/192.169.1.1/tcp/1',
+    '/ip4/172.15.0.1/tcp/1', '/ip4/172.16.0.1/tcp/1', '/ip4/172.24.0.1/tcp/1', '/ip4/172.31.0.1/tcp/1', '/ip4/172.32.0.1/tcp/1',
+    '/ip4/172.016.0.1/tcp/1', '/ip4/100.63.0.1/tcp/1', '/ip4/100.64.0.1/tcp/1', '/ip4/100.99.0.1/tcp/1', '/ip4/100.100.0.1/tcp/1',
+    '/ip4/100.119.0.1/tcp/1', '/ip4/100.127.0.1/tcp/1', '/ip4/100.128.0.1/tcp/1', '/ip4/100.7.0.1/tcp/1', '/ip4/0.1.2.3/tcp/1',
+    '/ip4/223.1.1.1/tcp/1', '/ip4/224.0.0.1/tcp/1', '/ip4/229.1.1.1/tcp/1', '/ip4/230.1.1.1/tcp/1', '/ip4/249.1.1.1/tcp/1',
+    '/ip4/250.1.1.1/tcp/1', '/ip4/255.255.255.255/tcp/1', '/ip4/2400.1.1.1/tcp/1', '/ip4/173.255.233.69/tcp/4001/p2p/x/p2p-circuit',
+    '/ip4/abc', '/ip4/', '/ip6/::1/tcp/1', '/ip6/::/tcp/1', '/ip6/fe80::1/tcp/1', '/ip6/FE80::1/tcp/1', '/ip6/fc00::1/tcp/1',
+    '/ip6/fd12::1/tcp/1', '/ip6/2001:db8::1/tcp/1', '/ip6/', '/dns4/relay.example/tcp/443/wss', '/dns/x/tcp/1', '/dns6/x/tcp/1',
+    '/dnsaddr/x', '/dnsx/x', '/p2p-circuit', '', '/tcp/1'];
+  const pub = addrs.map((a) => ({ addr: a, public: isPublicMultiaddr(a) }));
+  // packages/networking/src/node.js: forced, then the self-election on the node's own announce + listen addresses
+  const decide = (env, relayServer, announce, listen) => {
+    const publicAddrs = [...announce, ...listen].filter(isPublicMultiaddr);
+    const forced = env === '1' || (env !== '0' && relayServer === true);
+    const on = forced || (env !== '0' && publicAddrs.length > 0);
+    return on ? (env === '1' ? 'forced by XMBL_RELAY_SERVER=1' : forced ? 'roles.relay' : `self-elected: public address ${publicAddrs[0]}`) : null;
+  };
+  const elections = [];
+  for (const env of [undefined, '1', '0', 'yes'])
+    for (const role of [false, true])
+      for (const [announce, listen] of [[[], ['/ip4/0.0.0.0/tcp/4001']], [['/ip4/8.8.4.4/tcp/4001'], ['/ip4/0.0.0.0/tcp/4001']],
+        [[], ['/ip4/203.0.113.9/tcp/4001', '/ip4/8.8.8.8/tcp/1']], [['/ip4/192.168.1.2/tcp/1'], ['/dns4/a.example/tcp/1']]])
+        elections.push({ env: env ?? null, role, announce, listen, out: decide(env, role, announce, listen) });
+  // control-socket.js settlement_chains: answered with no role, from @xmbl/identity's SUPPORTED_CHAINS
+  const settlementChains = { ok: true, chains: SUPPORTED_CHAINS, enforced_by: 'xmbl-seal', escrow_on_chain: false,
+    note: 'key release gated by an XMBL authorization — the settling chain verifies nothing about XMBL' };
+  put('xmbl-core', 'relay', { public: pub, elections, settlement_chains: settlementChains });
 }
 
 // ── core: node config + modules ──

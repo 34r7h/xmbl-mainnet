@@ -13,12 +13,20 @@
 //! node runs libp2p gossipsub with floodsub support, so it publishes to and receives from JS floodsub peers on the
 //! same topics. [`NetNode::subscribe`], [`NetNode::publish`] and [`NetNode::messages`].
 //!
-//! NOT here: websockets, circuit relay, dcutr, kad-dht and mdns. A Rust node reaches a peer it has an address for
-//! (dialled, or learned through identify) and nothing else.
+//! Circuit relay v2, as the JS node runs it: with [`NodeOptions::relay_server`] the node hops connections for peers
+//! that reserve on it (no reservation cap, circuits up to 10 minutes, `XMBL_RELAY_DATA_LIMIT` bytes when set). Every
+//! node runs the relay client: the first connected peer whose identify lists the hop protocol is reserved on (the JS
+//! `discoverRelays: 1`), and the `/p2p-circuit` address that gives is one of [`NetNode::addrs`]; a dial to such an
+//! address goes through the relay, and dcutr tries to turn a relayed connection into a direct one.
+//!
+//! NOT here: websockets, kad-dht and mdns. A Rust node reaches a peer it has an address for (dialled, or learned
+//! through identify) and nothing else.
 use futures::StreamExt;
+use libp2p::core::transport::ListenerId;
+use libp2p::swarm::behaviour::toggle::Toggle;
 use libp2p::swarm::dial_opts::DialOpts;
 use libp2p::swarm::{ConnectionId, NetworkBehaviour, SwarmEvent};
-use libp2p::{gossipsub, identify, noise, ping, tcp, yamux};
+use libp2p::{dcutr, gossipsub, identify, noise, ping, relay, tcp, yamux};
 pub use libp2p::{
     identity::Keypair, identity::PublicKey, multiaddr::Protocol, Multiaddr, PeerId, Stream,
     StreamProtocol,
@@ -85,6 +93,8 @@ pub struct NodeOptions {
     pub agent: String,
     /// How long a connection with no open stream is kept.
     pub idle_timeout: Duration,
+    /// Run the circuit relay v2 server (the JS `circuitRelayServer`), hopping connections for peers that reserve.
+    pub relay_server: bool,
 }
 
 impl Default for NodeOptions {
@@ -93,6 +103,7 @@ impl Default for NodeOptions {
             listen: vec!["/ip4/0.0.0.0/tcp/0".parse().expect("static addr")],
             agent: format!("xmbl-node-rs/{}", env!("CARGO_PKG_VERSION")),
             idle_timeout: Duration::from_secs(3600),
+            relay_server: false,
         }
     }
 }
@@ -103,6 +114,36 @@ struct Behaviour {
     ping: ping::Behaviour,
     stream: libp2p_stream::Behaviour,
     pubsub: gossipsub::Behaviour,
+    relay: Toggle<relay::Behaviour>,
+    relay_client: relay::client::Behaviour,
+    dcutr: dcutr::Behaviour,
+}
+
+/// The relay server's limits, as the JS node sets them: no reservation cap and no rate limits (a first-party mesh,
+/// not an open relay), circuits up to 10 minutes, and `data_limit` bytes per circuit when given (libp2p's 128 KiB
+/// otherwise).
+fn relay_config(data_limit: Option<u64>) -> relay::Config {
+    let mut c = relay::Config {
+        max_reservations: usize::MAX,
+        max_reservations_per_peer: usize::MAX,
+        max_circuit_duration: Duration::from_secs(600),
+        ..relay::Config::default()
+    };
+    c.reservation_rate_limiters.clear();
+    c.circuit_src_rate_limiters.clear();
+    if let Some(n) = data_limit {
+        c.max_circuit_bytes = n;
+    }
+    c
+}
+
+/// `XMBL_RELAY_DATA_LIMIT`: digits only, as the JS node reads it.
+fn relay_data_limit() -> Option<u64> {
+    let v = std::env::var("XMBL_RELAY_DATA_LIMIT").ok()?;
+    if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    v.parse().ok()
 }
 
 /// The largest pubsub message, as the JS node reads it (libp2p's 4 MiB frame).
@@ -144,10 +185,17 @@ pub struct NetNode {
 
 /// The peer id at the end of a multiaddr (`…/p2p/<id>`), if there is one.
 pub fn peer_of(addr: &Multiaddr) -> Option<PeerId> {
-    addr.iter().find_map(|p| match p {
-        Protocol::P2p(id) => Some(id),
-        _ => None,
-    })
+    // A circuit address names the relay first and the peer after `/p2p-circuit`; one that ends at `/p2p-circuit`
+    // (a relay listen address) names no peer.
+    let mut peer = None;
+    for p in addr.iter() {
+        match p {
+            Protocol::P2p(id) => peer = Some(id),
+            Protocol::P2pCircuit => peer = None,
+            _ => {}
+        }
+    }
+    peer
 }
 
 impl NetNode {
@@ -219,7 +267,13 @@ impl NetNode {
             .ask(Cmd::Addrs)
             .await?
             .into_iter()
-            .map(|a| a.with(Protocol::P2p(me)))
+            .map(|a| {
+                if peer_of(&a) == Some(me) {
+                    a
+                } else {
+                    a.with(Protocol::P2p(me))
+                }
+            })
             .collect())
     }
 
@@ -313,8 +367,13 @@ async fn run(
         Ok(s) => s,
         Err(e) => return fail(e.to_string()),
     };
+    let swarm = match swarm.with_relay_client(noise::Config::new, yamux::Config::default) {
+        Ok(s) => s,
+        Err(e) => return fail(e.to_string()),
+    };
     let agent = opts.agent.clone();
-    let swarm = swarm.with_behaviour(|k| {
+    let relay_server = opts.relay_server;
+    let swarm = swarm.with_behaviour(|k, relay_client| {
         // Floodsub peers (the JS node) take every message on a topic they subscribe to, and every message is signed
         // by its publisher: the JS floodsub drops an unsigned one. Message ids are publisher + seqno, as floodsub's.
         let cfg = gossipsub::ConfigBuilder::default()
@@ -333,6 +392,11 @@ async fn run(
             ping: ping::Behaviour::default(),
             stream: libp2p_stream::Behaviour::new(),
             pubsub,
+            relay: Toggle::from(relay_server.then(|| {
+                relay::Behaviour::new(k.public().to_peer_id(), relay_config(relay_data_limit()))
+            })),
+            relay_client,
+            dcutr: dcutr::Behaviour::new(k.public().to_peer_id()),
         })
     });
     let mut swarm = match swarm {
@@ -353,8 +417,16 @@ async fn run(
     // Bind every listener before handing out the node, so `addrs()` is complete from the first call.
     while !pending_listen.is_empty() {
         match swarm.select_next_some().await {
-            SwarmEvent::NewListenAddr { listener_id, .. } => {
+            SwarmEvent::NewListenAddr {
+                listener_id,
+                address,
+            } => {
                 pending_listen.remove(&listener_id);
+                // A relay states its addresses in every reservation it grants, and a client refuses a reservation
+                // with none: the relay's own listen addresses are those.
+                if relay_server {
+                    swarm.add_external_address(address);
+                }
             }
             SwarmEvent::ListenerError { error, .. } => return fail(format!("listen: {error}")),
             SwarmEvent::ListenerClosed { reason: Err(e), .. } => {
@@ -379,6 +451,8 @@ async fn run(
     let mut book: HashMap<PeerId, BTreeSet<Multiaddr>> = HashMap::new();
     let mut dials: HashMap<ConnectionId, oneshot::Sender<Result<PeerId, String>>> = HashMap::new();
     let mut connects: BTreeMap<PeerId, Vec<oneshot::Sender<Result<(), String>>>> = BTreeMap::new();
+    // The one relay this node reserves on (JS `discoverRelays: 1`) and the listener that holds the reservation.
+    let mut reserved: Option<(PeerId, ListenerId)> = None;
     loop {
         tokio::select! {
             cmd = rx.recv() => match cmd {
@@ -473,9 +547,38 @@ async fn run(
                     });
                 }
                 SwarmEvent::Behaviour(BehaviourEvent::Identify(identify::Event::Received { peer_id, info, .. })) => {
+                    let hop = info.protocols.iter().any(|p| p.as_ref() == relay::HOP_PROTOCOL_NAME.as_ref());
                     let set = book.entry(peer_id).or_default();
                     for a in info.listen_addrs.into_iter().take(16) {
+                        if a.iter().any(|p| p == Protocol::P2pCircuit) {
+                            continue;
+                        }
                         set.insert(if peer_of(&a).is_some() { a } else { a.with(Protocol::P2p(peer_id)) });
+                    }
+                    if hop && reserved.is_none() {
+                        // Reserve through the address this node reached the relay on, else one the relay listed.
+                        let via = set
+                            .iter()
+                            .find(|a| peer_of(a) == Some(peer_id) && !a.iter().any(|p| p == Protocol::P2pCircuit))
+                            .cloned();
+                        if let Some(a) = via {
+                            if let Ok(id) = swarm.listen_on(a.with(Protocol::P2pCircuit)) {
+                                reserved = Some((peer_id, id));
+                            }
+                        }
+                    }
+                }
+                SwarmEvent::ListenerClosed { listener_id, .. } | SwarmEvent::ListenerError { listener_id, .. }
+                    if reserved.map(|(_, l)| l) == Some(listener_id) =>
+                {
+                    // The reservation is gone: the next relay identify reports is reserved on.
+                    reserved = None;
+                }
+                SwarmEvent::ConnectionClosed { peer_id, num_established: 0, .. }
+                    if reserved.map(|(r, _)| r) == Some(peer_id) =>
+                {
+                    if let Some((_, l)) = reserved.take() {
+                        swarm.remove_listener(l);
                     }
                 }
                 _ => {}

@@ -1,0 +1,554 @@
+{
+ "public": [
+  {
+   "addr": "/ip4/8.8.8.8/tcp/4001",
+   "public": true
+  },
+  {
+   "addr": "/ip4/0.0.0.0/tcp/4001",
+   "public": false
+  },
+  {
+   "addr": "/ip4/127.0.0.1/tcp/1",
+   "public": false
+  },
+  {
+   "addr": "/ip4/10.0.0.1/tcp/1",
+   "public": false
+  },
+  {
+   "addr": "/ip4/010.0.0.1/tcp/1",
+   "public": true
+  },
+  {
+   "addr": "/ip4/10/tcp/1",
+   "public": true
+  },
+  {
+   "addr": "/ip4/169.254.1.1/tcp/1",
+   "public": false
+  },
+  {
+   "addr": "/ip4/169.25.1.1/tcp/1",
+   "public": true
+  },
+  {
+   "addr": "/ip4/192.168.1.77/tcp/1",
+   "public": false
+  },
+  {
+   "addr": "/ip4/192.169.1.1/tcp/1",
+   "public": true
+  },
+  {
+   "addr": "/ip4/172.15.0.1/tcp/1",
+   "public": true
+  },
+  {
+   "addr": "/ip4/172.16.0.1/tcp/1",
+   "public": false
+  },
+  {
+   "addr": "/ip4/172.24.0.1/tcp/1",
+   "public": false
+  },
+  {
+   "addr": "/ip4/172.31.0.1/tcp/1",
+   "public": false
+  },
+  {
+   "addr": "/ip4/172.32.0.1/tcp/1",
+   "public": true
+  },
+  {
+   "addr": "/ip4/172.016.0.1/tcp/1",
+   "public": true
+  },
+  {
+   "addr": "/ip4/100.63.0.1/tcp/1",
+   "public": true
+  },
+  {
+   "addr": "/ip4/100.64.0.1/tcp/1",
+   "public": false
+  },
+  {
+   "addr": "/ip4/100.99.0.1/tcp/1",
+   "public": false
+  },
+  {
+   "addr": "/ip4/100.100.0.1/tcp/1",
+   "public": false
+  },
+  {
+   "addr": "/ip4/100.119.0.1/tcp/1",
+   "public": false
+  },
+  {
+   "addr": "/ip4/100.127.0.1/tcp/1",
+   "public": false
+  },
+  {
+   "addr": "/ip4/100.128.0.1/tcp/1",
+   "public": true
+  },
+  {
+   "addr": "/ip4/100.7.0.1/tcp/1",
+   "public": true
+  },
+  {
+   "addr": "/ip4/0.1.2.3/tcp/1",
+   "public": false
+  },
+  {
+   "addr": "/ip4/223.1.1.1/tcp/1",
+   "public": true
+  },
+  {
+   "addr": "/ip4/224.0.0.1/tcp/1",
+   "public": false
+  },
+  {
+   "addr": "/ip4/229.1.1.1/tcp/1",
+   "public": false
+  },
+  {
+   "addr": "/ip4/230.1.1.1/tcp/1",
+   "public": false
+  },
+  {
+   "addr": "/ip4/249.1.1.1/tcp/1",
+   "public": false
+  },
+  {
+   "addr": "/ip4/250.1.1.1/tcp/1",
+   "public": true
+  },
+  {
+   "addr": "/ip4/255.255.255.255/tcp/1",
+   "public": true
+  },
+  {
+   "addr": "/ip4/2400.1.1.1/tcp/1",
+   "public": true
+  },
+  {
+   "addr": "/ip4/173.255.233.69/tcp/4001/p2p/x/p2p-circuit",
+   "public": true
+  },
+  {
+   "addr": "/ip4/abc",
+   "public": false
+  },
+  {
+   "addr": "/ip4/",
+   "public": false
+  },
+  {
+   "addr": "/ip6/::1/tcp/1",
+   "public": false
+  },
+  {
+   "addr": "/ip6/::/tcp/1",
+   "public": false
+  },
+  {
+   "addr": "/ip6/fe80::1/tcp/1",
+   "public": false
+  },
+  {
+   "addr": "/ip6/FE80::1/tcp/1",
+   "public": false
+  },
+  {
+   "addr": "/ip6/fc00::1/tcp/1",
+   "public": false
+  },
+  {
+   "addr": "/ip6/fd12::1/tcp/1",
+   "public": false
+  },
+  {
+   "addr": "/ip6/2001:db8::1/tcp/1",
+   "public": true
+  },
+  {
+   "addr": "/ip6/",
+   "public": false
+  },
+  {
+   "addr": "/dns4/relay.example/tcp/443/wss",
+   "public": true
+  },
+  {
+   "addr": "/dns/x/tcp/1",
+   "public": true
+  },
+  {
+   "addr": "/dns6/x/tcp/1",
+   "public": true
+  },
+  {
+   "addr": "/dnsaddr/x",
+   "public": true
+  },
+  {
+   "addr": "/dnsx/x",
+   "public": false
+  },
+  {
+   "addr": "/p2p-circuit",
+   "public": false
+  },
+  {
+   "addr": "",
+   "public": false
+  },
+  {
+   "addr": "/tcp/1",
+   "public": false
+  }
+ ],
+ "elections": [
+  {
+   "env": null,
+   "role": false,
+   "announce": [],
+   "listen": [
+    "/ip4/0.0.0.0/tcp/4001"
+   ],
+   "out": null
+  },
+  {
+   "env": null,
+   "role": false,
+   "announce": [
+    "/ip4/8.8.4.4/tcp/4001"
+   ],
+   "listen": [
+    "/ip4/0.0.0.0/tcp/4001"
+   ],
+   "out": "self-elected: public address /ip4/8.8.4.4/tcp/4001"
+  },
+  {
+   "env": null,
+   "role": false,
+   "announce": [],
+   "listen": [
+    "/ip4/203.0.113.9/tcp/4001",
+    "/ip4/8.8.8.8/tcp/1"
+   ],
+   "out": "self-elected: public address /ip4/203.0.113.9/tcp/4001"
+  },
+  {
+   "env": null,
+   "role": false,
+   "announce": [
+    "/ip4/192.168.1.2/tcp/1"
+   ],
+   "listen": [
+    "/dns4/a.example/tcp/1"
+   ],
+   "out": "self-elected: public address /dns4/a.example/tcp/1"
+  },
+  {
+   "env": null,
+   "role": true,
+   "announce": [],
+   "listen": [
+    "/ip4/0.0.0.0/tcp/4001"
+   ],
+   "out": "roles.relay"
+  },
+  {
+   "env": null,
+   "role": true,
+   "announce": [
+    "/ip4/8.8.4.4/tcp/4001"
+   ],
+   "listen": [
+    "/ip4/0.0.0.0/tcp/4001"
+   ],
+   "out": "roles.relay"
+  },
+  {
+   "env": null,
+   "role": true,
+   "announce": [],
+   "listen": [
+    "/ip4/203.0.113.9/tcp/4001",
+    "/ip4/8.8.8.8/tcp/1"
+   ],
+   "out": "roles.relay"
+  },
+  {
+   "env": null,
+   "role": true,
+   "announce": [
+    "/ip4/192.168.1.2/tcp/1"
+   ],
+   "listen": [
+    "/dns4/a.example/tcp/1"
+   ],
+   "out": "roles.relay"
+  },
+  {
+   "env": "1",
+   "role": false,
+   "announce": [],
+   "listen": [
+    "/ip4/0.0.0.0/tcp/4001"
+   ],
+   "out": "forced by XMBL_RELAY_SERVER=1"
+  },
+  {
+   "env": "1",
+   "role": false,
+   "announce": [
+    "/ip4/8.8.4.4/tcp/4001"
+   ],
+   "listen": [
+    "/ip4/0.0.0.0/tcp/4001"
+   ],
+   "out": "forced by XMBL_RELAY_SERVER=1"
+  },
+  {
+   "env": "1",
+   "role": false,
+   "announce": [],
+   "listen": [
+    "/ip4/203.0.113.9/tcp/4001",
+    "/ip4/8.8.8.8/tcp/1"
+   ],
+   "out": "forced by XMBL_RELAY_SERVER=1"
+  },
+  {
+   "env": "1",
+   "role": false,
+   "announce": [
+    "/ip4/192.168.1.2/tcp/1"
+   ],
+   "listen": [
+    "/dns4/a.example/tcp/1"
+   ],
+   "out": "forced by XMBL_RELAY_SERVER=1"
+  },
+  {
+   "env": "1",
+   "role": true,
+   "announce": [],
+   "listen": [
+    "/ip4/0.0.0.0/tcp/4001"
+   ],
+   "out": "forced by XMBL_RELAY_SERVER=1"
+  },
+  {
+   "env": "1",
+   "role": true,
+   "announce": [
+    "/ip4/8.8.4.4/tcp/4001"
+   ],
+   "listen": [
+    "/ip4/0.0.0.0/tcp/4001"
+   ],
+   "out": "forced by XMBL_RELAY_SERVER=1"
+  },
+  {
+   "env": "1",
+   "role": true,
+   "announce": [],
+   "listen": [
+    "/ip4/203.0.113.9/tcp/4001",
+    "/ip4/8.8.8.8/tcp/1"
+   ],
+   "out": "forced by XMBL_RELAY_SERVER=1"
+  },
+  {
+   "env": "1",
+   "role": true,
+   "announce": [
+    "/ip4/192.168.1.2/tcp/1"
+   ],
+   "listen": [
+    "/dns4/a.example/tcp/1"
+   ],
+   "out": "forced by XMBL_RELAY_SERVER=1"
+  },
+  {
+   "env": "0",
+   "role": false,
+   "announce": [],
+   "listen": [
+    "/ip4/0.0.0.0/tcp/4001"
+   ],
+   "out": null
+  },
+  {
+   "env": "0",
+   "role": false,
+   "announce": [
+    "/ip4/8.8.4.4/tcp/4001"
+   ],
+   "listen": [
+    "/ip4/0.0.0.0/tcp/4001"
+   ],
+   "out": null
+  },
+  {
+   "env": "0",
+   "role": false,
+   "announce": [],
+   "listen": [
+    "/ip4/203.0.113.9/tcp/4001",
+    "/ip4/8.8.8.8/tcp/1"
+   ],
+   "out": null
+  },
+  {
+   "env": "0",
+   "role": false,
+   "announce": [
+    "/ip4/192.168.1.2/tcp/1"
+   ],
+   "listen": [
+    "/dns4/a.example/tcp/1"
+   ],
+   "out": null
+  },
+  {
+   "env": "0",
+   "role": true,
+   "announce": [],
+   "listen": [
+    "/ip4/0.0.0.0/tcp/4001"
+   ],
+   "out": null
+  },
+  {
+   "env": "0",
+   "role": true,
+   "announce": [
+    "/ip4/8.8.4.4/tcp/4001"
+   ],
+   "listen": [
+    "/ip4/0.0.0.0/tcp/4001"
+   ],
+   "out": null
+  },
+  {
+   "env": "0",
+   "role": true,
+   "announce": [],
+   "listen": [
+    "/ip4/203.0.113.9/tcp/4001",
+    "/ip4/8.8.8.8/tcp/1"
+   ],
+   "out": null
+  },
+  {
+   "env": "0",
+   "role": true,
+   "announce": [
+    "/ip4/192.168.1.2/tcp/1"
+   ],
+   "listen": [
+    "/dns4/a.example/tcp/1"
+   ],
+   "out": null
+  },
+  {
+   "env": "yes",
+   "role": false,
+   "announce": [],
+   "listen": [
+    "/ip4/0.0.0.0/tcp/4001"
+   ],
+   "out": null
+  },
+  {
+   "env": "yes",
+   "role": false,
+   "announce": [
+    "/ip4/8.8.4.4/tcp/4001"
+   ],
+   "listen": [
+    "/ip4/0.0.0.0/tcp/4001"
+   ],
+   "out": "self-elected: public address /ip4/8.8.4.4/tcp/4001"
+  },
+  {
+   "env": "yes",
+   "role": false,
+   "announce": [],
+   "listen": [
+    "/ip4/203.0.113.9/tcp/4001",
+    "/ip4/8.8.8.8/tcp/1"
+   ],
+   "out": "self-elected: public address /ip4/203.0.113.9/tcp/4001"
+  },
+  {
+   "env": "yes",
+   "role": false,
+   "announce": [
+    "/ip4/192.168.1.2/tcp/1"
+   ],
+   "listen": [
+    "/dns4/a.example/tcp/1"
+   ],
+   "out": "self-elected: public address /dns4/a.example/tcp/1"
+  },
+  {
+   "env": "yes",
+   "role": true,
+   "announce": [],
+   "listen": [
+    "/ip4/0.0.0.0/tcp/4001"
+   ],
+   "out": "roles.relay"
+  },
+  {
+   "env": "yes",
+   "role": true,
+   "announce": [
+    "/ip4/8.8.4.4/tcp/4001"
+   ],
+   "listen": [
+    "/ip4/0.0.0.0/tcp/4001"
+   ],
+   "out": "roles.relay"
+  },
+  {
+   "env": "yes",
+   "role": true,
+   "announce": [],
+   "listen": [
+    "/ip4/203.0.113.9/tcp/4001",
+    "/ip4/8.8.8.8/tcp/1"
+   ],
+   "out": "roles.relay"
+  },
+  {
+   "env": "yes",
+   "role": true,
+   "announce": [
+    "/ip4/192.168.1.2/tcp/1"
+   ],
+   "listen": [
+    "/dns4/a.example/tcp/1"
+   ],
+   "out": "roles.relay"
+  }
+ ],
+ "settlement_chains": {
+  "ok": true,
+  "chains": [
+   "evm",
+   "bitcoin",
+   "solana",
+   "sui"
+  ],
+  "enforced_by": "xmbl-seal",
+  "escrow_on_chain": false,
+  "note": "key release gated by an XMBL authorization — the settling chain verifies nothing about XMBL"
+ }
+}
