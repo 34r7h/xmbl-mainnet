@@ -187,6 +187,7 @@ fn daemon_serves_storage_and_compute() {
         json!(digest),
         "status.build is the binary's sha256"
     );
+    assert!(st["validations"].is_array(), "{st}");
     let rel = ok(&sock, json!({ "op": "release" }));
     assert_eq!(rel["versions"], st["versions"]);
     assert_eq!(rel["build"]["digest"], json!(digest), "{rel}");
@@ -2677,6 +2678,17 @@ fn daemon_validates_leads_and_seals_submitted_txs() {
         .collect();
     assert!(seen.contains(&first.as_str()), "{v}");
     assert_eq!(v["validations"][0]["validator"], made_a["address"]);
+    // the status reply carries the same list, as the JS status does
+    let st = ok(&sock_a, json!({ "op": "status" }));
+    assert!(st["validations"].is_array(), "{st}");
+    assert!(
+        st["validations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["tx_id"].as_str() == Some(first.as_str())),
+        "{st}"
+    );
 
     // XZK_COMMIT=1: each sealed face is committed and proved off the ledger thread
     let faces = ch["cube_curve"]["faces_sealed_since_boot"]
