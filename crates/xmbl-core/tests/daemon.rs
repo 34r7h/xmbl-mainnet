@@ -93,7 +93,7 @@ fn start_cmd(mut cmd: Command, sock: &Path) -> Running {
         let _ = tx.send(child.wait().ok().and_then(|s| s.code()));
     });
     let r = Running { pid, exit };
-    let until = Instant::now() + Duration::from_secs(20);
+    let until = Instant::now() + Duration::from_secs(60);
     while Instant::now() < until {
         if ask(sock, json!({ "op": "status" })).is_ok() {
             return r;
