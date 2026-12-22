@@ -10,9 +10,9 @@
 //! keys re-registered (`replayContracts`).
 //!
 //! The sandbox limits are the JS node's: `resource_caps.compute_mem_mb` MiB of guest memory and
-//! `resource_caps.compute_cpu_ms` of CPU, metered as fuel. Not carried: the fhe host ABI (a
-//! contract importing it fails at call with an error naming the host), and an authorizer, which the JS node does
-//! not configure either: a gated contract is refused fail-closed on both.
+//! `resource_caps.compute_cpu_ms` of CPU, metered as fuel. Every capability host is carried (crypto,
+//! zk, he, fhe, air). Not carried: an authorizer, which the JS node does not configure either: a gated contract is
+//! refused fail-closed on both.
 use crate::ledger_ops::LedgerOps;
 use serde_json::{json, Map, Value};
 use std::sync::{Arc, Mutex};
@@ -391,6 +391,7 @@ impl Contracts {
             he: req.get("he").cloned().unwrap_or(Value::Null),
             zk: req.get("zk").cloned().unwrap_or(Value::Null),
             air: req.get("air").cloned().unwrap_or(Value::Null),
+            fhe: req.get("fhe").cloned().unwrap_or(Value::Null),
             auth: req.get("auth").cloned(),
             deadline: Some(Duration::from_millis(CALL_TIMEOUT_MS)),
             ..CallOpts::default()
@@ -496,9 +497,8 @@ impl Contracts {
                 "contract_ops": true, "anchors_receipts": true, "replays_from_blocks": true,
                 "staged_bigints_tagged": true, "wasm_max_bytes": WASM_MAX, "call_timeout_ms": CALL_TIMEOUT_MS,
                 "hosts": { "byteState": "lng", "wordAbi": "lng", "compose": "lng", "crypto": "lng", "utxo": "lng",
-                           // The JS node answers "wasm" for all four; the ones still false are not carried here (a
-                           // module that imports one is refused at call), so it says so rather than advertise them.
-                           "zk": "wasm", "he": "wasm", "fhe": false, "air": "wasm" },
+                           // As the JS node answers: the four hosts the LNG backend cannot emit take hand-encoded wasm.
+                           "zk": "wasm", "he": "wasm", "fhe": "wasm", "air": "wasm" },
                 "lng_backends": LNG_BACKENDS,
             },
             "state_root": self.root(),

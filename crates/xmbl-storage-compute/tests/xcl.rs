@@ -68,6 +68,7 @@ fn call_opts(o: &Value) -> Result<CallOpts, String> {
         he: o.get("he").cloned().unwrap_or(Value::Null),
         zk: o.get("zk").cloned().unwrap_or(Value::Null),
         air: o.get("air").cloned().unwrap_or(Value::Null),
+        fhe: o.get("fhe").cloned().unwrap_or(Value::Null),
         auth: o.get("auth").cloned(),
         fee: bigint_or_zero(o.get("fee"))?,
         max_frames: o.get("maxFrames").and_then(Value::as_u64).unwrap_or(0) as usize,
@@ -151,6 +152,75 @@ fn air_shipped(s: &Value) -> Value {
     proof
 }
 
+/// A staged BFV value `fheShipped` describes: coefficient j of polynomial `seed` is sha256(`fhe-vec:<seed>:<j>`) mod Q,
+/// and `wild` moves it outside [0, Q) by j mod 4 (negated, plus 3Q, kept, times -Q); `form: object` keys the
+/// coefficients "0".."len-1", `len` and `tail` make it short or long. Rebuilt here, held to the generator's hash.
+fn fhe_expand(t: &Value) -> Value {
+    use num_bigint::BigInt;
+    use sha2::{Digest, Sha256};
+    match t {
+        Value::Object(o) if o.get("$poly").is_some_and(Value::is_string) => {
+            let seed = o["$poly"].as_str().unwrap();
+            let wild = o.get("mode").and_then(Value::as_str) == Some("wild");
+            let len = o
+                .get("len")
+                .and_then(Value::as_u64)
+                .unwrap_or(xmbl_identity::bfv::N as u64) as usize;
+            let q = xmbl_identity::bfv::q();
+            let mut cs: Vec<Value> = (0..len)
+                .map(|j| {
+                    let d = Sha256::digest(format!("fhe-vec:{seed}:{j}").as_bytes());
+                    let v = BigInt::from_bytes_be(num_bigint::Sign::Plus, &d) % q;
+                    let v = if !wild {
+                        v
+                    } else {
+                        match j % 4 {
+                            0 => -v,
+                            1 => v + q * 3,
+                            2 => v,
+                            _ => -(v * q),
+                        }
+                    };
+                    json!({ "__bigint__": v.to_string() })
+                })
+                .collect();
+            if let Some(tail) = o.get("tail").and_then(Value::as_array) {
+                cs.extend(tail.iter().cloned());
+            }
+            if o.get("form").and_then(Value::as_str) == Some("object") {
+                Value::Object(
+                    cs.into_iter()
+                        .enumerate()
+                        .map(|(j, x)| (j.to_string(), x))
+                        .collect(),
+                )
+            } else {
+                Value::Array(cs)
+            }
+        }
+        Value::Object(o) => {
+            Value::Object(o.iter().map(|(k, x)| (k.clone(), fhe_expand(x))).collect())
+        }
+        Value::Array(a) => Value::Array(a.iter().map(fhe_expand).collect()),
+        other => other.clone(),
+    }
+}
+
+fn fhe_shipped(refs: &mut serde_json::Map<String, Value>, s: &Value) {
+    use sha2::{Digest, Sha256};
+    for (name, r) in s.as_object().unwrap() {
+        let v = fhe_expand(&r["template"]);
+        assert_eq!(
+            hex::encode(Sha256::digest(
+                serde_json::to_string(&v).unwrap().as_bytes()
+            )),
+            r["sha256"].as_str().unwrap(),
+            "fhe ref {name}"
+        );
+        refs.insert(name.clone(), v);
+    }
+}
+
 fn deref(v: &Value, refs: &serde_json::Map<String, Value>) -> Value {
     match v {
         Value::Object(o) => match o.get("$ref").and_then(Value::as_str) {
@@ -168,6 +238,7 @@ fn xcl_matches_js_contract_host() {
     let mut refs = serde_json::Map::new();
     refs.insert("zkShipped".into(), zk_shipped(&v["zkShipped"]));
     refs.insert("airFib32".into(), air_shipped(&v["airShipped"]));
+    fhe_shipped(&mut refs, &v["fheShipped"]);
     let max_memory = v["maxMemory"].as_u64().unwrap();
     let max_time = v["maxTime"].as_u64().unwrap();
     let mut checked = 0;

@@ -24,10 +24,11 @@
 //! the storage node's shard store (in memory, or durable in a directory of its own).
 //!
 //! With feature `contracts`: [`xcl`], the XCL contract host (wasmi): deploy, call, metering, frames, staged
-//! writes, revert and the byteState / wordAbi / compose / crypto / utxo host ABIs, against JS-emitted vectors.
+//! writes, revert and the byteState / wordAbi / compose / crypto / utxo / zk / he / fhe / air host ABIs, against
+//! JS-emitted vectors.
 //!
 //! NOT ported: StorageNode's LevelDB format (a Rust node keeps its own directory and does not read a JS node's
-//! store) and the fhe contract host ABI (a contract that imports it with the host enabled is refused at call).
+//! store).
 use sha2::{Digest, Sha256};
 
 pub mod cdc;

@@ -2823,7 +2823,120 @@ if (!CHECK && (SNP || !existsSync(snpFile))) {
     await run({ op: 'deploy', as: 'n', wasm: W(AIR), slots: [], opts: {} });
     await run({ op: 'call', id: 'n', fn: 'go', args: [0], opts: airO() });
   });
-  put('xmbl-storage-compute', 'xcl', { maxMemory: MAX_MEMORY, maxTime: MAX_TIME, zkShipped, airShipped, scripts });
+  // FHE host: the handle table starts from the staged inputs; `ad` / `mu` run env.xmbl_fhe_add / _mul on two handles
+  // and `dump` the result (digest at 0, its status into slot 8 and the 32 digest bytes into slots 0..7, so every
+  // digest byte and the new handle are in the call's result). The staged ciphertexts and keys are recipes ($ref):
+  // coefficient j of polynomial `seed` is sha256("fhe-vec:<seed>:<j>") mod Q, `wild` puts it outside [0, Q) (negated,
+  // +3Q, times -Q), and the replay rebuilds each from `fheShipped` and checks its hash before substituting it.
+  const bfv = await import('../packages/identity/src/bfv.js');
+  const fheShipped = {};
+  const fpoly = ({ $poly, mode = 'plain', form = 'array', len = bfv.N, tail = [] }) => {
+    const cs = Array.from({ length: len }, (_, j) => {
+      const v = BigInt('0x' + createHash('sha256').update(`fhe-vec:${$poly}:${j}`).digest('hex')) % bfv.Q;
+      if (mode !== 'wild') return v;
+      return [-v, v + 3n * bfv.Q, v, -(v * bfv.Q)][j % 4];
+    }).map((x) => ({ __bigint__: x.toString() }));
+    const all = [...cs, ...tail];
+    if (form === 'object') { const o = {}; all.forEach((x, j) => { o[j] = x; }); return o; }
+    return all;
+  };
+  const fexpand = (t) => {
+    if (t === null || typeof t !== 'object') return t;
+    if (typeof t.$poly === 'string') return fpoly(t);
+    if (Array.isArray(t)) return t.map(fexpand);
+    const o = {}; for (const k of Object.keys(t)) o[k] = fexpand(t[k]); return o;
+  };
+  const FP = (seed, more = {}) => ({ $poly: seed, ...more });
+  const fref = (name, template) => {
+    const v = fexpand(template);
+    const text = JSON.stringify(v);
+    fheShipped[name] = { template, sha256: createHash('sha256').update(text).digest('hex') };
+    REFS[name] = v;
+    return { $ref: name };
+  };
+  const fA = fref('fheA', { c: [FP('a0'), FP('a1')] });
+  const fB = fref('fheB', { c: [FP('b0'), FP('b1')] });
+  const fW = fref('fheW', { c: [FP('w0', { mode: 'wild' }), FP('w1', { mode: 'wild' })] });
+  const fRlk = fref('fheRlk', [0, 1, 2, 3].map((i) => ({ a: FP('ra' + i), b: FP('rb' + i) })));
+  const fRlkW = fref('fheRlkW', [0, 1, 2, 3].map((i) => ({ a: FP('wa' + i, { mode: 'wild' }), b: FP('wb' + i, { mode: 'wild' }) })));
+  const fRlkO = fref('fheRlkO', { 0: { a: FP('ra0'), b: FP('rb0', { form: 'object' }) }, 1: { a: FP('ra1'), b: FP('rb1') }, 2: { a: FP('ra2'), b: FP('rb2') }, 3: { a: FP('ra3'), b: FP('rb3') } });
+  const fRlk3 = fref('fheRlk3', [0, 1, 2].map((i) => ({ a: FP('ra' + i), b: FP('rb' + i) })));
+  const fA0 = fref('fheA0', FP('a0'));
+  const fA1 = fref('fheA1', FP('a1'));
+  const fA0obj = fref('fheA0obj', FP('a0', { form: 'object' }));
+  const fA0short = fref('fheA0short', FP('a0', { len: bfv.N - 1 }));
+  const fA0long = fref('fheA0long', FP('a0', { len: bfv.N + 1 }));
+  const fA0tail = fref('fheA0tail', FP('a0', { tail: ['x'] }));
+  const FHE = mod(
+    sect(1, vec([ftype([I32, I32], [I32]), ftype([I32], [I32])])),
+    sect(2, vec([imp('env', 'xmbl_fhe_add', 0), imp('env', 'xmbl_fhe_mul', 0), imp('env', 'xmbl_fhe_digest', 0), imp('env', 'xmbl_verkle_set', 0)])),
+    sect(3, vec([[1], [0], [0], [1], [0], [0], [0], [0]])),
+    sect(5, vec([[0x01, 1, 1]])),
+    sect(7, vec([[...wname('memory'), 0x02, 0], exp('ad', 5), exp('mu', 6), exp('dg', 7), exp('dp', 8), exp('am', 9), exp('ma', 10), exp('aa', 11)])),
+    sect(10, vec([
+      func([], [...C(8), ...G(0), ...C(0), ...CALL(2), ...CALL(3), DROP,
+        ...[0, 1, 2, 3, 4, 5, 6, 7].flatMap((k) => [...C(k), ...C(0), 0x28, 0x02, k * 4, ...CALL(3), DROP]), ...G(0)]),
+      func([], [...G(0), ...G(1), ...CALL(0), ...CALL(4)]),
+      func([], [...G(0), ...G(1), ...CALL(1), ...CALL(4)]),
+      func([], [...G(0), ...CALL(4)]),
+      func([], [...G(0), ...G(1), ...CALL(2)]),
+      func([], [...G(0), ...G(1), ...CALL(0), ...G(1), ...CALL(1), ...CALL(4)]),
+      func([], [...G(0), ...G(1), ...CALL(1), ...G(0), ...CALL(0), ...CALL(4)]),
+      func([[1, I32]], [...G(0), ...G(1), ...CALL(0), 0x22, 2, ...G(2), ...CALL(0), ...CALL(4)]),
+    ])),
+  );
+  const F = (extra = {}) => ({ fhe: { inputs: [fA, fB], rlk: fRlk, ...extra } });
+  const FI = (inputs, extra = {}) => F({ inputs, ...extra });
+  await script('fhe host', async (run) => {
+    const call = (fn, args, opts) => run({ op: 'call', id: 'f', fn, args, opts });
+    await run({ op: 'deploy', as: 'f', wasm: W(FHE), slots: [], opts: { fheHost: true } });
+    // Staged digests, add, mul with and without relinearization, chains through computed handles.
+    for (const h of [0, 1]) await call('dg', [h], F());
+    for (const ab of [[0, 1], [0, 0], [1, 0]]) await call('ad', ab, F());
+    await call('mu', [0, 1], F());
+    await call('mu', [0, 1], F({ rlk: null }));
+    await call('am', [0, 1], F());
+    await call('ma', [0, 1], F({ rlk: null }));
+    await call('aa', [0, 1], F());
+    // Handles out of range, memory bounds.
+    for (const ab of [[0, 2], [-1, 0], [0, 5]]) await call('ad', ab, F());
+    await call('mu', [2, 0], F());
+    for (const h of [2, -1]) await call('dg', [h], F());
+    for (const p of [-1, 65536 - 32, 65536 - 31]) await call('dp', [0, p], F());
+    // Coefficients outside [0, Q): staged and in the relinearization key.
+    await call('ad', [0, 1], FI([fW, fA]));
+    await call('mu', [0, 1], FI([fW, fA]));
+    await call('dg', [0], FI([fW]));
+    await call('mu', [0, 1], F({ rlk: fRlkW }));
+    // Falsy entries.
+    for (const ab of [[0, 1], [2, 1], [3, 1], [4, 1], [5, 1], [6, 1]]) await call('ad', ab, FI([null, fA, 0, '', false, { __bigint__: '0' }, { __bigint__: '7' }]));
+    for (const h of [0, 2, 5, 6]) await call('dg', [h], FI([null, fA, 0, '', false, { __bigint__: '0' }, { __bigint__: '7' }]));
+    // Malformed ciphertexts, each through add, mul and digest.
+    const bad = [{}, { c: null }, { c: 5 }, { c: 'ab' }, { c: [] }, { c: { length: 2, 0: fA0 } }, { c: { length: '3' } }, { c: { length: { __bigint__: '2' } } },
+      { c: { length: 2.5 } }, { c: { length: [2] } }, { c: { length: true } }, { c: [fA0short, fA1] }, { c: [fA0obj, fA1] }, { c: [5, fA1] }, { c: [0, fA1] }, { c: ['', fA1] },
+      { c: [fA0long, fA1] }, { c: [fA0tail, fA1] }, { c: [fA0] }, { c: [fA0, fA1, 'junk'] }, { c: { 0: fA0, 1: fA1 } }, 'abc', 7, true, [fA0, fA1], { __bigint__: '9' }];
+    for (const b of bad) {
+      await call('ad', [0, 1], FI([b, fA]));
+      await call('mu', [0, 1], FI([b, fA]));
+      await call('dg', [0], FI([b]));
+    }
+    // A digest's toString(16) of every kind of staged element.
+    await call('dg', [0], FI([{ c: [[1, 2.5, -3, 0.1, 1e21, 2 ** 53 + 2, 'x', true, false, [1, [2, { __bigint__: '3' }]], { k: 1 }, { __bigint__: '-255' }], 7, 'yz', { __bigint__: '16' }] }]));
+    for (const c of [[null], [[null]], [[[null]]], [[]], [[{ __bigint__: '0' }]]]) await call('dg', [0], FI([{ c }]));
+    // Relinearization keys of every shape.
+    for (const rlk of ['abcd', 5, true, [1, 2, 3, 4], fRlk3, fRlkO, { __bigint__: '0' }, { __bigint__: '5' }, [fRlk, fRlk, fRlk, fRlk], 0, '']) await call('mu', [0, 1], F({ rlk }));
+    // The staged table itself.
+    for (const inputs of ['ab', 5, {}, true, null, 0, { __bigint__: '3' }, [], [fA]]) {
+      await call('ad', [0, 1], { fhe: { inputs } });
+      await call('dg', [0], { fhe: { inputs } });
+    }
+    for (const fhe of [undefined, null, 'x', 5, [fA]]) await call('dg', [0], fhe === undefined ? {} : { fhe });
+    await run({ op: 'deploy', as: 'p', wasm: W(CALLER), slots: [], opts: { fheHost: true } });
+    await run({ op: 'call', id: 'p', fn: 'who', args: [], opts: { fhe: { inputs: 5 } } });
+    await run({ op: 'deploy', as: 'n', wasm: W(FHE), slots: [], opts: {} });
+    await run({ op: 'call', id: 'n', fn: 'dg', args: [0], opts: F() });
+  });
+  put('xmbl-storage-compute', 'xcl', { maxMemory: MAX_MEMORY, maxTime: MAX_TIME, zkShipped, airShipped, fheShipped, scripts });
 }
 
 // ── storage-compute: zero-knowledge (FRI + xzk), seeded blinds so the proofs are reproducible ──

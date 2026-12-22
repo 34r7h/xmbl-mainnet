@@ -40,6 +40,8 @@ pub(crate) struct Stage {
     pub zk: Value,
     /// `ctx.data.air`: the staged `{ statement, proof }` the AIR host verifies a claimed value against.
     pub air: Value,
+    /// `ctx.data.fhe`: the staged `{ inputs, rlk }` the FHE host's handle table starts from.
+    pub fhe: Value,
 }
 
 /// Which host ABIs this frame composes (`parts` and `inits` in `_runFrame`).
@@ -103,6 +105,9 @@ enum HostFn {
     HeAdd,
     ZkVerify,
     AirVerify,
+    FheAdd,
+    FheMul,
+    FheDigest,
 }
 
 struct HostState {
@@ -120,6 +125,8 @@ struct HostState {
     /// The AIR binding `(statement name, proof)`, fixed when it is made (the JS init reads `ctx.data.air` once);
     /// `None` inside when either staged field is falsy, so every verify answers 0.
     air: Option<Option<(String, Value)>>,
+    /// The FHE handle table and relinearization key (the JS init copies `ctx.data.fhe.inputs` once per call).
+    fhe: Option<super::fhe::Bind>,
 }
 
 /// The AIR init's reading of `ctx.data.air`: `staged.statement || null` and `staged.proof || null`. The statement
@@ -677,6 +684,50 @@ fn host_call(caller: &mut Caller<'_, HostState>, f: HostFn, a: &[JsVal]) -> Resu
             let ok = crate::zk::air::verify_statement(name, proof, &x);
             Ok(Num(if ok { 1.0 } else { 0.0 }))
         }
+        HostFn::FheAdd | HostFn::FheMul => {
+            use super::fhe;
+            let (ha, hb) = (i32_of(a, 0)?, i32_of(a, 1)?);
+            let Some(b) = caller.data_mut().fhe.as_mut() else {
+                return Ok(Num(-1.0));
+            };
+            let (Some(x), Some(y)) = (fhe::get(b, ha), fhe::get(b, hb)) else {
+                return Ok(Num(-1.0));
+            };
+            if !x.truthy() || !y.truthy() {
+                return Ok(Num(-1.0));
+            }
+            let r = if matches!(f, HostFn::FheAdd) {
+                fhe::add(x, y)?
+            } else {
+                fhe::mul(x, y, b.rlk.as_ref())
+            };
+            match r {
+                Some(ct) => Ok(Num(f64::from(fhe::push(b, ct)?))),
+                None => Ok(Num(-1.0)),
+            }
+        }
+        HostFn::FheDigest => {
+            use super::fhe;
+            let (h, p) = (i32_of(a, 0)?, i32_of(a, 1)?);
+            let d = {
+                let Some(b) = caller.data().fhe.as_ref() else {
+                    return Ok(Num(1.0));
+                };
+                match fhe::get(b, h) {
+                    Some(x) if x.truthy() => x.clone(),
+                    _ => return Ok(Num(1.0)),
+                }
+            };
+            let Some(m) = mem else { return Ok(Num(1.0)) };
+            let len = m.data(&*caller).len();
+            if p < 0 || p as usize + WORD > len {
+                return Ok(Num(2.0));
+            }
+            let d = fhe::digest(&d)?;
+            let p = p as usize;
+            m.data_mut(&mut *caller)[p..p + WORD].copy_from_slice(&d);
+            Ok(Num(0.0))
+        }
     }
 }
 
@@ -729,6 +780,11 @@ fn host_table(abis: &Abis) -> HashMap<&'static str, HostFn> {
     if abis.air {
         t.insert("env.xmbl_air_verify", HostFn::AirVerify);
     }
+    if abis.fhe {
+        t.insert("env.xmbl_fhe_add", HostFn::FheAdd);
+        t.insert("env.xmbl_fhe_mul", HostFn::FheMul);
+        t.insert("env.xmbl_fhe_digest", HostFn::FheDigest);
+    }
     t
 }
 
@@ -778,14 +834,6 @@ fn put_word(v: &mut [u8], p: usize, t: &BigInt) {
     v[p..p + k].copy_from_slice(&le[..k]);
 }
 
-/// The capability hosts a Rust node does not carry. A JS node binds these only when the guest declares the import,
-/// so a contract that sets the flag but never imports the function runs here too.
-const NOT_CARRIED: [(&str, &str); 3] = [
-    ("env.xmbl_fhe_add", "fhe"),
-    ("env.xmbl_fhe_mul", "fhe"),
-    ("env.xmbl_fhe_digest", "fhe"),
-];
-
 fn kind_name(t: &ExternType) -> &'static str {
     match t {
         ExternType::Func(_) => "function",
@@ -832,13 +880,6 @@ pub(crate) fn execute(
         .imports()
         .map(|i| format!("{}.{}", i.module(), i.name()))
         .collect();
-    for (name, host) in NOT_CARRIED {
-        if abis.fhe && declared.iter().any(|d| d == name) {
-            return Err(format!(
-                "{name} needs the {host} host, which the Rust node does not carry — a {host}Host contract that imports it runs only on a JS node"
-            ));
-        }
-    }
     let he = if abis.he && declared.iter().any(|d| d == "env.xmbl_he_add") {
         Some(he_params(&stage.he)?)
     } else {
@@ -846,6 +887,14 @@ pub(crate) fn execute(
     };
     let zk = (abis.zk && declared.iter().any(|d| d == "env.xmbl_zk_verify"))
         .then(|| zk_binding(&stage.zk));
+    let fhe = if abis.fhe
+        && declared.iter().any(|d| {
+            d == "env.xmbl_fhe_add" || d == "env.xmbl_fhe_mul" || d == "env.xmbl_fhe_digest"
+        }) {
+        Some(super::fhe::bind(&stage.fhe)?)
+    } else {
+        None
+    };
     let air = (abis.air && declared.iter().any(|d| d == "env.xmbl_air_verify"))
         .then(|| air_binding(&stage.air));
     let table = host_table(&abis);
@@ -899,6 +948,7 @@ pub(crate) fn execute(
         he,
         zk,
         air,
+        fhe,
     };
     let mut store = Store::new(engine, state);
     store.limiter(|s| &mut s.limits);
@@ -1047,6 +1097,7 @@ pub fn run_job(
         he: None,
         zk: None,
         air: None,
+        fhe: None,
     };
     let mut store = Store::new(&engine, state);
     store.limiter(|s| &mut s.limits);
