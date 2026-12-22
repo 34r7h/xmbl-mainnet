@@ -231,6 +231,8 @@ pub struct Daemon {
     pub contracts: Option<Arc<Contracts>>,
     /// The compute role's job runner (see [`crate::compute_ops`]), when `roles.compute` is on.
     pub compute: Option<Arc<ComputeJobs>>,
+    /// Whether this node runs the circuit-relay server (forced, `roles.relay`, or self-elected; JS `xn.relayServer`).
+    pub relay_server: bool,
 }
 
 /// The public half of the keystore record at `identity_path` (`<dir>/<agent_id>/xmbl.json`): the address its
@@ -691,6 +693,7 @@ impl Daemon {
             consensus,
             contracts,
             compute,
+            relay_server: relay.is_some(),
         };
         d.gossip()?;
         d.serve_compute_jobs()?;
@@ -931,7 +934,7 @@ impl Daemon {
                 "validate" | "lead" => {
                     self.consensus.is_some() && self.cfg["roles"][name] == json!(true)
                 }
-                // the Rust node is no relay server
+                "relay" => self.relay_server,
                 _ => false,
             }
         };
