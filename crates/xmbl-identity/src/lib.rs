@@ -20,7 +20,10 @@
 //! JS-emitted vectors in `tests/vectors/signing_message.json` and the JS signer in `tests/js_mayo.rs`). NOT ported:
 //! delegation chains, keystore creation.
 
+pub mod cubic_sig;
 pub mod jsjson;
+#[cfg(feature = "settlement")]
+pub mod settlement;
 pub mod keystore;
 #[cfg(feature = "mayo")]
 pub mod mayo;

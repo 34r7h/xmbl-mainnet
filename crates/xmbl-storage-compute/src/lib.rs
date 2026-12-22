@@ -38,6 +38,8 @@ pub mod lng;
 pub mod net;
 pub mod object_store;
 pub mod placement;
+#[cfg(feature = "contracts")]
+pub mod xcl;
 pub mod reed_solomon;
 pub mod shard_index;
 pub mod shard_store;

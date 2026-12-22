@@ -334,6 +334,17 @@ impl PersistentStateMachine {
         self.write_failures
     }
 
+    /// [`StateMachine::tree_insert`], persisted.
+    pub fn tree_insert(&mut self, key: &str, value: Value) {
+        self.sm.tree_insert(key, value);
+        self.persist();
+    }
+
+    /// One tree key's value (`VerkleStateTree.get`).
+    pub fn tree_get(&self, key: &str) -> Option<&Value> {
+        self.sm.state_tree.get(key)
+    }
+
     /// [`StateMachine::apply_block`], persisted.
     pub fn apply_block(&mut self, block: &Value, now: f64) -> bool {
         let wrote = self.sm.apply_block(block, now);
