@@ -2998,7 +2998,8 @@ fn daemon_runs_every_role_the_coordinator_turns_on() {
         assert_eq!(r["anchored"], json!(true), "{r}");
     }
 
-    // the validate and lead roles: nine anchors through the consensus pipeline
+    // the validate and lead roles: eighteen anchors through the consensus pipeline. Under consensus v2 nothing
+    // seals on a local count: the L1 round agrees each nine (quorum one, no allowlist) and the L2 round the cube.
     let anchor = |i: usize| {
         use sha2::Digest;
         let hash: String = sha2::Sha256::digest(format!("coord-{i}").as_bytes())
@@ -3007,27 +3008,33 @@ fn daemon_runs_every_role_the_coordinator_turns_on() {
             .collect();
         json!({ "type": "anchor", "event": "task.created", "hash": hash, "ts": i })
     };
-    let txs: Vec<Value> = (0..9).map(anchor).collect();
+    let txs: Vec<Value> = (0..18).map(anchor).collect();
     let r = ok(
         &sock,
         json!({ "op": "submit_batch", "params": { "txs": txs } }),
     );
-    assert_eq!(r["accepted"], json!(9), "{r}");
-    let ch = chain_until(&sock, 90, |c| {
-        c["cube_curve"]["validations_completed"].as_u64() >= Some(9)
-            && c["cube_curve"]["faces_sealed_since_boot"].as_u64() >= Some(2)
+    assert_eq!(r["accepted"], json!(18), "{r}");
+    let ch = chain_until(&sock, 120, |c| {
+        c["cube_curve"]["validations_completed"].as_u64() >= Some(18)
+            && c["cube_curve"]["cubes_in_memory"].as_u64() >= Some(1)
+            && c["cube_curve"]["pooled_blocks"].as_u64() == Some(0)
     });
+    assert_eq!(ch["cube_curve"]["cubes_in_memory"], json!(1), "{ch}");
+    assert_eq!(ch["cube_curve"]["pooled_blocks"], json!(0), "{ch}");
+    assert_eq!(ch["cube_curve"]["blocks_persisted"], json!(27), "{ch}");
     assert!(
-        ch["cube_curve"]["faces_sealed_since_boot"].as_u64() >= Some(2),
+        ch["cube_curve"]["cubes_persisted"].as_u64() >= Some(1),
         "{ch}"
     );
-    assert!(
-        ch["cube_curve"]["blocks_persisted"].as_u64() >= Some(18),
+    // JS parity: an agreed face is not a lead batch, so `leadBatchesSealed` stays 0
+    assert_eq!(
+        ch["cube_curve"]["faces_sealed_since_boot"],
+        json!(0),
         "{ch}"
     );
     assert!(
         ch["applied_tx_count"].as_u64() > chain0["applied_tx_count"].as_u64(),
-        "sealed faces reach the state machine: {ch}"
+        "agreed faces reach the state machine: {ch}"
     );
     assert_ne!(ch["state_root"], chain0["state_root"], "{ch}");
     let after = ok(&sock, json!({ "op": "contracts" }));
@@ -3038,6 +3045,34 @@ fn daemon_runs_every_role_the_coordinator_turns_on() {
         json!({ "op": "contract_call", "contract_id": cid, "method": "bump", "params": [1] }),
     );
     assert_eq!(r["result"], json!((sum + 1).to_string()), "{r}");
+
+    // a restart replays the agreed faces and the cube from the seal log
+    let before = ok(&sock, json!({ "op": "chain" }));
+    assert_eq!(
+        run(&cfg_path, &root.join("machine.lock"), "stop")
+            .status
+            .code(),
+        Some(0)
+    );
+    assert!(node.exit_code(Duration::from_secs(20)).is_some());
+    let mut c = node_cmd(&cfg_path, &root.join("machine.lock"), "start");
+    c.args(["--ppid", &std::process::id().to_string()])
+        .env("HOME", &root)
+        .env("HANDOFF_XMBL_MASTER_KEY", &master)
+        .env("XMBL_MDNS", "0")
+        .env("XPC_CONSENSUS_V2", "1");
+    let node = start_cmd(c, &sock);
+    let ch = ok(&sock, json!({ "op": "chain" }));
+    assert_eq!(ch["cube_curve"]["cubes_in_memory"], json!(1), "{ch}");
+    assert_eq!(
+        ch["cube_curve"]["blocks_in_memory"], before["cube_curve"]["blocks_in_memory"],
+        "{ch}"
+    );
+    assert_eq!(
+        ch["cube_curve"]["faces_in_memory"], before["cube_curve"]["faces_in_memory"],
+        "{ch}"
+    );
+    assert_eq!(ch["state_root"], before["state_root"], "{ch}");
     drop(node);
     let _ = std::fs::remove_dir_all(&root);
 }

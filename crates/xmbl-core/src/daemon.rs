@@ -710,13 +710,13 @@ impl Daemon {
                         for g in decode(&m.data) {
                             let mut p = match g {
                                 Gossip::Presence(p) => p,
-                                g @ (Gossip::RawTx { .. } | Gossip::ValidationReport { .. }) => {
+                                // raw txs, validation reports and seal proposals
+                                g => {
                                     if let Some(c) = &consensus {
                                         c.gossip(g);
                                     }
                                     continue;
                                 }
-                                _ => continue,
                             };
                             // The node never hears its own messages back, so its address from anyone is another
                             // node on the same keystore.

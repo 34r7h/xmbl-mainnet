@@ -16,10 +16,17 @@
 //! `XPC_RECOVERY_MAX_PASSES`, re-armed when the lead set changes), `drainInvalid` at 20, 60 and 180 s, the
 //! abandoned-tx reaper, the mempool bound (`XPC_MEMPOOL_MAX` raw txs, evicting only those older than
 //! `XPC_RETRY_MAX_AGE_MS`) and the finalized-tier sweep.
+//!
+//! With `XPC_CONSENSUS_V2=1` (the coordinator always sets it) the node runs the two JS v2 units together, as
+//! `core.start` does: the validation retry sweep (`XPC_RETRY_SWEEP_MS`, re-gossiping each stuck raw tx and this
+//! node's stored report at most `XPC_RETRY_MAX` times) and the seal rounds (`XPC_SEAL_ROUND_MS`): an L1 round
+//! agrees which nine pooled blocks make a face and an L2 round which three agreed faces make a cube, each over
+//! `seal_proposal` gossip with a strict majority of the configured lead set (`XPC_LEAD_ALLOWLIST`, one when unset)
+//! as quorum. The ledger seals nothing on a local count then.
 use crate::ledger_ops::{LdbKv, LedgerOps};
 use serde_json::{json, Value};
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -27,6 +34,8 @@ use std::time::Duration;
 use xmbl_consensus::gossip::{Gossip, PeerRegistry, TOPIC};
 use xmbl_consensus::mempool::{env_num, Clock, MempoolConfig};
 use xmbl_consensus::node::{Node, Sealer};
+use xmbl_consensus::seal_agreement::{set_hash, Proposal};
+use xmbl_consensus::seal_round::{SealDeps, SealRoundManager};
 use xmbl_consensus::signer_keys::SignerKeys;
 use xmbl_consensus::workflow::{Hooks, Options, Workflow};
 use xmbl_cubic_ledger::tx_validator::micromine_tx;
@@ -146,6 +155,271 @@ impl Sealer for LedgerSeal {
 enum Msg {
     Gossip(Value),
     Submit(Vec<Value>, mpsc::Sender<Vec<Option<String>>>),
+    /// A peer's `seal_proposal`: `(L2?, proposal)`.
+    Seal(bool, Proposal),
+}
+
+/// `sealQuorumFrom(_leadAllowlist)`: a strict majority of the configured lead set (deduped), one lead when unset.
+fn seal_quorum() -> usize {
+    let n = std::env::var("XPC_LEAD_ALLOWLIST")
+        .map(|v| {
+            v.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect::<HashSet<_>>()
+                .len()
+        })
+        .unwrap_or(0);
+    n.max(1) / 2 + 1
+}
+
+/// `broadcastSealProposal`'s message.
+fn seal_proposal(level: &str, me: &str, set_hash: &str, member_ids: &[String]) -> Value {
+    json!({ "type": "seal_proposal", "level": level, "nodeId": me, "setHash": set_hash,
+            "memberIds": member_ids, "ts": now_ms() })
+}
+
+/// The L1 round's ledger side: pooled blocks `(id, hash)`, keyed by hash, nine to a face.
+struct L1 {
+    ledger: Arc<LedgerOps>,
+    me: String,
+    quorum: usize,
+    out: Vec<Value>,
+}
+
+impl SealDeps for L1 {
+    type Item = (String, String);
+    fn get_items(&self) -> Vec<Self::Item> {
+        self.ledger.pool_members()
+    }
+    fn key(&self, item: &Self::Item) -> String {
+        item.1.clone()
+    }
+    fn member_id(&self, item: &Self::Item) -> String {
+        item.0.clone()
+    }
+    fn chunk_size(&self) -> usize {
+        9
+    }
+    fn quorum(&self) -> usize {
+        self.quorum
+    }
+    fn broadcast(&mut self, set_hash: &str, member_ids: &[String]) {
+        self.out
+            .push(seal_proposal("L1", &self.me, set_hash, member_ids));
+    }
+    fn seal_set(&mut self, items: &[Self::Item]) {
+        let ids = items.iter().map(|i| i.0.clone()).collect();
+        if let Err(e) = self.ledger.seal_agreed_blocks(ids) {
+            eprintln!("[SEAL-ROUND] L1 seal failed: {e}");
+        }
+    }
+    fn adopt_set(&mut self, agreed: &str, member_ids: Option<&[String]>) -> bool {
+        let Some(ids) = member_ids else {
+            return false;
+        };
+        let want: HashSet<&String> = ids.iter().collect();
+        let items: Vec<(String, String)> = self
+            .get_items()
+            .into_iter()
+            .filter(|i| want.contains(&i.0))
+            .collect();
+        if items.len() < ids.len() || set_hash(&items, |i| i.1.clone()) != agreed {
+            return false;
+        }
+        self.seal_set(&items);
+        true
+    }
+}
+
+/// The L2 round's ledger side: agreed faces by merkle root, three to a cube.
+struct L2 {
+    ledger: Arc<LedgerOps>,
+    me: String,
+    quorum: usize,
+    out: Vec<Value>,
+}
+
+impl SealDeps for L2 {
+    type Item = String;
+    fn get_items(&self) -> Vec<String> {
+        self.ledger.pending_face_roots()
+    }
+    fn key(&self, item: &String) -> String {
+        item.clone()
+    }
+    fn member_id(&self, item: &String) -> String {
+        item.clone()
+    }
+    fn chunk_size(&self) -> usize {
+        3
+    }
+    fn quorum(&self) -> usize {
+        self.quorum
+    }
+    fn broadcast(&mut self, set_hash: &str, member_ids: &[String]) {
+        self.out
+            .push(seal_proposal("L2", &self.me, set_hash, member_ids));
+    }
+    fn seal_set(&mut self, items: &[String]) {
+        if let Err(e) = self.ledger.seal_agreed_cube(items.to_vec()) {
+            eprintln!("[SEAL-ROUND] L2 seal failed: {e}");
+        }
+    }
+    fn adopt_set(&mut self, agreed: &str, member_ids: Option<&[String]>) -> bool {
+        let Some(ids) = member_ids else {
+            return false;
+        };
+        let want: HashSet<&String> = ids.iter().collect();
+        let items: Vec<String> = self
+            .get_items()
+            .into_iter()
+            .filter(|r| want.contains(r))
+            .collect();
+        if items.len() < ids.len() || set_hash(&items, |r| r.clone()) != agreed {
+            return false;
+        }
+        self.seal_set(&items);
+        true
+    }
+}
+
+/// Consensus v2's state on the consensus thread: both seal rounds and the retry sweep's bookkeeping.
+struct V2 {
+    l1: SealRoundManager<L1>,
+    l2: SealRoundManager<L2>,
+    seal_every: f64,
+    next_seal: f64,
+    sweep_every: f64,
+    next_sweep: f64,
+    min_age: f64,
+    max_age: f64,
+    max_retries: u32,
+    /// `_retryAttempts`: raw tx id → re-gossips so far.
+    retries: HashMap<String, u32>,
+    /// `_myReports`: raw tx id → `{rawTxId, taskId, validatorId, timestamp}` this node reported.
+    my_reports: HashMap<String, Value>,
+}
+
+impl V2 {
+    fn from_env(ledger: &Arc<LedgerOps>, me: &str) -> Option<V2> {
+        if std::env::var("XPC_CONSENSUS_V2").as_deref() != Ok("1") {
+            return None;
+        }
+        let quorum = seal_quorum();
+        let min_age = env_ms("XPC_RETRY_MIN_AGE_MS", 5000.0).max(1000.0);
+        let seal_every = env_ms("XPC_SEAL_ROUND_MS", 2000.0).max(500.0);
+        let sweep_every = env_ms("XPC_RETRY_SWEEP_MS", 5000.0).max(1000.0);
+        Some(V2 {
+            l1: SealRoundManager::new(L1 {
+                ledger: ledger.clone(),
+                me: me.to_string(),
+                quorum,
+                out: Vec::new(),
+            }),
+            l2: SealRoundManager::new(L2 {
+                ledger: ledger.clone(),
+                me: me.to_string(),
+                quorum,
+                out: Vec::new(),
+            }),
+            seal_every,
+            next_seal: seal_every,
+            sweep_every,
+            next_sweep: sweep_every,
+            min_age,
+            max_age: env_ms("XPC_RETRY_MAX_AGE_MS", 300000.0).max(min_age),
+            max_retries: env_ms("XPC_RETRY_MAX", 6.0).max(1.0) as u32,
+            retries: HashMap::new(),
+            my_reports: HashMap::new(),
+        })
+    }
+
+    fn next(&self) -> f64 {
+        self.next_seal.min(self.next_sweep)
+    }
+
+    /// The timers due at `now`: the seal rounds (L1, then L2 so a face it seals can reach a cube) and the retry
+    /// sweep. What they gossip goes on `outbox`.
+    fn tick(&mut self, now: f64, wf: &Workflow<LdbKv>, keys: &KeyOf, outbox: &mut Vec<Value>) {
+        if now >= self.next_seal {
+            self.next_seal = now + self.seal_every;
+            self.l1.tick();
+            self.l2.tick();
+            outbox.append(&mut self.l1.deps.out);
+            outbox.append(&mut self.l2.deps.out);
+        }
+        if now >= self.next_sweep {
+            self.next_sweep = now + self.sweep_every;
+            self.sweep(wf, keys, outbox);
+        }
+    }
+
+    /// `runValidationRetryTick`.
+    fn sweep(&mut self, wf: &Workflow<LdbKv>, keys: &KeyOf, outbox: &mut Vec<Value>) {
+        let stuck = wf.stuck_raw_txs(self.min_age, self.max_age, now_ms() as f64);
+        let ids: HashSet<&str> = stuck.iter().filter_map(|s| s["rawTxId"].as_str()).collect();
+        let gone: Vec<String> = self
+            .retries
+            .keys()
+            .filter(|k| !ids.contains(k.as_str()))
+            .cloned()
+            .collect();
+        for k in gone {
+            self.retries.remove(&k);
+            self.my_reports.remove(&k);
+        }
+        self.my_reports.retain(|id, _| !wf.processed.contains(id));
+        for s in &stuck {
+            let Some(id) = s["rawTxId"].as_str() else {
+                continue;
+            };
+            let n = self.retries.get(id).copied().unwrap_or(0);
+            if n >= self.max_retries {
+                continue;
+            }
+            self.retries.insert(id.to_string(), n + 1);
+            let tx = &s["txData"];
+            if xmbl_consensus::js::truthy(Some(tx)) {
+                let mut m = json!({ "type": "raw_tx", "leaderId": s["submitterId"], "tx": tx,
+                                    "leaders": s.get("leaders").cloned().unwrap_or(Value::Null),
+                                    "timestamp": now_ms() });
+                if xmbl_consensus::js::truthy(tx.get("sig")) {
+                    if let Some(k) = tx
+                        .get("from")
+                        .and_then(Value::as_str)
+                        .and_then(|f| keys.get(f))
+                    {
+                        m["signerKey"] = json!(k);
+                    }
+                }
+                outbox.push(m);
+            }
+            if let Some(r) = self.my_reports.get(id) {
+                let mut m = json!({ "type": "validation_report" });
+                for (k, v) in r.as_object().into_iter().flatten() {
+                    m[k] = v.clone();
+                }
+                m["ts"] = json!(now_ms());
+                outbox.push(m);
+            }
+        }
+    }
+
+    /// Keep each report this node sends, for the sweep to re-attest.
+    fn note(&mut self, me: &str, outbox: &[Value]) {
+        for m in outbox {
+            if m["type"] == "validation_report" && m["validatorId"] == me {
+                if let Some(id) = m["rawTxId"].as_str() {
+                    self.my_reports.insert(
+                        id.to_string(),
+                        json!({ "rawTxId": m["rawTxId"], "taskId": m["taskId"],
+                                "validatorId": m["validatorId"], "timestamp": m["timestamp"] }),
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// The handle the daemon keeps.
@@ -240,6 +514,24 @@ impl Consensus {
                 timestamp,
             } => json!({ "type": "validation_report", "rawTxId": raw_tx_id, "taskId": task_id,
                          "validatorId": validator_id, "timestamp": timestamp }),
+            Gossip::SealProposal {
+                level,
+                node_id,
+                set_hash,
+                member_ids,
+            } => {
+                let Some(node_id) = node_id.as_str().filter(|n| *n != self.address) else {
+                    return;
+                };
+                let p = Proposal {
+                    node_id: Some(node_id.to_string()),
+                    set_hash: set_hash.as_str().map(String::from),
+                    member_ids: (!member_ids.is_empty())
+                        .then(|| member_ids.iter().map(text).collect()),
+                };
+                let _ = self.queue.try_send(Msg::Seal(level == "L2", p));
+                return;
+            }
             _ => return,
         };
         let _ = self.queue.try_send(Msg::Gossip(m));
@@ -366,6 +658,11 @@ impl Consensus {
     }
 }
 
+/// A gossiped field as the text JS would compare.
+fn text(v: &Value) -> String {
+    v.as_str().map_or_else(|| v.to_string(), String::from)
+}
+
 fn rejected_at_ingress() -> Value {
     json!({
         "ok": false,
@@ -483,9 +780,19 @@ impl Thread {
             bound: 20000.0,
             finalized: finalized_every,
         };
-        self.after(&mut node, &mut completed);
+        let mut v2 = V2::from_env(&self.ledger, &self.address);
+        if let Some(v) = &v2 {
+            eprintln!(
+                "xmbl-node: consensus v2 (seal rounds every {} ms, quorum {}; retry sweep every {} ms)",
+                v.seal_every,
+                v.l1.deps.quorum,
+                v.sweep_every
+            );
+        }
+        self.after(&mut node, &mut completed, v2.as_mut());
         loop {
             let next = [
+                v2.as_ref().map_or(f64::MAX, V2::next),
                 t.recovery.unwrap_or(f64::MAX),
                 t.lead_watch,
                 t.drains.front().copied().unwrap_or(f64::MAX),
@@ -514,10 +821,22 @@ impl Thread {
                         .collect();
                     let _ = reply.send(ids);
                 }
+                Ok(Msg::Seal(l2, p)) => {
+                    if let Some(v) = v2.as_mut() {
+                        if l2 {
+                            v.l2.on_peer_proposal(&p);
+                        } else {
+                            v.l1.on_peer_proposal(&p);
+                        }
+                    }
+                }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
             let now = elapsed();
+            if let Some(v) = v2.as_mut() {
+                v.tick(now, &node.wf, &self.keys, &mut node.outbox);
+            }
             if t.recovery.is_some_and(|at| now >= at) {
                 t.recovery_passes += 1;
                 node.wf.drain_invalid();
@@ -559,14 +878,17 @@ impl Thread {
                 t.finalized = now + finalized_every;
                 node.wf.mempool.sweep_finalized(now_ms() as f64);
             }
-            self.after(&mut node, &mut completed);
+            self.after(&mut node, &mut completed, v2.as_mut());
         }
         let kv = node.wf.into_kv();
         let _ = kv.0.borrow_mut().flush();
     }
 
     /// Send the queued gossip, record the worker's completed validations, and refresh the `chain` reading.
-    fn after(&self, node: &mut Node<LdbKv>, completed: &mut u64) {
+    fn after(&self, node: &mut Node<LdbKv>, completed: &mut u64, v2: Option<&mut V2>) {
+        if let Some(v) = v2 {
+            v.note(&self.address, &node.outbox);
+        }
         for m in node.outbox.drain(..) {
             if let Ok(bytes) = serde_json::to_vec(&m) {
                 let _ = futures::executor::block_on(self.net.publish(TOPIC, bytes));

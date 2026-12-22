@@ -13,9 +13,7 @@
 //! Deliberately NOT ported, each one leaving the store as JS would or failing closed:
 //! - `compactToContentIds` (rows keyed by an envelope hash at boot): the boot reports the replay as not done, as JS
 //!   does, and leaves the rows; the next canonical rebuild re-keys them.
-//! - agreed faces and cubes (seal stamps `k: 'a'`, `c`, consensus v2): a boot that meets one does not replay,
-//!   so no cubes come back until the next canonical rebuild, and nothing is written.
-//! - supercubes (JS keeps them in memory only and writes no row for them) and `pool:pendingfaces`.
+//! - supercubes (JS keeps them in memory only and writes no row for them).
 //! - `localeCompare` is UTF-16 code-unit order, which is what it is on the lowercase hex hashes the ledger sorts.
 //! - `Date.parse` reads the ISO forms; a date-time with no offset is read as UTC (JS reads local time), and the
 //!   legacy non-ISO forms are NaN, so such an anchor's time is 0.
@@ -957,7 +955,7 @@ struct FaceRec {
     blocks: [usize; 9],
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct CubeRec {
     index: usize,
     faces: Vec<FaceRec>,
@@ -978,7 +976,8 @@ pub struct Replay {
 
 enum ReplayEvent {
     Face(String, Vec<usize>),
-    Cube(u64),
+    /// A cube's counter and its three faces' counters.
+    Cube(u64, Vec<u64>),
 }
 
 /// The ledger over a store: `Ledger` in ledger.js, for the canonical paths (rebuild, append, evict, boot replay).
@@ -1001,6 +1000,14 @@ pub struct Ledger<K: Kv> {
     /// The block rows of the faces sealed since the last [`Ledger::take_sealed`] by `add_sealed_batch` or
     /// `add_transaction` (`_emitBlocksAdded`: each is a `block:added` for the state machine).
     sealed: Vec<Value>,
+    /// `consensusV2`: `add_transaction` and `add_sealed_batch` only pool; a seal round agrees what seals.
+    consensus_v2: bool,
+    /// `_pendingCubeFaces`: agreed faces waiting for the L2 round, in seal order.
+    pending: Vec<FaceRec>,
+    /// The agreed cubes (`sealAgreedCube`), keyed by their content id; `cubes` holds the `cube#k` ones.
+    agreed: Vec<CubeRec>,
+    /// `_pendingFacesWritten`: the last `pool:pendingfaces` value written.
+    pending_written: Option<String>,
 }
 
 fn refused(at: &str, reason: &str) -> String {
@@ -1033,6 +1040,10 @@ impl<K: Kv> Ledger<K> {
             rebuilding: false,
             replaying: false,
             sealed: Vec::new(),
+            consensus_v2: false,
+            pending: Vec::new(),
+            agreed: Vec::new(),
+            pending_written: None,
         };
         l.rehydrate();
         l
@@ -1046,11 +1057,41 @@ impl<K: Kv> Ledger<K> {
     pub fn pool_len(&self) -> usize {
         self.pool.len()
     }
+    /// The cubes held: the `cube#k` ones and the agreed ones (`this.cubes.size`).
     pub fn cubes_len(&self) -> usize {
-        self.cubes.len()
+        self.cubes.len() + self.agreed.len()
     }
     pub fn faces_in_memory(&self) -> usize {
-        self.cubes.iter().map(|c| c.faces.len()).sum()
+        self.cubes.iter().map(|c| c.faces.len()).sum::<usize>()
+            + self.agreed.iter().map(|c| c.faces.len()).sum::<usize>()
+    }
+    /// `consensusV2` (the JS ledger option, from `XPC_CONSENSUS_V2=1`).
+    pub fn set_consensus_v2(&mut self, on: bool) {
+        self.consensus_v2 = on;
+    }
+    pub fn consensus_v2(&self) -> bool {
+        self.consensus_v2
+    }
+    /// `getMembershipPool()` as the L1 round reads it: each pooled block's `(id, hash)`, in pool order.
+    pub fn pool_members(&self) -> Vec<(String, String)> {
+        self.pool
+            .iter()
+            .map(|&i| {
+                let b = &self.arena[i];
+                (b.id_text(), b.hash.as_ref().map(rstr).unwrap_or_default())
+            })
+            .collect()
+    }
+    /// `getPendingCubeFaces()` as the L2 round reads it: each pending face's merkle root, in seal order.
+    pub fn pending_face_roots(&self) -> Vec<String> {
+        self.pending.iter().map(|f| f.root.clone()).collect()
+    }
+    /// The block ids of the pending face with this root, in position order.
+    pub fn pending_face_ids(&self, root: &str) -> Option<Vec<String>> {
+        self.pending
+            .iter()
+            .find(|f| f.root == root)
+            .map(|f| f.blocks.iter().map(|&i| self.arena[i].id_text()).collect())
     }
     pub fn seal_seq(&self) -> Option<u64> {
         self.seal_seq
@@ -1107,6 +1148,23 @@ impl<K: Kv> Ledger<K> {
             v.sort_by(|a, b| cmp16(a, b));
             json!(v)
         };
+        let face = |f: &FaceRec| {
+            json!({
+                "index": f.index,
+                "root": f.root,
+                "ids": f.blocks.iter().map(|&i| self.arena[i].id.clone().unwrap_or(Value::Null)).collect::<Vec<_>>(),
+            })
+        };
+        let cube = |c: &CubeRec, key: String| {
+            json!({
+                "key": key,
+                "index": c.index,
+                "id": c.id,
+                "average": c.avg.map(|a| a.to_string()).unwrap_or_else(|| c.index.to_string()),
+                "state_root": c.state_root.clone().unwrap_or(Value::Null),
+                "faces": c.faces.iter().map(face).collect::<Vec<_>>(),
+            })
+        };
         let cubes: Vec<Value> = self
             .cubes
             .iter()
@@ -1125,7 +1183,7 @@ impl<K: Kv> Ledger<K> {
                 })
             })
             .collect();
-        json!({
+        let mut out = json!({
             "blocks": self.blocks.len(),
             "block_ids": ids,
             "pool": self.pool.iter().map(|&i| self.arena[i].id.clone().unwrap_or(Value::Null)).collect::<Vec<_>>(),
@@ -1139,7 +1197,19 @@ impl<K: Kv> Ledger<K> {
             })),
             "cubes": cubes,
             "faces_in_memory": self.faces_in_memory(),
-        })
+        });
+        // consensus v2's agreed cubes and L2 queue, only when there are any: a legacy ledger's reading is unchanged
+        if !self.agreed.is_empty() {
+            out["agreed_cubes"] = self
+                .agreed
+                .iter()
+                .map(|c| cube(c, c.id.clone().unwrap_or_default()))
+                .collect();
+        }
+        if !self.pending.is_empty() {
+            out["pending_faces"] = self.pending.iter().map(face).collect();
+        }
+        out
     }
 
     // ── the canonical cursor ──
@@ -1489,10 +1559,24 @@ impl<K: Kv> Ledger<K> {
         Ok(())
     }
 
-    /// `_finalizeCube`: faces ordered by root, the cube row and its 27 block rows, the cube event.
+    /// `_finalizeCube` for the `cube#k` cube `k`.
     fn finalize_cube(&mut self, k: usize, hook: CubeHook) -> Result<(), String> {
-        let key = format!("cube#{k}");
-        let faces = std::mem::take(&mut self.cubes[k].faces);
+        let mut cube = std::mem::take(&mut self.cubes[k]);
+        let out = self.finalize_cube_rec(&mut cube, &format!("cube#{k}"), hook);
+        self.cubes[k] = cube;
+        out
+    }
+
+    /// `_finalizeCube`: faces ordered by root, the cube row and its 27 block rows, the cube event. `key` is the
+    /// cube's key in `this.cubes` (`cube#k`, or an agreed cube's content id), which its blocks' `cubeIndex` takes.
+    fn finalize_cube_rec(
+        &mut self,
+        cube: &mut CubeRec,
+        key: &str,
+        hook: CubeHook,
+    ) -> Result<(), String> {
+        let seq = cube.index;
+        let faces = std::mem::take(&mut cube.faces);
         let mut faces = stable_sort(faces, &|a, b| cmp16(&a.root, &b.root));
         for (n, f) in faces.iter_mut().enumerate() {
             f.index = n;
@@ -1504,16 +1588,15 @@ impl<K: Kv> Ledger<K> {
                     b.set_loc_field("faceIndex", json!(f.index));
                     b.set_loc_field("position", json!(pos));
                     b.set_loc_field("cubeIndex", json!(key));
-                    b.set_loc_field("cubeSequentialIndex", json!(k));
+                    b.set_loc_field("cubeSequentialIndex", json!(seq));
                     b.update_coordinates();
                 }
             }
         }
         let roots: Vec<Option<Value>> = faces.iter().map(|f| Some(json!(f.root))).collect();
         let merkle_root = merkle(roots)?;
-        self.cubes[k].faces = faces;
-        let cube = &self.cubes[k];
-        let avg = cube.avg.unwrap_or(k as i128);
+        cube.faces = faces;
+        let avg = cube.avg.unwrap_or(seq as i128);
         let id = cube.id.clone().unwrap_or_default();
         let cube_data = json!({
             "id": id,
@@ -1529,7 +1612,7 @@ impl<K: Kv> Ledger<K> {
             format!("cube:{id}"),
             jsjson::stringify(&cube_data),
         )];
-        for f in &self.cubes[k].faces {
+        for f in &cube.faces {
             for &i in &f.blocks {
                 ops.push(KvOp::Put(
                     format!("block:{}", self.arena[i].id_text()),
@@ -1541,7 +1624,7 @@ impl<K: Kv> Ledger<K> {
             self.seal_log_broken();
         }
         let mut cube_obj = cube_data.clone();
-        cube_obj["index"] = json!(k);
+        cube_obj["index"] = json!(seq);
         let mut evt = json!({
             "cube": cube_obj,
             "cubeId": key,
@@ -1558,9 +1641,186 @@ impl<K: Kv> Ledger<K> {
                     jsjson::stringify(&with),
                 )]);
             }
-            self.cubes[k].state_root = Some(sr);
+            cube.state_root = Some(sr);
         }
         Ok(())
+    }
+
+    /// `_persistPendingFaces`: the L2 candidate pool as `[{root, ids}]`, put only when it changed.
+    fn persist_pending(&mut self) {
+        let rows: Vec<Value> = self
+            .pending
+            .iter()
+            .map(|f| {
+                json!({
+                    "root": f.root,
+                    "ids": f.blocks.iter().map(|&i| self.arena[i].id_text()).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        let value = jsjson::stringify(&json!(rows));
+        if self.pending_written.as_deref() == Some(value.as_str()) {
+            return;
+        }
+        if self
+            .kv
+            .batch(vec![KvOp::Put("pool:pendingfaces".into(), value.clone())])
+            .is_ok()
+        {
+            self.pending_written = Some(value);
+        }
+    }
+
+    /// The block rows of `blocks` that carry a `tx`, queued as `block:added` (`_emitBlocksAdded`).
+    fn emit_blocks(&mut self, blocks: &[usize; 9]) {
+        for &i in blocks {
+            if let Ok(row) = serde_json::from_str::<Value>(&self.arena[i].serialize()) {
+                if row.get("tx").is_some() {
+                    self.sealed.push(row);
+                }
+            }
+        }
+    }
+
+    /// `sealAgreedBlocks(blocks)`: seal exactly the quorum-agreed pool blocks (by id) into one face, stamped `a`,
+    /// written with the members' pool keys removed in one batch, and queued for the L2 round; its blocks are queued
+    /// for the state machine. `None` when fewer than nine of them are pooled here (already sealed, or incomplete).
+    pub fn seal_agreed_blocks(&mut self, ids: &[String]) -> Result<Option<String>, String> {
+        let mut present: Vec<usize> = Vec::new();
+        let mut took: HashSet<String> = HashSet::new();
+        for id in ids {
+            let own = self
+                .pool
+                .iter()
+                .copied()
+                .find(|&i| &self.arena[i].id_text() == id);
+            if let Some(i) = own {
+                if took.insert(id.clone()) {
+                    present.push(i);
+                }
+            }
+        }
+        let sorted = self.seal_sort(present);
+        if sorted.len() < 9 {
+            return Ok(None);
+        }
+        let blocks = self.place_face(&sorted[..9], "sealAgreedBlocks")?;
+        self.set_first_location(&blocks);
+        match self.seal_seq {
+            None => {
+                for &i in &blocks {
+                    self.arena[i].seal = None;
+                }
+            }
+            Some(s) => {
+                self.seal_seq = Some(s + 1);
+                for &i in &blocks {
+                    self.arena[i].seal = Some(json!({ "s": s, "k": "a" }));
+                }
+            }
+        }
+        let mut ops = Vec::new();
+        let mut unpooled = Vec::new();
+        for &i in &blocks {
+            let id = self.arena[i].id_text();
+            ops.push(KvOp::Put(format!("block:{id}"), self.arena[i].serialize()));
+            if self.persisted_pool.contains(&id) {
+                ops.push(KvOp::Del(format!("pool:m:{id}")));
+                unpooled.push(id);
+            }
+        }
+        if self.kv.batch(ops).is_ok() {
+            for id in unpooled {
+                self.persisted_pool.remove(&id);
+            }
+        } else {
+            self.seal_log_broken();
+        }
+        for &i in &blocks {
+            let k = self.arena[i].key();
+            self.blocks.insert(k, i);
+        }
+        self.pool.retain(|i| !blocks.contains(i));
+        let root = self.face_root(&blocks)?;
+        self.pending.push(FaceRec {
+            index: 0,
+            root: root.clone(),
+            blocks,
+        });
+        self.persist_pool(false);
+        self.persist_pending();
+        self.emit_blocks(&blocks);
+        Ok(Some(root))
+    }
+
+    /// An agreed cube from three faces (`new Cube()` + `addFace` × 3): its sequential index is the cubes held, its
+    /// id the content id, its average over all 27 blocks.
+    fn agreed_cube(&self, faces: Vec<FaceRec>) -> Result<CubeRec, String> {
+        let mut roots: Vec<&String> = faces.iter().map(|f| &f.root).collect();
+        roots.sort_by(|a, b| cmp16(a, b));
+        let joined: String = roots.into_iter().map(String::as_str).collect();
+        let all: Vec<usize> = faces.iter().flat_map(|f| f.blocks).collect();
+        Ok(CubeRec {
+            index: self.cubes_len(),
+            id: Some(sha256_hex(joined.as_bytes())[..16].to_string()),
+            avg: Some(self.average(&all)?),
+            faces,
+            state_root: None,
+        })
+    }
+
+    /// `sealAgreedCube(faces)`: a cube from exactly the quorum-agreed three pending faces (by merkle root), its
+    /// place in the seal log stamped `c` on all 27 members, keyed and persisted by its content id. The cube's id,
+    /// or `None` when fewer than three of them are pending here.
+    pub fn seal_agreed_cube(
+        &mut self,
+        roots: &[String],
+        hook: CubeHook,
+    ) -> Result<Option<String>, String> {
+        let mut present: Vec<usize> = Vec::new();
+        for r in roots {
+            if let Some(at) = self.pending.iter().position(|f| &f.root == r) {
+                if !present.contains(&at) {
+                    present.push(at);
+                }
+            }
+            if present.len() == 3 {
+                break;
+            }
+        }
+        if present.len() < 3 {
+            return Ok(None);
+        }
+        let faces: Vec<FaceRec> = present.iter().map(|&at| self.pending[at].clone()).collect();
+        if let Some(c) = self.seal_seq {
+            let members: Vec<usize> = faces.iter().flat_map(|f| f.blocks).collect();
+            let all_agreed = members.iter().all(|&i| {
+                self.arena[i].seal.as_ref().is_some_and(|st| {
+                    st.get("k").and_then(Value::as_str) == Some("a") && st.get("c").is_none()
+                })
+            });
+            if all_agreed {
+                self.seal_seq = Some(c + 1);
+                for &i in &members {
+                    if let Some(Value::Object(m)) = self.arena[i].seal.as_mut() {
+                        m.insert("c".into(), json!(c));
+                    }
+                }
+            } else {
+                for &i in &members {
+                    self.arena[i].seal = None;
+                }
+                self.seal_log_broken();
+            }
+        }
+        let mut cube = self.agreed_cube(faces)?;
+        let sealed: HashSet<String> = cube.faces.iter().map(|f| f.root.clone()).collect();
+        self.pending.retain(|f| !sealed.contains(&f.root));
+        self.persist_pending();
+        let id = cube.id.clone().unwrap_or_default();
+        self.finalize_cube_rec(&mut cube, &id, hook)?;
+        self.agreed.push(cube);
+        Ok(Some(id))
     }
 
     /// `_rehydratePools`: the boot.
@@ -1684,7 +1944,7 @@ impl<K: Kv> Ledger<K> {
                         ok: true,
                         reason: None,
                         seals: Some(n),
-                        cubes: Some(self.cubes.len()),
+                        cubes: Some(self.cubes_len()),
                         rows,
                     });
                 }
@@ -1693,6 +1953,8 @@ impl<K: Kv> Ledger<K> {
         }
         if let Some(reason) = err {
             self.cubes.clear();
+            self.agreed.clear();
+            self.pending.clear();
             self.slot_faces = [Vec::new(), Vec::new(), Vec::new()];
             let keep: HashSet<String> = self.pool.iter().map(|&i| self.arena[i].key()).collect();
             self.blocks.retain(|k, _| keep.contains(k));
@@ -1706,6 +1968,53 @@ impl<K: Kv> Ledger<K> {
             });
         }
         self.persist_pool(false);
+        self.restore_pending();
+    }
+
+    /// The boot's `pool:pendingfaces` read: a replayed log already holds the pending faces, from the stamps, so the
+    /// list is only read when the log was not replayed. A face whose nine bodies are not all here is dropped,
+    /// never sealed short.
+    fn restore_pending(&mut self) {
+        let Ok(Some(raw)) = self.kv.get("pool:pendingfaces") else {
+            return;
+        };
+        self.pending_written = Some(raw.clone());
+        if self.replay.as_ref().is_some_and(|r| r.ok) {
+            return;
+        }
+        let Ok(Value::Array(rows)) = jsjson::parse(&raw) else {
+            return;
+        };
+        let mut have: HashSet<String> = self.pending.iter().map(|f| f.root.clone()).collect();
+        for row in rows {
+            let ids: Vec<String> = row
+                .get("ids")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let got: Vec<usize> = ids.iter().filter_map(|id| self.load_block(id)).collect();
+            if got.len() != 9 {
+                continue;
+            }
+            let sorted = self.seal_sort(got);
+            let Ok(blocks) = self.place_face(&sorted, "pending faces") else {
+                continue;
+            };
+            let Ok(root) = self.face_root(&blocks) else {
+                continue;
+            };
+            if have.insert(root.clone()) {
+                self.pending.push(FaceRec {
+                    index: 0,
+                    root,
+                    blocks,
+                });
+            }
+        }
     }
 
     /// `_planReplay`: the stamps in counter order, or why they are not a log.
@@ -1767,7 +2076,7 @@ impl<K: Kv> Ledger<K> {
                 return Err(format!("face {s}: its rows disagree on kind or cube"));
             }
         }
-        let mut cube_faces: HashSet<u64> = HashSet::new();
+        let mut cube_faces: HashMap<u64, Vec<u64>> = HashMap::new();
         for (c, g) in &cubes {
             if face_at.contains_key(c) {
                 return Err(format!("counter {c} is both a face and a cube"));
@@ -1795,7 +2104,7 @@ impl<K: Kv> Ledger<K> {
             if ss[2] >= *c {
                 return Err(format!("cube {c} holds face {}, sealed after it", ss[2]));
             }
-            cube_faces.insert(*c);
+            cube_faces.insert(*c, ss);
         }
         let n = (faces.len() + cubes.len()) as u64;
         let mut events = Vec::new();
@@ -1803,8 +2112,8 @@ impl<K: Kv> Ledger<K> {
             if let Some(&at) = face_at.get(&i) {
                 let g = faces[at].1.clone();
                 events.push(ReplayEvent::Face(kc(g[0]).0, g));
-            } else if cube_faces.contains(&i) {
-                events.push(ReplayEvent::Cube(i));
+            } else if let Some(ss) = cube_faces.get(&i) {
+                events.push(ReplayEvent::Cube(i, ss.clone()));
             } else {
                 return Err(format!("counter {i} missing from 0..{}", n - 1));
             }
@@ -1817,9 +2126,17 @@ impl<K: Kv> Ledger<K> {
         self.replaying = true;
         let out = (|| {
             let mut quiet = |_: &mut Value| {};
+            // s -> the agreed face's root, until the cube that takes it
+            let mut agreed: HashMap<u64, String> = HashMap::new();
             for ev in events {
                 match ev {
-                    ReplayEvent::Face(kind, g) if kind == "r" => {
+                    ReplayEvent::Face(kind, g) => {
+                        let s = g
+                            .first()
+                            .and_then(|&i| self.arena[i].seal.as_ref())
+                            .and_then(|st| st.get("s"))
+                            .and_then(Value::as_f64)
+                            .unwrap_or(0.0) as u64;
                         for &i in &g {
                             let k = self.arena[i].key();
                             self.blocks.insert(k, i);
@@ -1827,15 +2144,40 @@ impl<K: Kv> Ledger<K> {
                         let sorted = self.seal_sort(g);
                         let blocks = self.place_face(&sorted, "seal log replay")?;
                         self.set_first_location(&blocks);
-                        self.finalize_face(blocks, &mut quiet)?;
+                        if kind == "r" {
+                            self.finalize_face(blocks, &mut quiet)?;
+                        } else {
+                            let root = self.face_root(&blocks)?;
+                            agreed.insert(s, root.clone());
+                            self.pending.push(FaceRec {
+                                index: 0,
+                                root,
+                                blocks,
+                            });
+                        }
                     }
-                    ReplayEvent::Face(_, _) => {
-                        return Err("an agreed face, which this node does not replay".to_string())
-                    }
-                    ReplayEvent::Cube(c) => {
-                        return Err(format!(
-                            "cube {c}: agreed cubes are not replayed by this node"
-                        ))
+                    ReplayEvent::Cube(c, ss) => {
+                        let mut roots = Vec::new();
+                        for s in &ss {
+                            match agreed.remove(s) {
+                                Some(r) => roots.push(r),
+                                None => {
+                                    return Err(format!("cube {c}: a face is not an agreed face"))
+                                }
+                            }
+                        }
+                        let faces: Vec<FaceRec> = roots
+                            .iter()
+                            .filter_map(|r| self.pending.iter().find(|f| &f.root == r).cloned())
+                            .collect();
+                        if faces.len() != 3 {
+                            return Err(format!("cube {c}: a face is not an agreed face"));
+                        }
+                        self.pending.retain(|f| !roots.contains(&f.root));
+                        let mut cube = self.agreed_cube(faces)?;
+                        let id = cube.id.clone().unwrap_or_default();
+                        self.finalize_cube_rec(&mut cube, &id, &mut quiet)?;
+                        self.agreed.push(cube);
                     }
                 }
             }
@@ -1928,7 +2270,7 @@ impl<K: Kv> Ledger<K> {
                 return Ok(json!({
                     "refused": "would-empty-the-chain", "reason": reason, "requested": list.len(), "would_rebuild": 0,
                     "untyped": du, "rejected": dr, "evicted_skipped": de, "blocks_held": held, "anchors": [],
-                    "faces_sealed": 0, "wiped": 0, "cubes": self.cubes.len(),
+                    "faces_sealed": 0, "wiped": 0, "cubes": self.cubes_len(),
                 }));
             }
         }
@@ -1966,6 +2308,8 @@ impl<K: Kv> Ledger<K> {
         self.arena.clear();
         self.blocks.clear();
         self.cubes.clear();
+        self.agreed.clear();
+        self.pending.clear();
         self.pool.clear();
         self.anchor_keys.clear();
         self.slot_faces = [Vec::new(), Vec::new(), Vec::new()];
@@ -1974,6 +2318,7 @@ impl<K: Kv> Ledger<K> {
         }
         self.persisted_pool.clear();
         self.legacy_pool_key = false;
+        self.pending_written = None;
         self.seal_seq = Some(0);
         let mut seen = HashSet::new();
         let mut uniq: Vec<&Value> = Vec::new();
@@ -2041,7 +2386,7 @@ impl<K: Kv> Ledger<K> {
         Ok(json!({
             "anchors": rebuilt, "untyped": untyped, "rejected": rejected, "evicted_skipped": evicted_skipped,
             "blocks": self.blocks.len(), "wiped": wiped, "preserved": n_preserved, "faces_sealed": faces,
-            "cubes": self.cubes.len(), "pooled": self.pool.len(),
+            "cubes": self.cubes_len(), "pooled": self.pool.len(),
         }))
     }
 
@@ -2086,7 +2431,7 @@ impl<K: Kv> Ledger<K> {
             return Ok(json!({
                 "appended": 0, "held": held, "untyped": untyped, "rejected": rejected,
                 "evicted_skipped": evicted_skipped, "blocks": self.blocks.len(), "faces_sealed": 0,
-                "cubes": self.cubes.len(), "cubes_new": 0, "persisted_new": 0, "pooled": self.pool.len(),
+                "cubes": self.cubes_len(), "cubes_new": 0, "persisted_new": 0, "pooled": self.pool.len(),
             }));
         }
         let mut kept = Vec::new();
@@ -2119,7 +2464,7 @@ impl<K: Kv> Ledger<K> {
             self.pool.push(i);
             fresh_ids.push(k);
         }
-        let cubes_before = self.cubes.len();
+        let cubes_before = self.cubes_len();
         let faces = self.seal_until_done(hook)?;
         let left: HashSet<String> = self.pool.iter().map(|&i| self.arena[i].key()).collect();
         let fresh_set: HashSet<&String> = fresh_ids.iter().collect();
@@ -2145,7 +2490,7 @@ impl<K: Kv> Ledger<K> {
         Ok(json!({
             "appended": appended, "held": held, "untyped": untyped, "rejected": rejected,
             "evicted_skipped": evicted_skipped, "blocks": self.blocks.len(), "faces_sealed": faces,
-            "cubes": self.cubes.len(), "cubes_new": self.cubes.len() - cubes_before,
+            "cubes": self.cubes_len(), "cubes_new": self.cubes_len() - cubes_before,
             "persisted_new": persisted_new, "pooled": self.pool.len(),
         }))
     }
@@ -2312,7 +2657,12 @@ impl<K: Kv> Ledger<K> {
             let _ = self.kv.batch(vec![KvOp::Put(format!("block:{id}"), row)]);
             self.persist_pool(false);
         }
-        let sealed_faces = self.seal_ready_faces(hook, true)?;
+        // Consensus v2: the pool is the L1 candidate a seal round agrees; a local count seals nothing.
+        let sealed_faces = if self.consensus_v2 {
+            0
+        } else {
+            self.seal_ready_faces(hook, true)?
+        };
         Ok(SealedBatch {
             sealed_faces,
             pooled: self.pool.len(),
@@ -2389,7 +2739,11 @@ impl<K: Kv> Ledger<K> {
             let _ = self.kv.batch(vec![KvOp::Put(format!("block:{id}"), row)]);
             self.persist_pool(false);
         }
-        let sealed_faces = self.seal_ready_faces(hook, true)?;
+        let sealed_faces = if self.consensus_v2 {
+            0
+        } else {
+            self.seal_ready_faces(hook, true)?
+        };
         Ok(Added::Pooled {
             id,
             hash,

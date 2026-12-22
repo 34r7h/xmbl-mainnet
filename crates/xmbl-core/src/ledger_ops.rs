@@ -226,6 +226,8 @@ impl Stores {
         let (xvsm, report) = PersistentStateMachine::open(dir.join("xvsm"), TOTAL_SHARDS)
             .map_err(|e| format!("state machine {}: {e}", dir.join("xvsm").display()))?;
         let mut ledger = Ledger::open(LdbKv(RefCell::new(db)), Box::new(|| now_ms() as f64));
+        // `XPC_CONSENSUS_V2=1`: a local count seals nothing; the seal rounds agree each face and cube
+        ledger.set_consensus_v2(std::env::var("XPC_CONSENSUS_V2").as_deref() == Ok("1"));
         let evicted = ledger.evicted().clone();
         let cursor = restore_cursor(&mut ledger, &xvsm);
         let replay = ledger.replay().map(|r| {
@@ -632,6 +634,46 @@ impl LedgerOps {
             }
         }
         Ok(r)
+    }
+
+    /// The L1 seal round's candidates (`getMembershipPool()`): each pooled block's `(id, hash)`, in pool order.
+    pub fn pool_members(&self) -> Vec<(String, String)> {
+        self.run(|s| s.ledger.pool_members()).unwrap_or_default()
+    }
+
+    /// The L2 seal round's candidates (`getPendingCubeFaces()`): each agreed face's merkle root, in seal order.
+    pub fn pending_face_roots(&self) -> Vec<String> {
+        self.run(|s| s.ledger.pending_face_roots())
+            .unwrap_or_default()
+    }
+
+    /// `sealAgreedBlocks(blocks)` on the ledger thread: the agreed nine pooled blocks sealed into one face, queued
+    /// for the L2 round, each block handed to the state machine. The face's root, `None` when fewer than nine of
+    /// the ids are pooled. As in JS an agreed face does not count toward `faces_sealed_since_boot`.
+    pub fn seal_agreed_blocks(&self, ids: Vec<String>) -> Result<Option<String>, String> {
+        self.run(move |s| {
+            let r = s.ledger.seal_agreed_blocks(&ids);
+            let Stores { xvsm, ledger, .. } = &mut *s;
+            for b in ledger.take_sealed() {
+                xvsm.apply_block(&b, now_ms() as f64);
+            }
+            s.counts = None;
+            r
+        })?
+    }
+
+    /// `sealAgreedCube(faces)` on the ledger thread: three agreed faces made one cube and handed to the state
+    /// machine. The cube's id, `None` when fewer than three of the roots are pending.
+    pub fn seal_agreed_cube(&self, roots: Vec<String>) -> Result<Option<String>, String> {
+        self.run(move |s| {
+            let Stores { xvsm, ledger, .. } = &mut *s;
+            let mut hook = |e: &mut Value| {
+                xvsm.handle_cube_complete(e);
+            };
+            let r = ledger.seal_agreed_cube(&roots, &mut hook);
+            s.counts = None;
+            r
+        })?
     }
 
     /// Flush both stores to disk.
