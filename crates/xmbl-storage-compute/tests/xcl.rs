@@ -66,6 +66,7 @@ fn call_opts(o: &Value) -> Result<CallOpts, String> {
             .unwrap_or_default(),
         crypto: o.get("crypto").cloned().unwrap_or(Value::Null),
         he: o.get("he").cloned().unwrap_or(Value::Null),
+        zk: o.get("zk").cloned().unwrap_or(Value::Null),
         auth: o.get("auth").cloned(),
         fee: bigint_or_zero(o.get("fee"))?,
         max_frames: o.get("maxFrames").and_then(Value::as_u64).unwrap_or(0) as usize,
@@ -73,9 +74,49 @@ fn call_opts(o: &Value) -> Result<CallOpts, String> {
     })
 }
 
+/// The proof `{ "$ref": "zkShipped" }` stands for: rebuilt here with the Rust prover from the seeded statement
+/// in `zkShipped`, and held to the JS proof's hash before it is staged.
+fn zk_shipped(s: &Value) -> Value {
+    use num_bigint::BigInt;
+    use sha2::{Digest, Sha256};
+    use xmbl_storage_compute::zk::{fri, xzk};
+    let felt = |v: &Value| fri::reduce(&v.as_str().unwrap().parse::<BigInt>().unwrap());
+    let pts = |v: &Value| -> Vec<xzk::Pt> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|p| (felt(&p[0]), felt(&p[1])))
+            .collect()
+    };
+    let ctx = xzk::Ctx::default();
+    let (public, secret, dx) = (pts(&s["pub"]), pts(&s["sec"]), felt(&s["dx"]));
+    let (pt, dy) = xzk::blinded_curve(&public, &secret, dx, 18, s["seed"].as_str()).unwrap();
+    let proof = xzk::prove(&ctx, &pt, &public, dx, dy);
+    let text = serde_json::to_string(&proof).unwrap();
+    assert_eq!(
+        hex::encode(Sha256::digest(text.as_bytes())),
+        s["proofSha256"].as_str().unwrap(),
+        "the rebuilt zk proof is not the JS proof"
+    );
+    proof
+}
+
+fn deref(v: &Value, refs: &serde_json::Map<String, Value>) -> Value {
+    match v {
+        Value::Object(o) => match o.get("$ref").and_then(Value::as_str) {
+            Some(name) => refs[name].clone(),
+            None => Value::Object(o.iter().map(|(k, x)| (k.clone(), deref(x, refs))).collect()),
+        },
+        Value::Array(a) => Value::Array(a.iter().map(|x| deref(x, refs)).collect()),
+        other => other.clone(),
+    }
+}
+
 #[test]
 fn xcl_matches_js_contract_host() {
     let v: Value = serde_json::from_str(include_str!("vectors/xcl.json")).unwrap();
+    let mut refs = serde_json::Map::new();
+    refs.insert("zkShipped".into(), zk_shipped(&v["zkShipped"]));
     let max_memory = v["maxMemory"].as_u64().unwrap();
     let max_time = v["maxTime"].as_u64().unwrap();
     let mut checked = 0;
@@ -139,7 +180,8 @@ fn xcl_matches_js_contract_host() {
                         .map(JsVal::from_json)
                         .collect();
                     let empty = json!({});
-                    let out = call_opts(op.get("opts").unwrap_or(&empty)).and_then(|o| {
+                    let opts = deref(op.get("opts").unwrap_or(&empty), &refs);
+                    let out = call_opts(&opts).and_then(|o| {
                         host.call(
                             &mut state,
                             op["id"].as_str().unwrap(),

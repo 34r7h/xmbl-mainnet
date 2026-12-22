@@ -2535,6 +2535,14 @@ if (!CHECK && (SNP || !existsSync(snpFile))) {
     if (v && typeof v === 'object') { const o = {}; for (const k of Object.keys(v)) o[k] = tag(v[k]); return o; }
     return v;
   };
+  // `{ $ref: name }` in a call's opts stands for REFS[name] (kept out of the file: the replay rebuilds it).
+  const REFS = {};
+  const deref = (v) => {
+    if (v === null || typeof v !== 'object') return v;
+    if (typeof v.$ref === 'string') return REFS[v.$ref];
+    if (Array.isArray(v)) return v.map(deref);
+    const o = {}; for (const k of Object.keys(v)) o[k] = deref(v[k]); return o;
+  };
   const scripts = [];
   const script = async (name, build) => {
     const host = new ContractHost({ runtime: new ComputeRuntime({ maxMemory: MAX_MEMORY, maxTime: MAX_TIME }), state: new VerkleStateTree() });
@@ -2559,7 +2567,7 @@ if (!CHECK && (SNP || !existsSync(snpFile))) {
           expect = { ok: true };
         } else {
           o.id = at(op.id);
-          const opts = revive(op.opts || {});
+          const opts = revive(deref(op.opts || {}));
           const out = await host.call(o.id, op.fn, revive(op.args), opts);
           expect = { ok: true, result: tag(out.result), writes: tag(out.writes), allWrites: out.allWrites, frames: out.frames, utxo: out.utxo ?? null };
         }
@@ -2723,7 +2731,51 @@ if (!CHECK && (SNP || !existsSync(snpFile))) {
     await run({ op: 'deploy', as: 'n', wasm: W(HE), slots: [], opts: {} });
     await run({ op: 'call', id: 'n', fn: 'go', args: [0, 96, 192, 0], opts: { he: { n: 2 } } });
   });
-  put('xmbl-storage-compute', 'xcl', { maxMemory: MAX_MEMORY, maxTime: MAX_TIME, scripts });
+  // ZK host: `go(x, y)` returns env.xmbl_zk_verify(x, y). The data segment holds derivedX at 0, derivedY at 32 and
+  // derivedY + 1 at 64. The staged proof is the shipped-parameters proof (setup({})), referenced as $ref zkShipped:
+  // the replay rebuilds it from `zkShipped` and checks its hash before substituting it.
+  const zx = await import('../packages/zero-knowledge/src/xzk.js');
+  const zf = await import('../packages/zero-knowledge/src/fri.js');
+  const zPub = [[1n, 0x123456789abcdefn], [2n, 0xfedcba987654321n], [3n, 0x0f0f0f0f0f0f0f0n]].map(([x, y]) => ({ x, y }));
+  const zSec = [[100n, 1n], [101n, 2n], [102n, 3n]].map(([x, y]) => ({ x, y }));
+  const zDx = (0xabcdef12345n | 1n) + 1000n;
+  const zctx = zx.setup({});
+  const zc = zx.blindedCurve(zctx, { publicPoints: zPub, secretPoints: zSec, derivedX: zDx, blindSeed: 'vec-default' });
+  const zProof = zx.prove(zctx, { Pt: zc.Pt, publicPoints: zPub, derivedX: zDx, derivedY: zc.derivedY });
+  const zJson = JSON.stringify(zProof, (k, x) => (typeof x === 'bigint' ? { __bigint__: x.toString() } : x));
+  REFS.zkShipped = JSON.parse(zJson);
+  const zkShipped = {
+    pub: zPub.map((q) => [String(q.x), String(q.y)]), sec: zSec.map((q) => [String(q.x), String(q.y)]), dx: String(zDx),
+    seed: 'vec-default', proofSha256: createHash('sha256').update(zJson).digest('hex'),
+  };
+  const ZK_DATA = [zDx, zc.derivedY, zf.add(zc.derivedY, 1n)].flatMap(leWord);
+  const ZK = mod(
+    sect(1, vec([ftype([I32, I32], [I32])])),
+    sect(2, vec([imp('env', 'xmbl_zk_verify', 0)])),
+    sect(3, vec([[0]])),
+    sect(5, vec([[0x01, 1, 1]])),
+    sect(7, vec([[...wname('memory'), 0x02, 0], exp('go', 1)])),
+    sect(10, vec([func([], [...G(0), ...G(1), ...CALL(0)])])),
+    sect(11, vec([[0x00, ...C(0), 0x0b, ...uleb(ZK_DATA.length), ...ZK_DATA]])),
+  );
+  const zPP = tag(zPub);
+  const zk = (extra = {}) => ({ zk: { proof: { $ref: 'zkShipped' }, publicPoints: zPP, ...extra } });
+  await script('zk host', async (run) => {
+    await run({ op: 'deploy', as: 'z', wasm: W(ZK), slots: [], opts: { zkHost: true } });
+    for (const [x, y] of [[0, 32], [0, 64], [32, 0], [65536 - 31, 32], [65536 - 32, 32], [-1, 32], [0, -32]]) await run({ op: 'call', id: 'z', fn: 'go', args: [x, y], opts: zk() });
+    for (const o of [{ degreeBound: 32 }, { degreeBound: 16 }, { degreeBound: { __bigint__: '32' } }, { degreeBound: null }, { degreeBound: '32' },
+      { domainSize: 512, nQueries: 88, nConstraints: 32 }, { nQueries: 87 }, { nConstraints: 31 }, { domainSize: 1024 }, 'x', 0, [], null]) {
+      await run({ op: 'call', id: 'z', fn: 'go', args: [0, 32], opts: zk({ opts: o }) });
+    }
+    await run({ op: 'call', id: 'z', fn: 'go', args: [0, 32], opts: { zk: { publicPoints: zPP } } });
+    await run({ op: 'call', id: 'z', fn: 'go', args: [0, 32], opts: { zk: { proof: { $ref: 'zkShipped' } } } });
+    for (const pp of [[], zPP.slice(0, 2), [...zPP].reverse(), 'abc', 1, { 0: zPP[0] }]) await run({ op: 'call', id: 'z', fn: 'go', args: [0, 32], opts: zk({ publicPoints: pp }) });
+    for (const z of [undefined, null, 0, '', 'x', { __bigint__: '1' }]) await run({ op: 'call', id: 'z', fn: 'go', args: [0, 32], opts: z === undefined ? {} : { zk: z } });
+    await run({ op: 'call', id: 'z', fn: 'go', args: [0, 32], opts: { zk: { proof: 1, publicPoints: zPP } } });
+    await run({ op: 'deploy', as: 'n', wasm: W(ZK), slots: [], opts: {} });
+    await run({ op: 'call', id: 'n', fn: 'go', args: [0, 32], opts: zk() });
+  });
+  put('xmbl-storage-compute', 'xcl', { maxMemory: MAX_MEMORY, maxTime: MAX_TIME, zkShipped, scripts });
 }
 
 // ── storage-compute: zero-knowledge (FRI + xzk), seeded blinds so the proofs are reproducible ──

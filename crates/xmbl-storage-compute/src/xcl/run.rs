@@ -36,6 +36,8 @@ pub(crate) struct Stage {
     pub foreign_word: HashMap<String, String>,
     /// `ctx.data.he`: the additive-HE public parameters `{ n, q }`.
     pub he: Value,
+    /// `ctx.data.zk`: the staged `{ opts?, proof, publicPoints }` the zk host verifies against.
+    pub zk: Value,
 }
 
 /// Which host ABIs this frame composes (`parts` and `inits` in `_runFrame`).
@@ -97,6 +99,7 @@ enum HostFn {
     CubicSig,
     Mayo,
     HeAdd,
+    ZkVerify,
 }
 
 struct HostState {
@@ -109,6 +112,38 @@ struct HostState {
     limits: StoreLimits,
     /// The HE binding's `(n, q)`, fixed when the binding is made (the JS init reads `ctx.data.he` once).
     he: Option<(i32, BigInt)>,
+    /// The zk binding, fixed when it is made (the JS init reads `ctx.data.zk` once).
+    zk: Option<ZkBind>,
+}
+
+/// The zk init's reading of `ctx.data.zk`: the verifier's parameters are the module defaults (`setup({})`), and a
+/// staged `opts` that moves any of them leaves the binding without a proof, so every verify answers 0.
+struct ZkBind {
+    ctx: crate::zk::xzk::Ctx,
+    /// `(proof, publicPoints)`, both truthy, when the staged parameters are pinned.
+    staged: Option<(Value, Value)>,
+}
+
+fn zk_binding(staged: &Value) -> ZkBind {
+    use crate::zk::{is_num, prop, truthy};
+    let ctx = crate::zk::xzk::Ctx::default();
+    // `staged = ctx.data.zk || {}`, `sopts = staged.opts || {}`: a falsy value reads as an empty object.
+    let st = Some(staged).filter(|v| truthy(Some(v)));
+    let sopts = prop(st, "opts").filter(|v| truthy(Some(v)));
+    let pinned = [
+        ("degreeBound", ctx.k),
+        ("domainSize", ctx.n),
+        ("nQueries", ctx.nq),
+        ("nConstraints", ctx.nc),
+    ]
+    .iter()
+    .all(|(k, d)| prop(sopts, k).map_or(true, |v| is_num(Some(v), *d as f64)));
+    let field = |k| prop(st, k).filter(|v| truthy(Some(v))).cloned();
+    let staged = match (pinned, field("proof"), field("publicPoints")) {
+        (true, Some(p), Some(q)) => Some((p, q)),
+        _ => None,
+    };
+    ZkBind { ctx, staged }
 }
 
 /// The sandbox limits: `ComputeRuntime({ maxMemory, maxTime })`.
@@ -592,6 +627,25 @@ fn host_call(caller: &mut Caller<'_, HostState>, f: HostFn, a: &[JsVal]) -> Resu
             }
             Ok(Num(0.0))
         }
+        HostFn::ZkVerify => {
+            let Some(ZkBind {
+                ctx,
+                staged: Some((proof, pts)),
+            }) = caller.data().zk.as_ref()
+            else {
+                return Ok(Num(0.0));
+            };
+            let (xp, yp) = (i32_of(a, 0)?, i32_of(a, 1)?);
+            let Some(m) = mem else { return Ok(Num(0.0)) };
+            let v = m.data(&*caller);
+            let word =
+                |p: i32| (p >= 0 && p as usize + WORD <= v.len()).then(|| word_at(v, p as usize));
+            let (Some(x), Some(y)) = (word(xp), word(yp)) else {
+                return Ok(Num(0.0));
+            };
+            let ok = crate::zk::xzk::verify(ctx, proof, pts, &x, &y);
+            Ok(Num(if ok { 1.0 } else { 0.0 }))
+        }
     }
 }
 
@@ -637,6 +691,9 @@ fn host_table(abis: &Abis) -> HashMap<&'static str, HostFn> {
     }
     if abis.he {
         t.insert("env.xmbl_he_add", HostFn::HeAdd);
+    }
+    if abis.zk {
+        t.insert("env.xmbl_zk_verify", HostFn::ZkVerify);
     }
     t
 }
@@ -689,8 +746,7 @@ fn put_word(v: &mut [u8], p: usize, t: &BigInt) {
 
 /// The capability hosts a Rust node does not carry. A JS node binds these only when the guest declares the import,
 /// so a contract that sets the flag but never imports the function runs here too.
-const NOT_CARRIED: [(&str, &str); 5] = [
-    ("env.xmbl_zk_verify", "zk"),
+const NOT_CARRIED: [(&str, &str); 4] = [
     ("env.xmbl_fhe_add", "fhe"),
     ("env.xmbl_fhe_mul", "fhe"),
     ("env.xmbl_fhe_digest", "fhe"),
@@ -745,7 +801,6 @@ pub(crate) fn execute(
         .collect();
     for (name, host) in NOT_CARRIED {
         let flagged = match host {
-            "zk" => abis.zk,
             "fhe" => abis.fhe,
             _ => abis.air,
         };
@@ -760,6 +815,8 @@ pub(crate) fn execute(
     } else {
         None
     };
+    let zk = (abis.zk && declared.iter().any(|d| d == "env.xmbl_zk_verify"))
+        .then(|| zk_binding(&stage.zk));
     let table = host_table(&abis);
     let mut linker = <Linker<HostState>>::new(engine);
     for (i, imp) in module.imports().enumerate() {
@@ -809,6 +866,7 @@ pub(crate) fn execute(
             .memory_size((limits.max_pages * PAGE) as usize)
             .build(),
         he,
+        zk,
     };
     let mut store = Store::new(engine, state);
     store.limiter(|s| &mut s.limits);
@@ -955,6 +1013,7 @@ pub fn run_job(
             .memory_size((limits.max_pages * PAGE) as usize)
             .build(),
         he: None,
+        zk: None,
     };
     let mut store = Store::new(&engine, state);
     store.limiter(|s| &mut s.limits);
