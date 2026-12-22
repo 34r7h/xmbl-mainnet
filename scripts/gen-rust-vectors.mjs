@@ -2726,4 +2726,122 @@ if (!CHECK && (SNP || !existsSync(snpFile))) {
   put('xmbl-storage-compute', 'xcl', { maxMemory: MAX_MEMORY, maxTime: MAX_TIME, scripts });
 }
 
+// ── storage-compute: zero-knowledge (FRI + xzk), seeded blinds so the proofs are reproducible ──
+{
+  const xz = await import('../packages/zero-knowledge/src/xzk.js');
+  const fr = await import('../packages/zero-knowledge/src/fri.js');
+  const tagJ = (v) => JSON.parse(JSON.stringify(v, (k, x) => (typeof x === 'bigint' ? { __bigint__: x.toString() } : x)));
+  const revive = (v) => {
+    if (v === null || typeof v !== 'object') return v;
+    if (typeof v.__bigint__ === 'string') return BigInt(v.__bigint__);
+    if (Array.isArray(v)) return v.map(revive);
+    const o = {}; for (const k of Object.keys(v)) o[k] = revive(v[k]); return o;
+  };
+  const B = (x) => ({ __bigint__: String(x) });
+  const P = fr.p;
+  // A mutation: set `value` at `path` (or push it onto the array there); dx/dy/pts replace the statement.
+  const mutate = (proof, m) => {
+    const out = JSON.parse(JSON.stringify(proof));
+    if (!m.path) return out;
+    let cur = out; for (const k of m.path.slice(0, -1)) cur = cur[k];
+    const last = m.path[m.path.length - 1];
+    if (m.push) cur[last].push(m.value); else cur[last] = m.value;
+    return out;
+  };
+  const small = { degreeBound: 8, domainSize: 64, nQueries: 6, nConstraints: 5, grindBits: 4 };
+  const pts = (a) => a.map(([x, y]) => ({ x: BigInt(x), y: BigInt(y) }));
+  const statements = [
+    { pub: [[11, 101], [12, 205], [13, 313]], sec: [[21, 55555], [22, 66666]], dx: 99, blindDegree: 3, seed: 'vec-a' },
+    { pub: [[1, '123456789012345678'], [2, '987654321098765432']], sec: [[100, 7], [101, 8], [102, 9]], dx: '1152921504606846977', blindDegree: 2, seed: 'vec-b' },
+    { pub: [[5, 50]], sec: [[6, 60]], dx: 7, blindDegree: 18, seed: 'vec-c' },   // degree past K: FRI rejects
+  ];
+  const proofs = statements.map((st) => {
+    const ctx = xz.setup(small);
+    const publicPoints = pts(st.pub), secretPoints = pts(st.sec), derivedX = BigInt(st.dx);
+    const { Pt, derivedY } = xz.blindedCurve(ctx, { publicPoints, secretPoints, derivedX, blindDegree: st.blindDegree, blindSeed: st.seed });
+    const proof = xz.prove(ctx, { Pt, publicPoints, derivedX, derivedY });
+    const ok = xz.verify(ctx, { proof, publicPoints, derivedX, derivedY });
+    return { ...st, Pt: Pt.map(String), derivedY: String(derivedY), proof: tagJ(proof), ok };
+  });
+  // Tampers on statement 0, each with the JS verdict over the revived staged JSON.
+  const s0 = proofs[0], p0 = s0.proof, fq = p0.friP.queries[0];
+  const m = [
+    { name: 'genuine' },
+    { name: 'derivedY+1', dy: B(BigInt(s0.derivedY) + 1n) },
+    { name: 'derivedX+p (same field point)', dx: B(BigInt(s0.dx) + P) },
+    { name: 'derivedY+p (same field point)', dy: B(BigInt(s0.derivedY) + P) },
+    { name: 'rootP changed', path: ['rootP'], value: '0'.repeat(64) },
+    { name: 'nonce+1', path: ['friP', 'nonce'], value: p0.friP.nonce + 1 },
+    { name: 'nonce as string', path: ['friP', 'nonce'], value: String(p0.friP.nonce) },
+    { name: 'nonce as bigint', path: ['friP', 'nonce'], value: B(p0.friP.nonce) },
+    { name: 'grindBits 0', path: ['friP', 'grindBits'], value: 0 },
+    { name: 'K as string', path: ['friP', 'K'], value: '8' },
+    { name: 'N as bigint', path: ['friP', 'N'], value: B(64) },
+    { name: 'extInput true', path: ['friP', 'extInput'], value: true },
+    { name: 'extInput "" (falsy)', path: ['friP', 'extInput'], value: '' },
+    { name: 'extInput 0n (falsy)', path: ['friP', 'extInput'], value: B(0) },
+    { name: 'base a as decimal string', path: ['friP', 'queries', 0, 'steps', 0, 'a'], value: fq.steps[0].a.__bigint__ },
+    { name: 'base a unreduced', path: ['friP', 'queries', 0, 'steps', 0, 'a'], value: B(BigInt(fq.steps[0].a.__bigint__) + P) },
+    { name: 'base a as hex bigint', path: ['friP', 'queries', 0, 'steps', 0, 'a'], value: B('0x' + BigInt(fq.steps[0].a.__bigint__).toString(16)) },
+    { name: 'ext a as object', path: ['friP', 'queries', 0, 'steps', 1, 'a'], value: Object.fromEntries(fq.steps[1].a.map((v, i) => [String(i), v])) },
+    { name: 'ext a with a fifth limb', path: ['friP', 'queries', 0, 'steps', 1, 'a'], value: [...fq.steps[1].a, B(5)] },
+    { name: 'ext a with a number limb', path: ['friP', 'queries', 0, 'steps', 1, 'a'], value: [Number(fq.steps[1].a[0].__bigint__), ...fq.steps[1].a.slice(1)] },
+    { name: 'path as one string', path: ['friP', 'queries', 0, 'steps', 0, 'pa'], value: fq.steps[0].pa.join('') },
+    { name: 'path with a null', path: ['friP', 'queries', 0, 'steps', 0, 'pa'], value: [null, ...fq.steps[0].pa.slice(1)] },
+    { name: 'step i as string', path: ['friP', 'queries', 0, 'steps', 0, 'i'], value: String(fq.steps[0].i) },
+    { name: 'step i as bigint', path: ['friP', 'queries', 0, 'steps', 1, 'i'], value: B(fq.steps[1].i) },
+    { name: 'idx0 as string', path: ['friP', 'queries', 0, 'idx0'], value: String(fq.idx0) },
+    { name: 'queries as an object', path: ['friP', 'queries'], value: Object.assign(Object.fromEntries(p0.friP.queries.map((q, i) => [String(i), q])), { length: p0.friP.queries.length }) },
+    { name: 'queries one short', path: ['friP', 'queries'], value: p0.friP.queries.slice(1) },
+    { name: 'last root as a one-element array', path: ['friP', 'roots', p0.friP.roots.length - 1], value: [p0.friP.roots[p0.friP.roots.length - 1]] },
+    { name: 'first root as a one-element array', path: ['friP', 'roots', 0], value: [p0.friP.roots[0]] },
+    { name: 'roots as an object', path: ['friP', 'roots'], value: Object.assign(Object.fromEntries(p0.friP.roots.map((r, i) => [String(i), r])), { length: p0.friP.roots.length }) },
+    { name: 'finalWord extra equal word', path: ['friP', 'finalWord'], push: true, value: p0.friP.finalWord[0] },
+    { name: 'finalWord extra other word', path: ['friP', 'finalWord'], push: true, value: [B(1), B(2), B(3), B(4)] },
+    { name: 'finalWord as an object', path: ['friP', 'finalWord'], value: { 0: p0.friP.finalWord[0], length: 1 } },
+    { name: 'finalWord limb unreduced', path: ['friP', 'finalWord', 0, 0], value: B(BigInt(p0.friP.finalWord[0][0].__bigint__) + P) },
+    { name: 'friC null', path: ['friC'], value: null },
+    { name: 'cons extra entry', path: ['cons'], push: true, value: p0.cons[0] },
+    { name: 'cons i as string', path: ['cons', 0, 'i'], value: String(p0.cons[0].i) },
+    { name: 'cons Pv as string', path: ['cons', 0, 'Pv'], value: p0.cons[0].Pv.__bigint__ },
+    { name: 'cons Cv negative alias', path: ['cons', 0, 'Cv'], value: B(BigInt(p0.cons[0].Cv.__bigint__) - P) },
+    { name: 'publicPoints x as string', pts: s0.pub.map(([x, y], i) => ({ x: i === 0 ? String(x) : B(x), y: B(y) })) },
+    { name: 'publicPoints x aliased +p', pts: s0.pub.map(([x, y], i) => ({ x: B(i === 1 ? BigInt(x) + P : BigInt(x)), y: B(y) })) },
+    { name: 'publicPoints as an object', pts: { 0: { x: B(11), y: B(101) } } },
+    { name: 'publicPoints empty', pts: [] },
+  ];
+  const tampers = m.map((t) => {
+    const ctx = xz.setup(small);
+    const proof = mutate(p0, t);
+    const ptsJ = t.pts ?? s0.pub.map(([x, y]) => ({ x: B(x), y: B(y) }));
+    const dx = t.dx ?? B(s0.dx), dy = t.dy ?? B(s0.derivedY);
+    let ok; try { ok = xz.verify(ctx, { proof: revive(proof), publicPoints: revive(ptsJ), derivedX: revive(dx), derivedY: revive(dy) }); } catch { ok = false; }
+    return { ...t, ok: !!ok, value: t.value === undefined ? null : t.value, has: t.value !== undefined };
+  });
+  // An extension-input FRI proof (an AIR composition codeword) and its verdicts.
+  const fdom = fr.domainOfSize(32);
+  const ecoef = Array.from({ length: 4 }, (_, i) => [BigInt(3 + i), BigInt(5 * i), 7n, BigInt(i * i)]);
+  const ecw = fdom.map((x) => { let r = [0n, 0n, 0n, 0n]; for (let i = ecoef.length - 1; i >= 0; i--) r = fr.eAdd(fr.eScale(r, x), ecoef[i]); return r; });
+  const ef = fr.friProve(ecw, fdom, 4, 5, 3, true);
+  const ext = {
+    cw: ecw.map((e) => e.map(String)), K: 4, N: 32, nq: 5, grind: 3, proof: tagJ(ef),
+    verdicts: { ext: fr.friVerify(ef, fdom, 4, 5, 3, true), base: fr.friVerify(ef, fdom, 4, 5, 3, false), k8: fr.friVerify(ef, fdom, 8, 5, 3, true) },
+  };
+  // The shipped parameters (setup({})): the proof is pinned by its hash to keep the file small.
+  const dctx = xz.setup({});
+  const dPub = pts([[1, '0x123456789abcdef'], [2, '0xfedcba987654321'], [3, '0x0f0f0f0f0f0f0f0']]);
+  const dSec = pts([[100, 1], [101, 2], [102, 3]]);
+  const dDx = (0xabcdef12345n | 1n) + 1000n;
+  const dc = xz.blindedCurve(dctx, { publicPoints: dPub, secretPoints: dSec, derivedX: dDx, blindSeed: 'vec-default' });
+  const dProof = xz.prove(dctx, { Pt: dc.Pt, publicPoints: dPub, derivedX: dDx, derivedY: dc.derivedY });
+  const dJson = JSON.stringify(tagJ(dProof));
+  const shipped = {
+    pub: dPub.map((q) => [String(q.x), String(q.y)]), sec: dSec.map((q) => [String(q.x), String(q.y)]), dx: String(dDx), seed: 'vec-default',
+    derivedY: String(dc.derivedY), proofSha256: createHash('sha256').update(dJson).digest('hex'), proofBytes: dJson.length,
+    ok: xz.verify(dctx, { proof: dProof, publicPoints: dPub, derivedX: dDx, derivedY: dc.derivedY }),
+    okForged: xz.verify(dctx, { proof: dProof, publicPoints: dPub, derivedX: dDx, derivedY: fr.add(dc.derivedY, 1n) }),
+  };
+  put('xmbl-storage-compute', 'zk', { small, proofs, tampers, ext, shipped });
+}
+
 if (CHECK && drift) { console.log(`\n${drift} vector file(s) drifted from the JS reference — run node scripts/gen-rust-vectors.mjs`); process.exit(1); }

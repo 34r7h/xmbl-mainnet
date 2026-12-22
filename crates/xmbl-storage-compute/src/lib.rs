@@ -48,6 +48,8 @@ pub mod shard_store;
 pub mod writer_grant;
 #[cfg(feature = "contracts")]
 pub mod xcl;
+#[cfg(feature = "contracts")]
+pub mod zk;
 pub use reed_solomon::{Encoded, ReedSolomon, RsError};
 
 /// Availability-probe proof: `sha256(nonce || shard bytes)`. A fresh nonce per probe means a
