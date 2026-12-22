@@ -15,10 +15,16 @@
 //! validation worker, and signer keys (MAYO) — see `crates/PORTING.md`.
 
 pub mod gossip;
+pub mod js;
 pub mod leader_election;
+pub mod mempool;
+pub mod node;
 pub mod seal_agreement;
 pub mod seal_round;
 pub mod signer_keys;
+pub mod validate;
+pub mod validation_tasks;
+pub mod workflow;
 
 /// The five mempool stages a transaction advances through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
