@@ -1929,14 +1929,14 @@ if (!CHECK && (SNP || !existsSync(snpFile))) {
   const file = join(ROOT, 'crates', 'xmbl-consensus', 'tests', 'vectors', 'workflow.json');
   let fx = null;
   try { fx = JSON.parse(readFileSync(file, 'utf8')).fixtures; } catch { fx = null; }
-  const ok = fx && await (async () => {
+  const ok = fx && fx.txs?.length === 40 && await (async () => {
     for (const t of fx.txs) if (t.sig && !(await Identity.verifyTransaction(t, fx.keys[t.from === fx.keys.A.address ? 'A' : t.from === fx.keys.B.address ? 'B' : 'C'].publicKey))) return t.bad === true;
     return true;
   })();
   if (!ok) {
     const ids = { A: await Identity.create(), B: await Identity.create(), C: await Identity.create() };
     const keys = {};
-    for (const [n, i] of Object.entries(ids)) keys[n] = { address: i.address, publicKey: i.publicKey, secretKey: i.privateKey };
+    for (const [n, i] of Object.entries(ids)) keys[n] = { address: i.address, publicKey: i.publicKey };
     const anchor = (tag, i) => micromineTx({ type: 'anchor', event: ['message', 'task', 'file'][i % 3], hash: DIGW(`${tag}${i}`), ts: 1790000000 + i });
     const txs = [];
     for (let i = 0; i < 30; i++) txs.push(await ids.A.signTransaction(anchor('wa', i)));
@@ -1944,6 +1944,10 @@ if (!CHECK && (SNP || !existsSync(snpFile))) {
     txs.push(await ids.C.signTransaction(anchor('wc', 0)));                                  // 36: a signer no node knows
     const forged = await ids.A.signTransaction(anchor('wf', 0));
     txs.push({ ...forged, sig: txs[1].sig, bad: true });                                       // 37: A's address, a sig over another body
+    // 38, 39: SIGNED types (not content-addressed), so the resolvable-user guard decides: A resolves, C does not
+    const pay = (i, from) => micromineTx({ type: 'utxo', from, to: ids.B.address, amount: 5 + i, ts: 1790000900 + i });
+    txs.push(await ids.A.signTransaction(pay(0, ids.A.address)));
+    txs.push(await ids.C.signTransaction(pay(1, ids.C.address)));
     fx = { keys, txs };
   }
   const T = fx.txs.map((t) => { const { bad, ...rest } = t; return rest; });
@@ -1958,7 +1962,15 @@ if (!CHECK && (SNP || !existsSync(snpFile))) {
   Date.now = () => clock;
   process.hrtime.bigint = () => BigInt(clock) * 1000000n;
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  const settle = async () => { for (let i = 0; i < 8; i++) await sleep(4); };
+  // Settled = nothing about any open node moved across four quiet 5ms windows (a fixed sleep flakes under load).
+  const open = new Set();
+  const print = () => JSON.stringify([...open].map((n) => [n.events.length, n.out.length, n.validations.length, n.sealed, n.wf?.getMempoolStats(),
+    n.wf ? [...n.wf.mempool.rawTx.values()].reduce((k, m) => k + [...m.values()].reduce((j, e) => j + e.validationTimestamps.length, 0), 0) : 0,
+    n.led.blocks.size, n.led._membershipPool.length, n.led.cubes.size]));
+  const settle = async () => {
+    let last = print(), quiet = 0;
+    for (let i = 0; i < 2000 && quiet < 4; i++) { await sleep(5); const now = print(); quiet = now === last ? quiet + 1 : 0; last = now; }
+  };
   const dumpDb = async (db) => { const out = []; for await (const [k, v] of db.iterator()) out.push([k.toString(), v.toString()]); return out; };
   const evSummary = (name, d) => {
     if (name === 'raw_tx:added') return { leaderId: d.leaderId, rawTxId: d.rawTxId };
@@ -1970,11 +1982,13 @@ if (!CHECK && (SNP || !existsSync(snpFile))) {
     const dir = join(root, name);
     const n = { name, address: ident.address, events: [], out: [], validations: [], sealed: 0, applied: new Set(), pending: new Map(), ingested: new Set(), myReports: new Map() };
     n.led = new Ledger({ dbPath: join(dir, 'ledger'), bootCompact: false });
+    open.add(n);
     n.led.on('cube:complete', (e) => { e.cube.stateRoot = STATE_ROOT; });
     await n.led.ready();
     n.led.getPublicKeyByAddress = resolve;
+    n.led.xid = { address: ident.address, publicKey: resolve(ident.address) };
     n.lw = new LeadWorker({ xclt: n.led, onBatchSealed: (k) => { n.sealed += k; } });
-    n.wf = new ConsensusWorkflow({ dbPath: join(dir, 'xpc'), xid: { address: ident.address }, xclt: n.led,
+    n.wf = new ConsensusWorkflow({ dbPath: join(dir, 'xpc'), xid: n.led.xid, xclt: n.led,
       batchSealer: (t, o) => n.lw.handleFinalizedTx(t, o), finalizes: true, getPublicKeyByAddress: resolve, getLiveLeaders: live });
     const emit = n.wf.emit.bind(n.wf);
     n.wf.emit = (ev, d) => { n.events.push([ev, evSummary(ev, d)]); return emit(ev, d); };
@@ -1986,7 +2000,7 @@ if (!CHECK && (SNP || !existsSync(snpFile))) {
       n.events.push(['validation:reported', { rawTxId, taskId, validatorId, timestamp }]);
       n.applied.add(`${rawTxId}:${validatorId}`);
       n.myReports.set(rawTxId, { rawTxId, taskId, validatorId, timestamp });
-      n.out.push({ type: 'validation_report', rawTxId, taskId, validatorId, timestamp });
+      n.out.push({ type: 'validation_report', rawTxId, taskId, validatorId, timestamp, ts: Date.now() });   // gossip.js broadcastValidationReport
     });
     n.vw.on('validation:rejected', (d) => n.events.push(['validation:rejected', d]));
     n.vw.start();
@@ -2026,14 +2040,13 @@ if (!CHECK && (SNP || !existsSync(snpFile))) {
     n.submit = async (tx) => {
       let id = null, error = null;
       try { id = await n.wf.submitTransaction(n.address, tx); } catch (e) { error = e.message; }
-      const leaders = id ? n.wf.rawTxLeaders.get(id) : undefined;
-      const m = { type: 'raw_tx', leaderId: n.address, tx };
-      if (leaders !== undefined) m.leaders = leaders;
-      if (tx && tx.sig) m.signerKey = resolve(n.address);
-      if (!error) n.out.push(m);
+      // core.submitTransaction always broadcasts, with the leaders it recorded (gossip.js defaults a missing set to null)
+      const leaders = n.wf.rawTxLeaders.get(id) ?? null;
+      const signerKey = tx && tx.sig ? resolve(n.address) : null;
+      if (!error) n.out.push({ type: 'raw_tx', leaderId: n.address, tx, leaders, timestamp: Date.now(), ...(signerKey ? { signerKey } : {}) });
       return { id, error };
     };
-    n.close = async () => { n.vw.stop(); n.wf.mempool.stopTxSweeper(); await settle(); await n.wf.mempool.db.close(); await n.led.close(); };
+    n.close = async () => { n.vw.stop(); n.wf.mempool.stopTxSweeper(); await settle(); open.delete(n); await n.wf.mempool.db.close(); await n.led.close(); };
     return n;
   };
   const memOf = (n) => ({
@@ -2083,7 +2096,8 @@ if (!CHECK && (SNP || !existsSync(snpFile))) {
     let a = await mkNode('A', { address: A }, () => [A]);
     tick(); await record({ phase: 'solo', op: 'boot', clock, ready: a.ready }, [a], true);
     for (let i = 0; i < 29; i++) { tick(); const r = await a.submit(T[i]); await settle(); await record({ phase: 'solo', op: 'submit', clock, tx: i, reply: r }, [a], true); }
-    for (const [label, tx] of [['dup', T[3]], ['unknown-signer', T[36]], ['forged-sig', T[37]], ['unsigned-ca', unsignedAnchor], ['unsigned-plain', unsignedPlain], ['not-object', 'nope']]) {
+    for (const [label, tx] of [['dup', T[3]], ['unknown-signer', T[36]], ['forged-sig', T[37]], ['signed-pay', T[38]], ['unresolvable-pay', T[39]],
+      ['unsigned-ca', unsignedAnchor], ['unsigned-plain', unsignedPlain], ['not-object', 'nope']]) {
       tick(); const r = await a.submit(tx); await settle(); await record({ phase: 'solo', op: 'submit', clock, label, input: tx, reply: r }, [a], true);
     }
     // a peer's tx A can only half-validate: P is an assigned leader that never reports, so it stays raw across the reboot
