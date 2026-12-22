@@ -163,20 +163,20 @@ every row below is done. Each row is an op or role those callers depend on, the 
 | 5 | `connect {address}` | ok | done |
 | 6 | writer grants (`storage_writer_authorities`, `WriterGrant`) | shard admit | done (0.1.48) |
 | 7 | `detach` and `--ppid <pid>` (the launcher watch, 3 s) | ok, armed, already, was | done |
-| 8 | `chain` | state_root, applied_tx_count, tx_count, cube_curve.*, mempool.*, stmt/sig/pk | todo |
-| 9 | `ledger_capabilities` | capabilities.*, canon_cursor, writing | todo |
-| 10 | `apply_canonical {anchors}` | applied, evicted_skipped, state_root | todo |
+| 8 | `chain` | state_root, applied_tx_count, tx_count, cube_curve.*, mempool.*, stmt/sig/pk | done (MAYO-signed stmt; mempool null and tx_count 0 until row 15) |
+| 9 | `ledger_capabilities` | capabilities.*, canon_cursor, writing | done (rescue and append false until rows 12 and 13, so a coordinator sends apply_canonical) |
+| 10 | `apply_canonical {anchors}` | applied, evicted_skipped, state_root | done |
 | 11 | `evict {keys, reason}` | requested, evicted, blocks_deleted, state_keys_present, root_moved, keys[] | todo |
 | 12 | `rebuild_ledger {anchors, gen, root}` | preserved, untyped, rejected, state_root, faces_sealed, cubes, canon_cursor | todo |
 | 13 | `append_canonical {gen, since, prev_root, to_seq, to_root, anchors}` | busy, stale, reset, appended, forgot, canon_cursor | todo |
-| 14 | ledger write lock (busy, join, unchanged) and `chain` during_write | busy, during_write | todo |
+| 14 | ledger write lock (busy, join, unchanged) and `chain` during_write | busy, during_write | done |
 | 15 | `submit_tx {tx}` / `submit_batch` | ok | todo |
 | 16 | role `validate` | — | todo |
 | 17 | role `lead` | — | todo |
 | 18 | role `contracts` | — | todo |
 | 19 | `status` pid (handoff-lib `xmblNodeRunningFrom`) | pid | done |
-| 20 | `apply_backfill` (broker xop) | state_root_before, started, applied | todo |
-| 21 | `state_tree {key}` (broker xop) | mode, key path | todo |
+| 20 | `apply_backfill` (broker xop) | state_root_before, started, applied | done |
+| 21 | `state_tree {key}` (broker xop) | mode, key path | done |
 | 22 | `contracts` (broker xop, the inventory whose ok is the gate) | ok | todo |
 | 23 | `contract_deploy` (broker xop) | receipt | todo |
 | 24 | `contract_call` (broker xop) | result, write_set, state_root_before/after | todo |

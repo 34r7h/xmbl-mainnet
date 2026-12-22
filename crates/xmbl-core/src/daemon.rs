@@ -38,6 +38,7 @@
 //! `xmbl-signing-self-test:<address>` with MAYO-1, as the JS `Identity.verifySigning` does. `status` and the `signing`
 //! op report the verdict: `can_sign`, `keypair_consistent`, `address_consistent`, `reason`. A node that cannot sign
 //! still serves storage and compute.
+use crate::ledger_ops::{self, LedgerOps, Signer};
 use crate::node_config::{normalize_config, validate_config};
 use crate::repair::{Repairer, DEFAULT_AFTER_MS, DEFAULT_INTERVAL_MS};
 use serde_json::{json, Map, Value};
@@ -211,6 +212,8 @@ pub struct Daemon {
     started_at: String,
     /// The `--ppid` launcher watch: the pid watched (0 when none was armed) and whether `detach` cancelled it.
     ppid_watch: Arc<Mutex<(i32, bool)>>,
+    /// The cubic ledger and state machine stores, and the ledger ops over them (see [`crate::ledger_ops`]).
+    pub ledger: Arc<LedgerOps>,
 }
 
 /// The public half of the keystore record at `identity_path` (`<dir>/<agent_id>/xmbl.json`): the address its
@@ -475,6 +478,14 @@ impl Daemon {
                 signing["reason"].as_str().unwrap_or("")
             );
         }
+        let ledger = Arc::new(LedgerOps::open(
+            &dir,
+            Signer {
+                address: presence.as_ref().map(|p| p.address.clone()),
+                public_key: presence.as_ref().and_then(|p| p.public_key.clone()),
+                secret_key: secret_key.clone(),
+            },
+        )?);
         let registry = Arc::new(Mutex::new(PeerRegistry::new(
             presence.as_ref().map(|p| p.address.clone()),
         )));
@@ -507,6 +518,7 @@ impl Daemon {
             secret_key,
             started_at: iso_now(),
             ppid_watch: Arc::new(Mutex::new((0, false))),
+            ledger,
         };
         d.gossip()?;
         d.bootstrap();
@@ -751,6 +763,7 @@ impl Daemon {
             }
             "roles" => json!({ "ok": true, "roles": self.cfg["roles"] }),
             "detach" => self.detach(),
+            op if ledger_ops::OPS.contains(&op) => self.ledger.handle(req),
             "signing" => {
                 let mut m = self.signing.as_object().cloned().unwrap_or_default();
                 m.insert("scheme".into(), json!("mayo"));
@@ -1118,6 +1131,7 @@ pub fn cmd_start(cfg_path: &Path, ppid: Option<i32>) -> Result<(), String> {
     let sig = signals.wait();
     println!("xmbl-node: {sig}, stopping");
     d.node.shutdown();
+    d.ledger.flush();
     let _ = std::fs::remove_file(&sock);
     let _ = std::fs::remove_file(pid_file(&dir));
     let _ = std::fs::remove_file(status_file(&dir));

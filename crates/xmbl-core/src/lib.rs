@@ -22,6 +22,8 @@
 
 #[cfg(all(feature = "net", unix))]
 pub mod daemon;
+#[cfg(all(feature = "net", unix))]
+pub mod ledger_ops;
 pub mod modules;
 pub mod node_config;
 #[cfg(all(feature = "net", unix))]

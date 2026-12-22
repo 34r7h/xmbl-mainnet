@@ -875,6 +875,29 @@ fn daemon_signs_as_the_identity_the_js_keystore_made() {
     let st = ok(&sock, json!({ "op": "status" }));
     assert_eq!(st["address"], made["address"]);
     assert_eq!(st["signing"]["can_sign"], json!(true));
+    // `chain` carries the statement the broker checks (verifyChainClaim): v 1, this node's address, a fresh ts,
+    // signed with the key that address derives from.
+    let ch = ok(&sock, json!({ "op": "chain" }));
+    let (stmt, sig, pk) = (
+        ch["stmt"].as_str().unwrap(),
+        ch["sig"].as_str().unwrap(),
+        ch["pk"].as_str().unwrap(),
+    );
+    assert!(
+        xmbl_identity::mayo::verify_b64(stmt.as_bytes(), sig, pk),
+        "{ch}"
+    );
+    let claim: Value = serde_json::from_str(stmt).unwrap();
+    assert_eq!(claim["v"], json!(1));
+    assert_eq!(claim["node_address"], made["address"]);
+    assert_eq!(
+        json!(xmbl_identity::address_of(pk).unwrap().0),
+        made["address"]
+    );
+    assert_eq!(claim["state_root"], ch["state_root"]);
+    assert_eq!(claim["height"], ch["cube_curve"]["blocks_persisted"]);
+    assert!(claim["ts"].as_str().unwrap().ends_with('Z'), "{claim}");
+    assert_eq!(claim["build"].as_str().map(str::len), Some(64), "{claim}");
     drop(run);
 
     // From the master key file under HOME, with no env (where the JS keystore keeps it).
@@ -1633,4 +1656,208 @@ fn daemon_follows_its_launcher_unless_detached() {
     assert!(gone_within(pid, Duration::from_secs(5)));
     drop(shell);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+fn anchors(n: usize, tag: &str) -> Vec<Value> {
+    (0..n)
+        .map(|i| json!({ "event": "task.created", "hash": format!("{tag}{i}"), "ts": i, "xid": format!("x-{tag}{i}") }))
+        .collect()
+}
+
+/// The root a state machine holds after a canonical rebuild of `set`, computed here on its own store.
+fn canonical_root(dir: &Path, set: &[Value]) -> String {
+    let (mut p, _) = xmbl_state_machine::persist::PersistentStateMachine::open(dir, 4).unwrap();
+    p.rebuild_from_canonical(&Value::Array(set.to_vec()), 1.0);
+    let root = p.get_state_root();
+    p.close().unwrap();
+    root
+}
+
+/// The ledger ops the coordinator sends: `ledger_capabilities` vetoes a wipe, `apply_canonical` makes the tree the
+/// canonical set less the durably evicted rows (and leaves the block store alone), a repeat answers `unchanged`,
+/// one write at a time (a second set is refused `busy`, the same set joins, `chain` answers the settled reading
+/// marked `during_write`), `apply_backfill` reads the block rows, `state_tree` reads the tree, and the tree is the
+/// same after a restart. A stored canonical cursor is dropped at boot (this node does not replay the seal log).
+#[test]
+fn daemon_answers_the_coordinators_ledger_ops() {
+    let root = scratch("ldg");
+    let lock = root.join("l.lock");
+    let roles = json!({ "storage": true, "compute": false, "validate": false, "lead": false, "contracts": false });
+    let cfg = write_config(&root, "n", roles);
+    let sock = root.join("n/node.sock");
+    // The ledger store as a JS node left it: one evicted anchor, one block row, a canonical cursor.
+    {
+        let lp = root.join("n/ledger");
+        std::fs::create_dir_all(&lp).unwrap();
+        let mut db = rusty_leveldb::DB::open(
+            &lp,
+            rusty_leveldb::Options {
+                compressor: 1,
+                ..rusty_leveldb::Options::default()
+            },
+        )
+        .unwrap();
+        db.put(b"evicted:task.created:c1", br#"{"reason":"test","at":1}"#)
+            .unwrap();
+        db.put(
+            b"block:b1",
+            json!({ "id": "b1", "tx": { "type": "anchor", "event": "task.created", "hash": "blk1", "ts": 7 } })
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+        db.put(
+            b"canon:cursor",
+            br#"{"gen":"g","seq":3,"root":"r","at":"t","canon_n":3}"#,
+        )
+        .unwrap();
+        db.close().unwrap();
+    }
+    let run = start(&cfg, &lock, &sock);
+
+    let caps = ok(&sock, json!({ "op": "ledger_capabilities" }));
+    assert_eq!(
+        caps["capabilities"]["rescues_non_anchor_blocks"],
+        json!(false),
+        "{caps}"
+    );
+    assert_eq!(caps["capabilities"]["appends_canonical"], json!(false));
+    assert_eq!(caps["capabilities"]["requires_typed_anchors"], json!(false));
+    assert_eq!(caps["capabilities"]["canon_digest"], json!("v1"));
+    assert_eq!(
+        caps["canon_cursor"],
+        Value::Null,
+        "the stored cursor is dropped: {caps}"
+    );
+    assert_eq!(caps["writing"], Value::Null);
+    assert_eq!(caps["versions"]["state-machine"], caps["version"]);
+
+    let c0 = ok(&sock, json!({ "op": "chain" }));
+    assert_eq!(c0["cube_curve"]["blocks_persisted"], json!(1), "{c0}");
+    assert_eq!(c0["cube_curve"]["cubes_persisted"], json!(0));
+    assert_eq!(c0["tx_count"], json!(0));
+    assert!(c0.get("stmt").is_none(), "no identity, no signature: {c0}");
+
+    let e = ask(&sock, json!({ "op": "apply_canonical", "anchors": [] })).unwrap();
+    assert_eq!(
+        (e["ok"].clone(), e["error"].clone()),
+        (json!(false), json!("apply_canonical requires anchors[]"))
+    );
+
+    let set = anchors(3, "c");
+    let r = ok(&sock, json!({ "op": "apply_canonical", "anchors": set }));
+    let kept: Vec<Value> = set
+        .iter()
+        .filter(|a| a["hash"] != json!("c1"))
+        .cloned()
+        .collect();
+    let want = canonical_root(&root.join("ref"), &kept);
+    assert_eq!(
+        (
+            r["evicted_skipped"].clone(),
+            r["applied"].clone(),
+            r["state_root"].clone()
+        ),
+        (json!(1), json!(2), json!(want)),
+        "{r}"
+    );
+    assert_eq!(r["state_root_before"], c0["state_root"]);
+    let again = ok(&sock, json!({ "op": "apply_canonical", "anchors": set }));
+    assert_eq!(again["unchanged"], json!(true), "{again}");
+    assert_eq!(again["state_root"], json!(want));
+    let c1 = ok(&sock, json!({ "op": "chain" }));
+    assert_eq!(c1["state_root"], json!(want));
+    assert_eq!(
+        c1["cube_curve"]["blocks_persisted"],
+        json!(1),
+        "the block store is untouched: {c1}"
+    );
+
+    let shape = ok(&sock, json!({ "op": "state_tree" }));
+    assert_eq!(shape["total_keys"], json!(2), "{shape}");
+    assert_eq!(shape["root"], json!(want));
+    let key = ok(
+        &sock,
+        json!({ "op": "state_tree", "key": "anchor:task.created:c0" }),
+    );
+    assert_eq!(
+        (key["mode"].clone(), key["present"].clone()),
+        (json!("key"), json!(true)),
+        "{key}"
+    );
+    let gone = ask(
+        &sock,
+        json!({ "op": "state_tree", "key": "anchor:task.created:c1" }),
+    )
+    .unwrap();
+    assert_eq!(gone["present"], json!(false), "{gone}");
+
+    // One write at a time: a large set holds the lock while a second set is refused and the same set joins.
+    let big = anchors(8000, "z");
+    let t0 = Instant::now();
+    let (s1, s2, b1, b2) = (sock.clone(), sock.clone(), big.clone(), big.clone());
+    let first = std::thread::spawn(move || {
+        ask(&s1, json!({ "op": "apply_canonical", "anchors": b1 })).unwrap()
+    });
+    let until = Instant::now() + Duration::from_secs(20);
+    while ok(&sock, json!({ "op": "ledger_capabilities" }))["writing"].is_null() {
+        assert!(Instant::now() < until, "the write never showed as running");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let joined = std::thread::spawn(move || {
+        ask(&s2, json!({ "op": "apply_canonical", "anchors": b2 })).unwrap()
+    });
+    let busy = ask(
+        &sock,
+        json!({ "op": "apply_canonical", "anchors": anchors(2, "q") }),
+    )
+    .unwrap();
+    let during = ok(&sock, json!({ "op": "chain" }));
+    let (first, joined) = (first.join().unwrap(), joined.join().unwrap());
+    assert_eq!(
+        (
+            busy["ok"].clone(),
+            busy["busy"].clone(),
+            busy["running"].clone()
+        ),
+        (json!(false), json!(true), json!("apply_canonical")),
+        "{busy}"
+    );
+    assert_eq!(
+        during["during_write"]["op"],
+        json!("apply_canonical"),
+        "{during}"
+    );
+    assert_eq!(
+        during["state_root"],
+        json!(want),
+        "the settled reading, not a half-written tree"
+    );
+    assert_eq!(first["applied"], json!(8000), "{first}");
+    eprintln!("8000-anchor apply_canonical: {:?}", t0.elapsed());
+    assert_eq!(joined, first);
+
+    let bf = ok(&sock, json!({ "op": "apply_backfill" }));
+    assert_eq!(
+        (bf["scanned"].clone(), bf["failed"].clone()),
+        (json!(1), json!(0)),
+        "{bf}"
+    );
+    assert_eq!(bf["state_root_before"], first["state_root"]);
+    let after = ok(&sock, json!({ "op": "chain" }))["state_root"].clone();
+    assert_eq!(after, bf["state_root"]);
+
+    // The tree is on disk: a restart reads back the same root.
+    let out = run_stop(&cfg, &lock);
+    assert!(out.status.success(), "{out:?}");
+    drop(run);
+    let run = start(&cfg, &lock, &sock);
+    assert_eq!(ok(&sock, json!({ "op": "chain" }))["state_root"], after);
+    let _ = run_stop(&cfg, &lock);
+    drop(run);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn run_stop(cfg: &Path, lock: &Path) -> Output {
+    run(cfg, lock, "stop")
 }

@@ -45,10 +45,24 @@ pub fn value_hash(value: &Value) -> Hash {
 
 /// The hash of a node whose only child, at `nib`, hashes to `h`.
 fn one_child(nib: u8, h: &Hash) -> Hash {
-    let mut row = [0u8; 256 * 32];
+    // The same bytes as hashing the 8 KiB row, resuming from the hasher state after its leading zero slots (each
+    // computed once), so only `h` and the zeros after it are hashed here.
+    static ZEROS: [u8; 256 * 32] = [0u8; 256 * 32];
+    static PREFIX: std::sync::OnceLock<Vec<Sha256>> = std::sync::OnceLock::new();
+    let prefix = PREFIX.get_or_init(|| {
+        let mut out = Vec::with_capacity(256);
+        let mut s = Sha256::new();
+        for _ in 0..256 {
+            out.push(s.clone());
+            s.update([0u8; 32]);
+        }
+        out
+    });
     let o = nib as usize * 32;
-    row[o..o + 32].copy_from_slice(h);
-    sha(&row)
+    let mut s = prefix[nib as usize].clone();
+    s.update(h);
+    s.update(&ZEROS[o + 32..]);
+    s.finalize().into()
 }
 
 #[derive(Debug, Default)]
