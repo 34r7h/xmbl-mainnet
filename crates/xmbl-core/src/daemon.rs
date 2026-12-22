@@ -209,6 +209,8 @@ pub struct Daemon {
     /// The base64 MAYO secret key, when the self-test passed.
     secret_key: Option<String>,
     started_at: String,
+    /// The `--ppid` launcher watch: the pid watched (0 when none was armed) and whether `detach` cancelled it.
+    ppid_watch: Arc<Mutex<(i32, bool)>>,
 }
 
 /// The public half of the keystore record at `identity_path` (`<dir>/<agent_id>/xmbl.json`): the address its
@@ -504,6 +506,7 @@ impl Daemon {
             signing,
             secret_key,
             started_at: iso_now(),
+            ppid_watch: Arc::new(Mutex::new((0, false))),
         };
         d.gossip()?;
         d.bootstrap();
@@ -654,6 +657,49 @@ impl Daemon {
             .ok();
     }
 
+    /// Watch the launcher `ppid` every 3 s: once this process is reparented or that pid is gone, stop the node the
+    /// way SIGTERM does (no orphan outlives its coordinator). `detach` cancels it.
+    pub fn arm_ppid_watch(&self, ppid: i32) {
+        if ppid <= 0 {
+            return;
+        }
+        *self.ppid_watch.lock().unwrap_or_else(|p| p.into_inner()) = (ppid, false);
+        let watch = self.ppid_watch.clone();
+        let _ = std::thread::Builder::new()
+            .name("xmbl-ppid-watch".into())
+            .spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(3));
+                if watch.lock().unwrap_or_else(|p| p.into_inner()).1 {
+                    return;
+                }
+                // SAFETY: getppid has no preconditions.
+                let parent = unsafe { libc::getppid() };
+                if parent != ppid || !is_alive(ppid) {
+                    println!("xmbl-node: launcher pid {ppid} is gone — shutting down (no orphan)");
+                    // SAFETY: signals this process, which catches SIGTERM for a clean stop.
+                    unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
+                    return;
+                }
+            });
+    }
+
+    /// The `detach` op: cancel the `--ppid` watch so this node survives its coordinator restarting.
+    fn detach(&self) -> Value {
+        let mut w = self.ppid_watch.lock().unwrap_or_else(|p| p.into_inner());
+        if w.1 {
+            return json!({ "ok": true, "already": true });
+        }
+        if w.0 == 0 {
+            return json!({ "ok": true, "armed": false });
+        }
+        w.1 = true;
+        println!(
+            "xmbl-node: ppid watch DETACHED (was pid {}) — surviving a coordinator restart",
+            w.0
+        );
+        json!({ "ok": true, "armed": true, "was": w.0 })
+    }
+
     fn status(&self) -> Map<String, Value> {
         let mut m = Map::new();
         m.insert("pid".into(), json!(std::process::id()));
@@ -704,6 +750,7 @@ impl Daemon {
                 json!({ "ok": true, "versions": { "xmbl-core": VERSION }, "implementation": "rust" })
             }
             "roles" => json!({ "ok": true, "roles": self.cfg["roles"] }),
+            "detach" => self.detach(),
             "signing" => {
                 let mut m = self.signing.as_object().cloned().unwrap_or_default();
                 m.insert("scheme".into(), json!("mayo"));
@@ -1023,7 +1070,7 @@ pub fn control_request(sock: &Path, req: &Value, timeout: Duration) -> Result<Va
 }
 
 /// `xmbl-node start`: boot, write the pid and status files, serve until SIGTERM or SIGINT, then clean up.
-pub fn cmd_start(cfg_path: &Path) -> Result<(), String> {
+pub fn cmd_start(cfg_path: &Path, ppid: Option<i32>) -> Result<(), String> {
     let cfg = load_config(cfg_path)?;
     let dir = data_dir(&cfg);
     if let Some(pid) = read_pid(&dir) {
@@ -1035,6 +1082,9 @@ pub fn cmd_start(cfg_path: &Path) -> Result<(), String> {
     let signals = Signals::catch()?;
     let _lock = MachineLock::take(&dir)?;
     let d = Arc::new(Daemon::boot(cfg)?);
+    if let Some(p) = ppid {
+        d.arm_ppid_watch(p);
+    }
     let up = (|| {
         std::fs::write(pid_file(&dir), std::process::id().to_string())
             .map_err(|e| e.to_string())?;

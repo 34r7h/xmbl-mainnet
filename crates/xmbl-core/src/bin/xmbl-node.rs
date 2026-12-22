@@ -1,4 +1,4 @@
-//! `xmbl-node <start|stop|status|call> [--config <path>]` — the storage and compute node daemon. See
+//! `xmbl-node <start|stop|status|call> [--config <path>] [--ppid <pid>]` — the storage and compute node daemon. See
 //! `xmbl_core::daemon`.
 #[cfg(unix)]
 fn main() {
@@ -11,12 +11,19 @@ fn main() {
         .position(|a| a == "--config")
         .and_then(|i| args.get(i + 1))
         .map_or_else(|| PathBuf::from("./config.node.json"), PathBuf::from);
+    // `--ppid <pid>`: the launcher to outlive never (the coordinator passes its own pid); see `detach`.
+    let ppid = args
+        .iter()
+        .position(|a| a == "--ppid")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|p| p.parse::<i32>().ok())
+        .filter(|p| *p > 0);
     let fail = |e: String| -> ! {
         eprintln!("xmbl-node: {e}");
         std::process::exit(1)
     };
     match cmd.as_str() {
-        "start" => daemon::cmd_start(&cfg).unwrap_or_else(|e| fail(e)),
+        "start" => daemon::cmd_start(&cfg, ppid).unwrap_or_else(|e| fail(e)),
         "stop" => println!("{}", daemon::cmd_stop(&cfg).unwrap_or_else(|e| fail(e))),
         "status" => {
             let s = daemon::cmd_status(&cfg).unwrap_or_else(|e| fail(e));
@@ -42,7 +49,9 @@ fn main() {
             .unwrap_or_else(|e| fail(e));
             println!("{r}");
         }
-        _ => fail("usage: xmbl-node <start|stop|status|call> [--config <path>]".into()),
+        _ => fail(
+            "usage: xmbl-node <start|stop|status|call> [--config <path>] [--ppid <pid>]".into(),
+        ),
     }
 }
 

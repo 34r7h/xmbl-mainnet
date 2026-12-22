@@ -1551,3 +1551,86 @@ fn now() -> u64 {
         .unwrap()
         .as_millis() as u64
 }
+
+/// Start the daemon under `sh`, which passes its own pid as `--ppid` and waits: the shell is the launcher.
+fn start_under_shell(cfg: &Path, lock: &Path, sock: &Path) -> Running {
+    let mut c = Command::new("sh");
+    c.args([
+        "-c",
+        r#""$0" start --config "$1" --ppid $$ & wait"#,
+        BIN,
+        &cfg.display().to_string(),
+    ])
+    .env("XMBL_MACHINE_LOCK", lock)
+    .env_remove("XMBL_ALLOW_COLOCATED_NODES");
+    start_cmd(c, sock)
+}
+
+fn gone_within(pid: i32, within: Duration) -> bool {
+    let until = Instant::now() + within;
+    while Instant::now() < until {
+        // SAFETY: signal 0 only checks the pid.
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
+#[test]
+fn daemon_follows_its_launcher_unless_detached() {
+    let root = scratch("ppid");
+    let lock = root.join("machine.lock");
+    let roles = json!({ "storage": true, "compute": false, "validate": false, "lead": false, "contracts": false });
+    let cfg = write_config(&root, "node-p", roles);
+    let sock = root.join("node-p/node.sock");
+
+    // No --ppid: nothing to detach, which is a success for the caller.
+    let node = start(&cfg, &lock, &sock);
+    assert_eq!(
+        ok(&sock, json!({ "op": "detach" })),
+        json!({ "ok": true, "armed": false })
+    );
+    assert_eq!(run(&cfg, &lock, "stop").status.code(), Some(0));
+    drop(node);
+
+    // The launcher dies: the node stops cleanly within a watch period or two.
+    let shell = start_under_shell(&cfg, &lock, &sock);
+    let pid = ok(&sock, json!({ "op": "status" }))["pid"]
+        .as_i64()
+        .unwrap() as i32;
+    assert_ne!(pid, shell.pid as i32);
+    unsafe { libc::kill(shell.pid as i32, libc::SIGKILL) };
+    assert!(
+        gone_within(pid, Duration::from_secs(10)),
+        "the node outlived its launcher"
+    );
+    assert!(!root.join("node-p/node.pid").exists(), "a clean stop");
+    assert!(!sock.exists(), "a clean stop");
+    drop(shell);
+
+    // Detached first: the node survives its launcher.
+    let shell = start_under_shell(&cfg, &lock, &sock);
+    let pid = ok(&sock, json!({ "op": "status" }))["pid"]
+        .as_i64()
+        .unwrap() as i32;
+    assert_eq!(
+        ok(&sock, json!({ "op": "detach" })),
+        json!({ "ok": true, "armed": true, "was": shell.pid })
+    );
+    assert_eq!(
+        ok(&sock, json!({ "op": "detach" })),
+        json!({ "ok": true, "already": true })
+    );
+    unsafe { libc::kill(shell.pid as i32, libc::SIGKILL) };
+    assert!(
+        !gone_within(pid, Duration::from_secs(7)),
+        "a detached node outlives its launcher"
+    );
+    ok(&sock, json!({ "op": "status" }));
+    assert_eq!(run(&cfg, &lock, "stop").status.code(), Some(0));
+    assert!(gone_within(pid, Duration::from_secs(5)));
+    drop(shell);
+    let _ = std::fs::remove_dir_all(&root);
+}

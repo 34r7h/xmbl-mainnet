@@ -162,7 +162,7 @@ every row below is done. Each row is an op or role those callers depend on, the 
 | 4 | `peers` | count | done |
 | 5 | `connect {address}` | ok | done |
 | 6 | writer grants (`storage_writer_authorities`, `WriterGrant`) | shard admit | done (0.1.48) |
-| 7 | `detach` | ok, armed | todo |
+| 7 | `detach` and `--ppid <pid>` (the launcher watch, 3 s) | ok, armed, already, was | done |
 | 8 | `chain` | state_root, applied_tx_count, tx_count, cube_curve.*, mempool.*, stmt/sig/pk | todo |
 | 9 | `ledger_capabilities` | capabilities.*, canon_cursor, writing | todo |
 | 10 | `apply_canonical {anchors}` | applied, evicted_skipped, state_root | todo |
@@ -174,3 +174,11 @@ every row below is done. Each row is an op or role those callers depend on, the 
 | 16 | role `validate` | — | todo |
 | 17 | role `lead` | — | todo |
 | 18 | role `contracts` | — | todo |
+| 19 | `status` pid (handoff-lib `xmblNodeRunningFrom`) | pid | done |
+| 20 | `apply_backfill` (broker xop) | state_root_before, started, applied | todo |
+| 21 | `state_tree {key}` (broker xop) | mode, key path | todo |
+| 22 | `contracts` (broker xop, the inventory whose ok is the gate) | ok | todo |
+| 23 | `contract_deploy` (broker xop) | receipt | todo |
+| 24 | `contract_call` (broker xop) | result, write_set, state_root_before/after | todo |
+| 25 | `settlement_chains` (broker xop) | chains | todo |
+| 26 | `settlement_seal` (broker xop) | sealed key | todo |
