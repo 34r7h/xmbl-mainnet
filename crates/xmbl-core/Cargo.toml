@@ -16,16 +16,16 @@ sha2.workspace = true
 rusty-leveldb.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
-xmbl-identity = { version = "0.1.51", path = "../xmbl-identity" }
-xmbl-networking = { version = "0.1.51", path = "../xmbl-networking" }
-xmbl-cubic-ledger = { version = "0.1.51", path = "../xmbl-cubic-ledger" }
-xmbl-state-machine = { version = "0.1.51", path = "../xmbl-state-machine" }
-xmbl-consensus = { version = "0.1.51", path = "../xmbl-consensus" }
-xmbl-storage-compute = { version = "0.1.51", path = "../xmbl-storage-compute" }
+xmbl-identity = { version = "0.1.52", path = "../xmbl-identity" }
+xmbl-networking = { version = "0.1.52", path = "../xmbl-networking" }
+xmbl-cubic-ledger = { version = "0.1.52", path = "../xmbl-cubic-ledger" }
+xmbl-state-machine = { version = "0.1.52", path = "../xmbl-state-machine" }
+xmbl-consensus = { version = "0.1.52", path = "../xmbl-consensus" }
+xmbl-storage-compute = { version = "0.1.52", path = "../xmbl-storage-compute" }
 futures = { version = "0.3", optional = true }
 tokio = { version = "1", optional = true, features = ["rt", "time", "signal", "macros", "sync"] }
 libc = { version = "0.2", optional = true }
-xmbl-zero-knowledge = { version = "0.1.51", path = "../xmbl-zero-knowledge" }
+xmbl-zero-knowledge = { version = "0.1.52", path = "../xmbl-zero-knowledge" }
 
 [features]
 default = []

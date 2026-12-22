@@ -20,9 +20,9 @@ hex = "0.4"
 # a node's children and the key -> value map keep arrival order (shift_remove, never swap_remove)
 indexmap = "2"
 # jsjson: JS JSON.stringify / JSON.parse semantics for value hashes
-xmbl-identity = { version = "0.1.51", path = "../xmbl-identity" }
+xmbl-identity = { version = "0.1.52", path = "../xmbl-identity" }
 # state_diff_writes (what a state_diff may write) and js_string (template-literal coercion of block fields)
-xmbl-cubic-ledger = { version = "0.1.51", path = "../xmbl-cubic-ledger" }
+xmbl-cubic-ledger = { version = "0.1.52", path = "../xmbl-cubic-ledger" }
 # persistence: the `state:`, `diff:`, `canon:` and `transactionLog` rows, in the store the JS node keeps
 rusty-leveldb.workspace = true
 
