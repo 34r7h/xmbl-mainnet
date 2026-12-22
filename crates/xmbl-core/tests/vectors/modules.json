@@ -321,6 +321,7 @@
      "announce_addrs": [],
      "failure_domain": "",
      "storage_writers": [],
+     "storage_writer_authorities": [],
      "dial_timeout_ms": 0,
      "compute_slots": {
       "slot_mem_mb": 0,
@@ -364,6 +365,7 @@
      "announce_addrs": [],
      "failure_domain": "",
      "storage_writers": [],
+     "storage_writer_authorities": [],
      "dial_timeout_ms": 0,
      "compute_slots": {
       "slot_mem_mb": 0,
@@ -406,6 +408,7 @@
      "announce_addrs": [],
      "failure_domain": "",
      "storage_writers": [],
+     "storage_writer_authorities": [],
      "dial_timeout_ms": 0,
      "compute_slots": {
       "slot_mem_mb": 0,
@@ -446,6 +449,7 @@
      "announce_addrs": [],
      "failure_domain": "",
      "storage_writers": [],
+     "storage_writer_authorities": [],
      "dial_timeout_ms": 0,
      "compute_slots": {
       "slot_mem_mb": 0,
@@ -495,6 +499,7 @@
      "announce_addrs": [],
      "failure_domain": "",
      "storage_writers": [],
+     "storage_writer_authorities": [],
      "dial_timeout_ms": 0,
      "compute_slots": {
       "slot_mem_mb": 0,
@@ -537,6 +542,7 @@
      "announce_addrs": [],
      "failure_domain": "",
      "storage_writers": [],
+     "storage_writer_authorities": [],
      "dial_timeout_ms": 0,
      "compute_slots": {
       "slot_mem_mb": 0,

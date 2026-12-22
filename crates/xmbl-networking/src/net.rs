@@ -20,7 +20,8 @@ use libp2p::swarm::dial_opts::DialOpts;
 use libp2p::swarm::{ConnectionId, NetworkBehaviour, SwarmEvent};
 use libp2p::{gossipsub, identify, noise, ping, tcp, yamux};
 pub use libp2p::{
-    identity::Keypair, multiaddr::Protocol, Multiaddr, PeerId, Stream, StreamProtocol,
+    identity::Keypair, identity::PublicKey, multiaddr::Protocol, Multiaddr, PeerId, Stream,
+    StreamProtocol,
 };
 pub use libp2p_stream::{Control, IncomingStreams};
 use std::collections::{BTreeMap, BTreeSet, HashMap};

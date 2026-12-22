@@ -208,6 +208,8 @@ pub struct ShardClient {
     pub call_timeout: Duration,
     /// This node's own store: a call to this node's own peer id is answered from it (libp2p cannot dial itself).
     local: Option<SharedStore>,
+    /// The writer grant attached to `put`, `unref` and `list` (shared by every clone, so a renewal reaches them all).
+    grant: Arc<Mutex<Option<Value>>>,
 }
 
 impl ShardClient {
@@ -217,7 +219,21 @@ impl ShardClient {
             breaker: Arc::new(Mutex::new(PeerBreaker::new(10_000))),
             call_timeout: Duration::from_millis(30_000),
             local: None,
+            grant: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Attach `grant` to every `put`, `unref` and `list` this client (and every clone of it) sends: holders whose
+    /// writer allowlist does not name this node admit it when the grant's authority is one of theirs. See
+    /// [`crate::writer_grant`].
+    pub fn with_grant(self, grant: crate::writer_grant::WriterGrant) -> Self {
+        self.set_grant(Some(grant));
+        self
+    }
+
+    /// Replace (or with `None` drop) the attached grant, e.g. to renew it before it expires. Clones see the change.
+    pub fn set_grant(&self, grant: Option<crate::writer_grant::WriterGrant>) {
+        *lock(&self.grant) = grant.map(|g| g.to_json());
     }
 
     /// Answer calls to this node's own peer id from `store` (the store this node serves), as itself: its own writer
@@ -264,10 +280,18 @@ impl ShardClient {
     async fn call(
         &self,
         peer: &str,
-        req: Value,
+        mut req: Value,
         payload: Option<Vec<u8>>,
     ) -> Result<(Value, Option<Vec<u8>>), CallError> {
         let key = peer.to_string();
+        if matches!(
+            req.get("op").and_then(Value::as_str),
+            Some("put" | "unref" | "list")
+        ) {
+            if let Some(g) = lock(&self.grant).clone() {
+                req["grant"] = g;
+            }
+        }
         if let Some(store) = self
             .local
             .as_ref()

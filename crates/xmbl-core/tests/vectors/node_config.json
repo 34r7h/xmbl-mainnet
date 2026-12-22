@@ -9,6 +9,7 @@
   "announce_addrs": [],
   "failure_domain": "",
   "storage_writers": [],
+  "storage_writer_authorities": [],
   "dial_timeout_ms": 0,
   "compute_slots": {
    "slot_mem_mb": 0,
@@ -52,6 +53,7 @@
     "announce_addrs": [],
     "failure_domain": "",
     "storage_writers": [],
+    "storage_writer_authorities": [],
     "dial_timeout_ms": 0,
     "compute_slots": {
      "slot_mem_mb": 0,
@@ -95,6 +97,7 @@
     "announce_addrs": [],
     "failure_domain": "",
     "storage_writers": [],
+    "storage_writer_authorities": [],
     "dial_timeout_ms": 0,
     "compute_slots": {
      "slot_mem_mb": 0,
@@ -140,6 +143,7 @@
     "announce_addrs": [],
     "failure_domain": "",
     "storage_writers": [],
+    "storage_writer_authorities": [],
     "dial_timeout_ms": 0,
     "compute_slots": {
      "slot_mem_mb": 0,
@@ -185,6 +189,7 @@
     "announce_addrs": [],
     "failure_domain": "",
     "storage_writers": [],
+    "storage_writer_authorities": [],
     "dial_timeout_ms": 0,
     "compute_slots": {
      "slot_mem_mb": 0,
@@ -230,6 +235,7 @@
     "announce_addrs": [],
     "failure_domain": "",
     "storage_writers": [],
+    "storage_writer_authorities": [],
     "dial_timeout_ms": 0,
     "compute_slots": {
      "slot_mem_mb": 0,
@@ -276,6 +282,7 @@
     "announce_addrs": [],
     "failure_domain": "",
     "storage_writers": [],
+    "storage_writer_authorities": [],
     "dial_timeout_ms": 0,
     "compute_slots": {
      "slot_mem_mb": 0,
@@ -325,6 +332,7 @@
     "announce_addrs": [],
     "failure_domain": "",
     "storage_writers": [],
+    "storage_writer_authorities": [],
     "dial_timeout_ms": 0,
     "compute_slots": {
      "slot_mem_mb": 0,
@@ -374,6 +382,7 @@
     "announce_addrs": [],
     "failure_domain": "",
     "storage_writers": [],
+    "storage_writer_authorities": [],
     "dial_timeout_ms": 0,
     "compute_slots": {
      "slot_mem_mb": 0,
@@ -422,6 +431,7 @@
     "announce_addrs": [],
     "failure_domain": "",
     "storage_writers": [],
+    "storage_writer_authorities": [],
     "dial_timeout_ms": 0,
     "compute_slots": {
      "slot_mem_mb": 0,
@@ -470,6 +480,7 @@
     "announce_addrs": [],
     "failure_domain": "",
     "storage_writers": [],
+    "storage_writer_authorities": [],
     "dial_timeout_ms": 0,
     "compute_slots": {
      "slot_mem_mb": 0,
@@ -520,6 +531,7 @@
     "announce_addrs": [],
     "failure_domain": "",
     "storage_writers": [],
+    "storage_writer_authorities": [],
     "dial_timeout_ms": 0,
     "compute_slots": {
      "slot_mem_mb": 0,
@@ -566,6 +578,7 @@
     "announce_addrs": [],
     "failure_domain": "",
     "storage_writers": [],
+    "storage_writer_authorities": [],
     "dial_timeout_ms": 0,
     "compute_slots": {
      "slot_mem_mb": 0,
@@ -610,6 +623,7 @@
     "announce_addrs": [],
     "failure_domain": "rack-a1",
     "storage_writers": [],
+    "storage_writer_authorities": [],
     "dial_timeout_ms": 0,
     "compute_slots": {
      "slot_mem_mb": 0,
@@ -656,6 +670,7 @@
     "announce_addrs": [],
     "failure_domain": 7,
     "storage_writers": [],
+    "storage_writer_authorities": [],
     "dial_timeout_ms": 0,
     "compute_slots": {
      "slot_mem_mb": 0,
@@ -736,6 +751,7 @@
     "announce_addrs": [],
     "failure_domain": "",
     "storage_writers": [],
+    "storage_writer_authorities": [],
     "dial_timeout_ms": 0,
     "compute_slots": {
      "slot_mem_mb": 0,
@@ -790,6 +806,7 @@
      "12D3KooWa",
      "12D3KooWb"
     ],
+    "storage_writer_authorities": [],
     "dial_timeout_ms": 30000,
     "compute_slots": {
      "slot_mem_mb": 0,
@@ -838,6 +855,7 @@
     "announce_addrs": [],
     "failure_domain": "",
     "storage_writers": "p1",
+    "storage_writer_authorities": [],
     "dial_timeout_ms": 0,
     "compute_slots": {
      "slot_mem_mb": 0,
@@ -886,6 +904,7 @@
     "announce_addrs": [],
     "failure_domain": "",
     "storage_writers": [],
+    "storage_writer_authorities": [],
     "dial_timeout_ms": 0,
     "compute_slots": {
      "slot_mem_mb": 0,
@@ -934,7 +953,104 @@
     "announce_addrs": [],
     "failure_domain": "",
     "storage_writers": [],
+    "storage_writer_authorities": [],
     "dial_timeout_ms": "5s",
+    "compute_slots": {
+     "slot_mem_mb": 0,
+     "slot_cpus": 1,
+     "reserve_mem_mb": 1024,
+     "reserve_cpus": 0,
+     "max_slots": 0,
+     "max_ttl_ms": 600000
+    },
+    "compute_lessees": [],
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    },
+    "resource_caps": {
+     "disk_mb": 1024,
+     "compute_cpu_ms": 10000,
+     "compute_mem_mb": 512
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "storage_writer_authorities": [
+     "12D3KooWd"
+    ]
+   },
+   "result": {
+    "valid": true,
+    "errors": []
+   },
+   "normalized": {
+    "identity_path": "/x/id.json",
+    "data_dir": "./xmbl-data",
+    "listen_addrs": [
+     "/ip4/0.0.0.0/tcp/0"
+    ],
+    "bootstrap_peers": [],
+    "announce_addrs": [],
+    "failure_domain": "",
+    "storage_writers": [],
+    "storage_writer_authorities": [
+     "12D3KooWd"
+    ],
+    "dial_timeout_ms": 0,
+    "compute_slots": {
+     "slot_mem_mb": 0,
+     "slot_cpus": 1,
+     "reserve_mem_mb": 1024,
+     "reserve_cpus": 0,
+     "max_slots": 0,
+     "max_ttl_ms": 600000
+    },
+    "compute_lessees": [],
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    },
+    "resource_caps": {
+     "disk_mb": 1024,
+     "compute_cpu_ms": 10000,
+     "compute_mem_mb": 512
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "storage_writer_authorities": "p2"
+   },
+   "result": {
+    "valid": false,
+    "errors": [
+     "field storage_writer_authorities must be string[]"
+    ]
+   },
+   "normalized": {
+    "identity_path": "/x/id.json",
+    "data_dir": "./xmbl-data",
+    "listen_addrs": [
+     "/ip4/0.0.0.0/tcp/0"
+    ],
+    "bootstrap_peers": [],
+    "announce_addrs": [],
+    "failure_domain": "",
+    "storage_writers": [],
+    "storage_writer_authorities": "p2",
+    "dial_timeout_ms": 0,
     "compute_slots": {
      "slot_mem_mb": 0,
      "slot_cpus": 1,
@@ -981,6 +1097,7 @@
     "announce_addrs": [],
     "failure_domain": "",
     "storage_writers": [],
+    "storage_writer_authorities": [],
     "dial_timeout_ms": 0,
     "compute_slots": {
      "slot_mem_mb": 2048,
@@ -1029,6 +1146,7 @@
     "announce_addrs": [],
     "failure_domain": "",
     "storage_writers": [],
+    "storage_writer_authorities": [],
     "dial_timeout_ms": 0,
     "compute_slots": {
      "slot_mem_mb": -1,
@@ -1077,6 +1195,7 @@
     "announce_addrs": [],
     "failure_domain": "",
     "storage_writers": [],
+    "storage_writer_authorities": [],
     "dial_timeout_ms": 0,
     "compute_slots": {
      "slot_mem_mb": 0,
@@ -1124,6 +1243,7 @@
     "announce_addrs": [],
     "failure_domain": "",
     "storage_writers": [],
+    "storage_writer_authorities": [],
     "dial_timeout_ms": 0,
     "compute_slots": {
      "slot_mem_mb": 0,
@@ -1182,6 +1302,7 @@
     "announce_addrs": [],
     "failure_domain": "rack-b",
     "storage_writers": [],
+    "storage_writer_authorities": [],
     "dial_timeout_ms": 0,
     "compute_slots": {
      "slot_mem_mb": 1024,
@@ -1393,6 +1514,54 @@
       "12D3KooWa",
       "12D3KooWb"
      ]
+    },
+    "compute": {
+     "cpuMs": 10000,
+     "memMb": 512
+    },
+    "logging": {
+     "level": "info"
+    },
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "storage_writer_authorities": [
+     "12D3KooWd"
+    ]
+   },
+   "dataDir": "./xmbl-data",
+   "core": {
+    "network": {
+     "addresses": [
+      "/ip4/0.0.0.0/tcp/0"
+     ],
+     "bootstrap": [],
+     "announce": [],
+     "peerCache": "xmbl-data/known-peers.json"
+    },
+    "ledger": {
+     "dbPath": "xmbl-data/ledger"
+    },
+    "stateMachine": {
+     "dbPath": "xmbl-data/xvsm",
+     "totalShards": 4
+    },
+    "consensus": {
+     "dbPath": "xmbl-data/xpc"
+    },
+    "storage": {
+     "dbPath": "xmbl-data/storage",
+     "capacity": 1073741824
     },
     "compute": {
      "cpuMs": 10000,
@@ -1744,6 +1913,54 @@
   {
    "input": {
     "identity_path": "/x/id.json",
+    "storage_writer_authorities": [
+     "12D3KooWd"
+    ]
+   },
+   "dataDir": "/var/lib/xmbl/",
+   "core": {
+    "network": {
+     "addresses": [
+      "/ip4/0.0.0.0/tcp/0"
+     ],
+     "bootstrap": [],
+     "announce": [],
+     "peerCache": "/var/lib/xmbl/known-peers.json"
+    },
+    "ledger": {
+     "dbPath": "/var/lib/xmbl/ledger"
+    },
+    "stateMachine": {
+     "dbPath": "/var/lib/xmbl/xvsm",
+     "totalShards": 4
+    },
+    "consensus": {
+     "dbPath": "/var/lib/xmbl/xpc"
+    },
+    "storage": {
+     "dbPath": "/var/lib/xmbl/storage",
+     "capacity": 1073741824
+    },
+    "compute": {
+     "cpuMs": 10000,
+     "memMb": 512
+    },
+    "logging": {
+     "level": "info"
+    },
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
     "compute_slots": {
      "slot_mem_mb": 2048,
      "slot_cpus": 2
@@ -2053,6 +2270,54 @@
       "12D3KooWa",
       "12D3KooWb"
      ]
+    },
+    "compute": {
+     "cpuMs": 10000,
+     "memMb": 512
+    },
+    "logging": {
+     "level": "info"
+    },
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "storage_writer_authorities": [
+     "12D3KooWd"
+    ]
+   },
+   "dataDir": "data",
+   "core": {
+    "network": {
+     "addresses": [
+      "/ip4/0.0.0.0/tcp/0"
+     ],
+     "bootstrap": [],
+     "announce": [],
+     "peerCache": "data/known-peers.json"
+    },
+    "ledger": {
+     "dbPath": "data/ledger"
+    },
+    "stateMachine": {
+     "dbPath": "data/xvsm",
+     "totalShards": 4
+    },
+    "consensus": {
+     "dbPath": "data/xpc"
+    },
+    "storage": {
+     "dbPath": "data/storage",
+     "capacity": 1073741824
     },
     "compute": {
      "cpuMs": 10000,
@@ -2404,6 +2669,54 @@
   {
    "input": {
     "identity_path": "/x/id.json",
+    "storage_writer_authorities": [
+     "12D3KooWd"
+    ]
+   },
+   "dataDir": "../srv//x/./y/..",
+   "core": {
+    "network": {
+     "addresses": [
+      "/ip4/0.0.0.0/tcp/0"
+     ],
+     "bootstrap": [],
+     "announce": [],
+     "peerCache": "../srv/x/known-peers.json"
+    },
+    "ledger": {
+     "dbPath": "../srv/x/ledger"
+    },
+    "stateMachine": {
+     "dbPath": "../srv/x/xvsm",
+     "totalShards": 4
+    },
+    "consensus": {
+     "dbPath": "../srv/x/xpc"
+    },
+    "storage": {
+     "dbPath": "../srv/x/storage",
+     "capacity": 1073741824
+    },
+    "compute": {
+     "cpuMs": 10000,
+     "memMb": 512
+    },
+    "logging": {
+     "level": "info"
+    },
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
     "compute_slots": {
      "slot_mem_mb": 2048,
      "slot_cpus": 2
@@ -2713,6 +3026,54 @@
       "12D3KooWa",
       "12D3KooWb"
      ]
+    },
+    "compute": {
+     "cpuMs": 10000,
+     "memMb": 512
+    },
+    "logging": {
+     "level": "info"
+    },
+    "roles": {
+     "validate": false,
+     "storage": false,
+     "compute": false,
+     "relay": false,
+     "lead": false,
+     "contracts": false
+    }
+   }
+  },
+  {
+   "input": {
+    "identity_path": "/x/id.json",
+    "storage_writer_authorities": [
+     "12D3KooWd"
+    ]
+   },
+   "dataDir": "/",
+   "core": {
+    "network": {
+     "addresses": [
+      "/ip4/0.0.0.0/tcp/0"
+     ],
+     "bootstrap": [],
+     "announce": [],
+     "peerCache": "/known-peers.json"
+    },
+    "ledger": {
+     "dbPath": "/ledger"
+    },
+    "stateMachine": {
+     "dbPath": "/xvsm",
+     "totalShards": 4
+    },
+    "consensus": {
+     "dbPath": "/xpc"
+    },
+    "storage": {
+     "dbPath": "/storage",
+     "capacity": 1073741824
     },
     "compute": {
      "cpuMs": 10000,

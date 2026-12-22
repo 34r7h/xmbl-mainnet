@@ -716,3 +716,87 @@ fn repair_heals_in_place_when_no_fresh_peer_qualifies() {
     assert_eq!(block_on(p.get(&rec)).unwrap(), data, "2 of 3 still read");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn writer_grant_admits_a_writer_off_every_holders_allowlist() {
+    use xmbl_storage_compute::writer_grant::WriterGrant;
+    let cp = Keypair::generate_ed25519();
+    let cp_id = cp.public().to_peer_id().to_string();
+    let me = rust_peer(None);
+    let root = scratch("grant");
+    let holders: Vec<RustPeer> = (0..3)
+        .map(|i| rust_peer_in(Some(&format!("rack-{i}")), Some(root.join(format!("g{i}")))))
+        .collect();
+    for h in &holders {
+        let mut st = h.store.lock().unwrap();
+        st.index
+            .set_writers(Some(vec!["12D3KooWsomeoneElse".into()]));
+        st.set_writer_authorities(vec![cp_id.clone()]);
+        drop(st);
+        block_on(me.node.dial(h.addr().parse().unwrap())).unwrap();
+    }
+    let ids: Vec<String> = holders.iter().map(RustPeer::id).collect();
+    let h0 = &ids[0];
+    let c = ShardClient::new(me.node.clone()).with_timeout(Duration::from_secs(10));
+    let d = bytes(3, 4096);
+    let put = |c: &ShardClient| {
+        block_on(c.push_shard(h0, json!(0), d.clone(), Map::new(), Some("obj-g")))
+    };
+
+    // No grant: the allowlist refuses, before the bytes are read.
+    let e = put(&c).unwrap_err();
+    assert!(e.to_string().contains("is not an allowed writer"), "{e}");
+    assert_eq!(holders[0].count(), 0);
+
+    // A grant from an authority the holders do not list, an expired one, and one for another writer: all refused.
+    let stranger = Keypair::generate_ed25519();
+    c.set_grant(Some(
+        WriterGrant::sign(&stranger, &me.id(), now_ms() + 60_000).unwrap(),
+    ));
+    assert!(put(&c)
+        .unwrap_err()
+        .to_string()
+        .contains("not a writer authority"));
+    c.set_grant(Some(
+        WriterGrant::sign(&cp, &me.id(), now_ms() - 1).unwrap(),
+    ));
+    assert!(put(&c).unwrap_err().to_string().contains("expired"));
+    c.set_grant(Some(
+        WriterGrant::sign(&cp, &ids[1], now_ms() + 60_000).unwrap(),
+    ));
+    assert!(put(&c).unwrap_err().to_string().contains("grant is for"));
+    assert_eq!(holders[0].count(), 0);
+
+    // A live grant from the authority: put, list and unref all go through, as this writer's refs.
+    let c = c.with_grant(WriterGrant::sign(&cp, &me.id(), now_ms() + 60_000).unwrap());
+    let id = put(&c).expect("granted put");
+    assert_eq!(holders[0].count(), 1);
+    let listed = block_on(c.list_peer_shards(h0, Some("obj-g"), None, None)).unwrap();
+    assert_eq!(listed["shards"][0]["shardId"], json!(id));
+    let u = block_on(c.unref_shard(h0, &id, Some("obj-g"))).expect("granted unref");
+    assert_eq!(u["deleted"], json!(true), "{u}");
+    assert_eq!(holders[0].count(), 0);
+
+    // Placement over the granted client: an erasure-coded object across holders none of which list this writer.
+    let p = Placement::new(
+        c.clone(),
+        PlacementOptions {
+            k: 2,
+            m: 1,
+            peers: Some(ids.clone()),
+            stat_cache_ms: 0,
+            ..PlacementOptions::default()
+        },
+    )
+    .unwrap();
+    let data = bytes(9, 150_001);
+    let rec = block_on(p.put("obj-gp", &data, None)).expect("placement put");
+    assert_eq!(holders.iter().map(RustPeer::count).sum::<usize>(), 3);
+    assert_eq!(block_on(p.get(&rec)).expect("placement get"), data);
+
+    // A holder with peer puts off refuses even a live grant.
+    holders[1].store.lock().unwrap().index.accept_peer_puts = false;
+    let e = block_on(c.push_shard(&ids[1], json!(5), bytes(4, 64), Map::new(), None)).unwrap_err();
+    assert!(e.to_string().contains("acceptPeerPuts is off"), "{e}");
+    let _ = std::fs::remove_dir_all(&root);
+}

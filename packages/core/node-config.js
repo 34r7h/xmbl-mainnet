@@ -54,6 +54,10 @@ export const NODE_CONFIG_SCHEMA = {
   // default) = any peer. The id checked is the one the libp2p connection authenticated.
   storage_writers: { type: 'string[]', default: [] },
 
+  // Peer ids whose signed writer grants admit a peer off storage_writers. Enforced by the Rust xmbl-node only; the JS
+  // node accepts the field and ignores it.
+  storage_writer_authorities: { type: 'string[]', default: [] },
+
   // libp2p dial budget in ms for a whole dial; 0 (the default) keeps the library's 10 s. Raise it for lossy or
   // relayed links. The per-address budget follows it (capped at this value).
   dial_timeout_ms: { type: 'number', default: 0 },

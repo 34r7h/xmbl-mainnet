@@ -1468,3 +1468,86 @@ fn daemon_drops_orphan_refs() {
     assert_eq!(run(&cfg_a, &lock_a, "stop").status.code(), Some(0));
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn daemon_admits_writers_granted_by_its_authorities() {
+    use xmbl_storage_compute::writer_grant::WriterGrant;
+    let root = scratch("grant");
+    let lock = root.join("machine.lock");
+    let roles = json!({ "storage": true, "compute": false, "validate": false, "lead": false, "contracts": false, "relay": false });
+    let cfg = write_config(&root, "node-g", roles);
+    let cp = Keypair::generate_ed25519();
+    let cp_id = cp.public().to_peer_id().to_string();
+    let mut c: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    c["storage_writers"] = json!(["12D3KooWsomeoneElse"]);
+    c["storage_writer_authorities"] = json!([cp_id]);
+    std::fs::write(&cfg, c.to_string()).unwrap();
+    let sock = root.join("node-g/node.sock");
+    let node = start(&cfg, &lock, &sock);
+    let xsc = ok(&sock, json!({ "op": "xsc" }));
+    assert_eq!(
+        xsc["storage"]["writer_authorities"],
+        json!([cp_id]),
+        "{xsc}"
+    );
+    let peer_id = ok(&sock, json!({ "op": "status" }))["peer_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let addr = ok(&sock, json!({ "op": "addrs" }))["addrs"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let client = NetNode::start(
+        Keypair::generate_ed25519(),
+        NodeOptions {
+            listen: vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
+            ..NodeOptions::default()
+        },
+    )
+    .unwrap();
+    block_on(client.dial(addr.parse().unwrap())).unwrap();
+    let shards = ShardClient::new(client.clone());
+    let put = |s: &ShardClient| {
+        block_on(s.push_shard(&peer_id, json!(0), vec![7u8; 2048], Map::new(), Some("box")))
+    };
+    let e = put(&shards).unwrap_err().to_string();
+    assert!(e.contains("is not an allowed writer"), "{e}");
+    let shards = shards
+        .with_grant(WriterGrant::sign(&cp, &client.peer_id().to_string(), now() + 60_000).unwrap());
+    let id = put(&shards).expect("granted put");
+    assert_eq!(
+        ok(&sock, json!({ "op": "xsc" }))["storage"]["shards"],
+        json!(1)
+    );
+    let (_, back) = block_on(shards.fetch_shard(&peer_id, &id)).unwrap();
+    assert_eq!(back, vec![7u8; 2048]);
+    block_on(shards.unref_shard(&peer_id, &id, Some("box"))).expect("granted unref");
+    assert_eq!(
+        ok(&sock, json!({ "op": "xsc" }))["storage"]["shards"],
+        json!(0)
+    );
+
+    assert_eq!(run(&cfg, &lock, "stop").status.code(), Some(0));
+    drop(node);
+    // A malformed authorities field is refused at start.
+    c["storage_writer_authorities"] = json!("not-a-list");
+    std::fs::write(&cfg, c.to_string()).unwrap();
+    let out = run(&cfg, &lock, "start");
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("storage_writer_authorities"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    client.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
