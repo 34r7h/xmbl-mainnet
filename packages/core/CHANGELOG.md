@@ -1,5 +1,20 @@
 # @xmbl/core
 
+## 0.1.49
+
+### Patch Changes
+
+- 24b46ad: xmbl-node (Rust): answers the coordinator's ledger ops over the JS node's stores (`<data_dir>/ledger` and `<data_dir>/xvsm`): `chain` with the MAYO-signed statement, `ledger_capabilities`, `apply_canonical`, `apply_backfill`, `state_tree` and `evict` (a durable `evicted:` row every later canonical set is filtered by, the block rows and the tree key removed; `evict_op` true), one ledger write at a time (busy, join, unchanged, `chain` during_write). The verkle root hashes about ten times faster (SHA-256 instructions on 64-bit ARM, and each one-child row resumes from its zero prefix).
+- 24b46ad: xmbl-node (rust): `--ppid <pid>` stops the node once its launcher is gone, and the `detach` op cancels that watch, as the JS node does.
+  - @xmbl/consensus@0.1.49
+  - @xmbl/contracts@0.1.49
+  - @xmbl/cubic-ledger@0.1.49
+  - @xmbl/identity@0.1.49
+  - @xmbl/networking@0.1.49
+  - @xmbl/state-machine@0.1.49
+  - @xmbl/storage-compute@0.1.49
+  - @xmbl/zero-knowledge@0.1.49
+
 ## 0.1.48
 
 ### Patch Changes
