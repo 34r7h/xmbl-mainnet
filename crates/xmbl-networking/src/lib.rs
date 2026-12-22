@@ -9,9 +9,10 @@
 //! This crate is the API-surface stub for that port.
 //!
 //! PORTED against vectors the JS emits (`tests/vectors/`): [`dial::dial_timeouts`]. With feature `net` (Rust
-//! 1.88+): [`net::NetNode`], a rust-libp2p node (TCP, noise, yamux, identify, ping) that dials, accepts and opens
-//! protocol streams, interoperable with the JS nodes, and the JS node's peer-key file format. NOT ported: relay
-//! election, random walk, mDNS / WAN discovery, the peer cache and gossip.
+//! 1.88+): [`net::NetNode`], a rust-libp2p node (TCP, noise, yamux, identify, ping, gossipsub, circuit relay v2
+//! server and client, dcutr) that dials, accepts and opens protocol streams, interoperable with the JS nodes, and
+//! the JS node's peer-key file format. The relay election lives in the daemon (`xmbl_core::daemon::relay_server`).
+//! NOT ported: random walk, mDNS / WAN discovery and the peer cache.
 
 pub mod dial;
 #[cfg(feature = "net")]

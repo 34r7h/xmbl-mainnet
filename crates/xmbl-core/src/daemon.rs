@@ -322,6 +322,112 @@ pub fn peer_addrs(announced: &[String], peer: PeerId, known: &[Multiaddr]) -> Ve
     out
 }
 
+/// Whether this node runs the circuit relay server, and why, as the JS node decides it: `XMBL_RELAY_SERVER=1`
+/// forces it on and `0` off; otherwise `roles.relay` turns it on, and so does a public address among the node's own
+/// `announce` and `listen` addresses (the JS self-election: a box the mesh can already dial relays for the rest).
+pub fn relay_server(
+    env: Option<&str>,
+    role: bool,
+    announce: &[String],
+    listen: &[String],
+) -> Option<String> {
+    if env == Some("1") {
+        return Some("forced by XMBL_RELAY_SERVER=1".into());
+    }
+    if env == Some("0") {
+        return None;
+    }
+    if role {
+        return Some("roles.relay".into());
+    }
+    let public = announce
+        .iter()
+        .chain(listen)
+        .find(|a| is_public_multiaddr(a))?;
+    Some(format!("self-elected: public address {public}"))
+}
+
+/// The JS `isPublicMultiaddr`: an ip4 outside the private, loopback, link-local, CGNAT, unspecified and multicast
+/// ranges, an ip6 that is not loopback, unspecified, link-local or unique-local, or a dns name.
+pub fn is_public_multiaddr(ma: &str) -> bool {
+    if let Some(rest) = ma.strip_prefix("/ip4/") {
+        let ip: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '.')
+            .collect();
+        if ip.is_empty() {
+            return false;
+        }
+        // The JS ranges are prefix patterns on the address text, so they are matched as text here: each dotted
+        // part below must be followed by a dot, as the patterns require.
+        let parts: Vec<&str> = ip.split('.').collect();
+        let part = |i: usize| {
+            if i + 1 < parts.len() {
+                Some(parts[i])
+            } else {
+                None
+            }
+        };
+        let d = |c: u8| c.is_ascii_digit();
+        let (a, b) = (part(0).unwrap_or(""), part(1).unwrap_or(""));
+        let bb = b.as_bytes();
+        let ab = a.as_bytes();
+        let private = a == "10"
+            || a == "127"
+            || (a == "169" && b == "254")
+            || (a == "192" && b == "168")
+            || (a == "172"
+                && bb.len() == 2
+                && ((bb[0] == b'1' && (b'6'..=b'9').contains(&bb[1]))
+                    || (bb[0] == b'2' && d(bb[1]))
+                    || (bb[0] == b'3' && (bb[1] == b'0' || bb[1] == b'1'))))
+            || (a == "100"
+                && ((bb.len() == 2
+                    && ((bb[0] == b'6' && (b'4'..=b'9').contains(&bb[1]))
+                        || ((b'7'..=b'9').contains(&bb[0]) && d(bb[1]))))
+                    || (bb.len() == 3
+                        && bb[0] == b'1'
+                        && ((matches!(bb[1], b'0' | b'1') && d(bb[2]))
+                            || (bb[1] == b'2' && (b'0'..=b'7').contains(&bb[2]))))))
+            || a == "0"
+            || (ab.len() == 3
+                && ab[0] == b'2'
+                && ((ab[1] == b'2' && (b'4'..=b'9').contains(&ab[2]))
+                    || (matches!(ab[1], b'3' | b'4') && d(ab[2]))));
+        return !private;
+    }
+    if let Some(rest) = ma.strip_prefix("/ip6/") {
+        let a: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_hexdigit() || *c == ':')
+            .collect::<String>()
+            .to_lowercase();
+        if a.is_empty() {
+            return false;
+        }
+        return !(a == "::1"
+            || a == "::"
+            || a.starts_with("fe80")
+            || a.starts_with("fc")
+            || a.starts_with("fd"));
+    }
+    ["/dns/", "/dns4/", "/dns6/", "/dnsaddr/"]
+        .iter()
+        .any(|p| ma.starts_with(p))
+}
+
+/// The JS node's reply to a contract op when `roles.contracts` is off.
+pub const CONTRACTS_OFF: &str =
+    "contracts role not enabled (roles.contracts, which also requires roles.compute)";
+
+/// The chains a settlement key can be sealed for (`@xmbl/identity` SUPPORTED_CHAINS, in its key order) and how the
+/// release is enforced — the JS `settlement_chains` reply, which needs no role.
+pub fn settlement_chains() -> Value {
+    json!({ "ok": true, "chains": ["evm", "bitcoin", "solana", "sui"], "enforced_by": "xmbl-seal",
+        "escrow_on_chain": false,
+        "note": "key release gated by an XMBL authorization — the settling chain verifies nothing about XMBL" })
+}
+
 /// The TCP addresses of `addrs` this node can listen on, and those it cannot (no WebSocket or relay transport).
 pub fn split_listen(addrs: &[String]) -> (Vec<Multiaddr>, Vec<String>) {
     let (mut ok, mut skipped) = (Vec::new(), Vec::new());
@@ -369,16 +475,32 @@ impl Daemon {
             })
             .unwrap_or_default();
         let (listen, skipped) = split_listen(&listen);
-        for s in &skipped {
-            eprintln!("xmbl-node: not listening on {s}: this daemon has TCP only");
+        // `/p2p-circuit` is the relay client's own listener: it opens on the first relay this node reaches.
+        for s in skipped.iter().filter(|s| s.as_str() != "/p2p-circuit") {
+            eprintln!(
+                "xmbl-node: not listening on {s}: this daemon has TCP and circuit relay only"
+            );
         }
         if listen.is_empty() {
             return Err("no TCP address in listen_addrs to listen on".into());
+        }
+        let announce = strs(&cfg["announce_addrs"]).unwrap_or_default();
+        let listed = strs(&cfg["listen_addrs"]).unwrap_or_default();
+        let env = std::env::var("XMBL_RELAY_SERVER").ok();
+        let relay = relay_server(
+            env.as_deref(),
+            roles["relay"] == json!(true),
+            &announce,
+            &listed,
+        );
+        if let Some(why) = &relay {
+            eprintln!("xmbl-node: circuit-relay SERVER enabled ({why})");
         }
         let node = NetNode::start(
             key,
             NodeOptions {
                 listen,
+                relay_server: relay.is_some(),
                 ..NodeOptions::default()
             },
         )?;
@@ -993,6 +1115,11 @@ impl Daemon {
                 }
                 json!({ "ok": true, "tracking": tr.records.len(), "interval_ms": self.repairer.interval_ms,
                     "last_pass": tr.last_pass, "records": records, "orphans": tr.orphans })
+            }
+            "settlement_chains" => settlement_chains(),
+            // The contracts role is not run here (boot refuses it), so these answer as the JS node does without it.
+            "contract_deploy" | "contract_call" | "contracts" | "settlement_seal" => {
+                json!({ "ok": false, "error": CONTRACTS_OFF })
             }
             _ => json!({ "ok": false, "error": "unknown op" }),
         }

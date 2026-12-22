@@ -44,7 +44,8 @@ fn node_cmd(cfg: &Path, lock: &Path, cmd: &str) -> Command {
     let mut c = Command::new(BIN);
     c.args([cmd, "--config", &cfg.display().to_string()])
         .env("XMBL_MACHINE_LOCK", lock)
-        .env_remove("XMBL_ALLOW_COLOCATED_NODES");
+        .env_remove("XMBL_ALLOW_COLOCATED_NODES")
+        .env_remove("XMBL_RELAY_SERVER");
     c
 }
 
@@ -390,7 +391,10 @@ fn daemon_dials_bootstrap_peers_and_connect() {
     let root = scratch("boot");
     let roles = json!({ "storage": true, "compute": true, "validate": false, "lead": false, "contracts": false });
     let (lock_a, lock_b) = (root.join("a.lock"), root.join("b.lock"));
-    let cfg_a = write_config(&root, "a", roles.clone());
+    // a runs the circuit relay server (roles.relay); b, which dials it, reserves a slot on it.
+    let mut relay_roles = roles.clone();
+    relay_roles["relay"] = json!(true);
+    let cfg_a = write_config(&root, "a", relay_roles);
     let sock_a = root.join("a/node.sock");
     let a = start(&cfg_a, &lock_a, &sock_a);
     let st_a = ok(&sock_a, json!({ "op": "status" }));
@@ -429,6 +433,60 @@ fn daemon_dials_bootstrap_peers_and_connect() {
         .as_array()
         .unwrap()
         .contains(&st_a["peer_id"]));
+
+    // b reserved on a: it now advertises a/p2p-circuit/p2p/b, which any peer can dial to reach it through a.
+    let circuit = format!(
+        "/p2p/{}/p2p-circuit/p2p/{}",
+        st_a["peer_id"].as_str().unwrap(),
+        st_b["peer_id"].as_str().unwrap()
+    );
+    let until = Instant::now() + Duration::from_secs(15);
+    let mut addrs_b = json!([]);
+    while Instant::now() < until {
+        addrs_b = ok(&sock_b, json!({ "op": "addrs" }))["addrs"].clone();
+        if addrs_b
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a.as_str().unwrap().ends_with(&circuit))
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        addrs_b
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a.as_str().unwrap().ends_with(&circuit)),
+        "b reserved on the roles.relay node a: {addrs_b}"
+    );
+    assert!(
+        !ok(&sock_a, json!({ "op": "addrs" }))["addrs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a.as_str().unwrap().contains("/p2p-circuit")),
+        "a found no relay to reserve on"
+    );
+
+    // settlement_chains needs no role; the contract ops answer as the JS node does with roles.contracts off.
+    let chains = ok(&sock_a, json!({ "op": "settlement_chains" }));
+    assert_eq!(chains["chains"], json!(["evm", "bitcoin", "solana", "sui"]));
+    assert_eq!(chains["enforced_by"], json!("xmbl-seal"));
+    for op in [
+        "contracts",
+        "contract_deploy",
+        "contract_call",
+        "settlement_seal",
+    ] {
+        assert_eq!(
+            ask(&sock_a, json!({ "op": op })).unwrap(),
+            json!({ "ok": false, "error": "contracts role not enabled (roles.contracts, which also requires roles.compute)" }),
+            "{op}"
+        );
+    }
 
     // The connect op dials a multiaddr; a bad one is an error, not a hang.
     assert_eq!(

@@ -136,3 +136,39 @@ fn module_manifest_and_every_operation_match_js() {
     }
     assert_eq!(seen, 14);
 }
+
+/// `packages/networking/src/addr.js` isPublicMultiaddr and `node.js`'s relay-server election (forced by
+/// `XMBL_RELAY_SERVER`, `roles.relay`, or self-elected on the node's own announce + listen addresses).
+#[cfg(all(feature = "net", unix))]
+#[test]
+fn relay_election_matches_js() {
+    use xmbl_core::daemon::{is_public_multiaddr, relay_server, settlement_chains};
+    let vec = v(include_str!("vectors/relay.json"));
+    assert_eq!(settlement_chains(), vec["settlement_chains"]);
+    for c in vec["public"].as_array().unwrap() {
+        let a = c["addr"].as_str().unwrap();
+        assert_eq!(
+            is_public_multiaddr(a),
+            c["public"].as_bool().unwrap(),
+            "isPublicMultiaddr({a:?})"
+        );
+    }
+    let strs = |x: &Value| -> Vec<String> {
+        x.as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s.as_str().unwrap().to_string())
+            .collect()
+    };
+    let cases = vec["elections"].as_array().unwrap();
+    assert_eq!(cases.len(), 32);
+    for c in cases {
+        let got = relay_server(
+            c["env"].as_str(),
+            c["role"].as_bool().unwrap(),
+            &strs(&c["announce"]),
+            &strs(&c["listen"]),
+        );
+        assert_eq!(got.as_deref(), c["out"].as_str(), "election {c}");
+    }
+}
