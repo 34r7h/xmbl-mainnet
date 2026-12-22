@@ -16,7 +16,6 @@ sha2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 libp2p = { version = "0.54.1", optional = true, default-features = false, features = ["tokio", "tcp", "noise", "yamux", "identify", "ping", "macros", "ed25519", "gossipsub", "relay", "dcutr", "websocket", "dns", "kad", "mdns"] }
-libp2p-stream = { version = "0.2.0-alpha", optional = true }
 futures = { version = "0.3", optional = true }
 tokio = { version = "1", optional = true, features = ["rt-multi-thread", "sync", "time", "macros", "net", "io-util"] }
 
@@ -27,7 +26,7 @@ socket2 = { version = "0.5", features = ["all"] }
 default = []
 # The libp2p node (tcp + noise + yamux, identify, ping, raw protocol streams). Needs a newer toolchain than the
 # crate's default MSRV; see PORTING.md.
-net = ["dep:libp2p", "dep:libp2p-stream", "dep:futures", "dep:tokio"]
+net = ["dep:libp2p", "dep:futures", "dep:tokio"]
 
 [package.metadata.docs.rs]
 all-features = true

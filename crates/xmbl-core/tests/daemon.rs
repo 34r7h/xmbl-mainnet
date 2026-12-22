@@ -4132,3 +4132,120 @@ fn daemon_dials_tls_ws_http_path_and_listens_on_ws() {
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Regression for the intermittent node-repair flake: while node `a`'s background repairer hammers the two surviving
+/// holders `b` and `c` after `d` goes down, concurrent client `Placement::get` reads must not hit dropped inbound
+/// streams (which previously tripped the client's PeerBreaker and failed with "only 1 of the needed 2 shards").
+#[test]
+fn daemon_repair_does_not_drop_concurrent_client_reads_with_holder_down() {
+    use xmbl_storage_compute::net::{Placement, PlacementOptions};
+    let root = scratch("repconc");
+    let roles = json!({ "storage": true, "compute": true, "validate": false, "lead": false, "contracts": false, "relay": false });
+    let mk = |name: &str| {
+        let r = root.join(name);
+        std::fs::create_dir_all(&r).unwrap();
+        let cfg = write_config(&r, "d", roles.clone());
+        (cfg, r.join("lock"), r.join("d/node.sock"))
+    };
+    let (cfg_a, lock_a, sock_a) = mk("a");
+    let mut cmd_a = node_cmd(&cfg_a, &lock_a, "start");
+    cmd_a.env("XMBL_REPAIR_INTERVAL_MS", "200");
+    let _a = start_cmd(cmd_a, &sock_a);
+
+    let mut holders: Vec<_> = ["b", "c", "d"]
+        .iter()
+        .map(|n| {
+            let (cfg, lock, sock) = mk(n);
+            let run = start(&cfg, &lock, &sock);
+            let id = ok(&sock, json!({ "op": "status" }))["peer_id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let addr = ok(&sock, json!({ "op": "addrs" }))["addrs"][0]
+                .as_str()
+                .unwrap()
+                .to_string();
+            ok(&sock_a, json!({ "op": "connect", "address": addr }));
+            (cfg, lock, sock, Some(run), id, addr)
+        })
+        .collect();
+    let ids: Vec<String> = holders.iter().map(|h| h.4.clone()).collect();
+
+    let writer = NetNode::start(
+        Keypair::generate_ed25519(),
+        NodeOptions {
+            listen: vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
+            ..NodeOptions::default()
+        },
+    )
+    .unwrap();
+    for h in &holders {
+        block_on(writer.dial(h.5.parse().unwrap())).unwrap();
+    }
+    let place = Placement::new(
+        ShardClient::new(writer.clone()),
+        PlacementOptions {
+            k: 2,
+            m: 1,
+            peers: Some(ids.clone()),
+            ..PlacementOptions::default()
+        },
+    )
+    .unwrap();
+
+    let mut objs = Vec::new();
+    let mut recs = Vec::new();
+    for i in 0..30usize {
+        let data: Vec<u8> = (0..16 * 1024)
+            .map(|b| ((b + i * 31) & 0xff) as u8)
+            .collect();
+        let rec = block_on(place.put(&format!("conc-{i}"), &data, Some("mbx:conc"))).unwrap();
+        objs.push((rec.clone(), data));
+        recs.push(rec);
+    }
+    ok(
+        &sock_a,
+        json!({ "op": "placement_track", "records": recs, "after_ms": 500, "peers": ids }),
+    );
+    writer.shutdown();
+
+    // Stop holder d: only b and c remain (exact k=2), and a's 200ms repair loop actively fetches from both.
+    let (cfg_d, lock_d, _, d_run, _, _) = holders.pop().unwrap();
+    assert_eq!(run(&cfg_d, &lock_d, "stop").status.code(), Some(0));
+    drop(d_run);
+    std::thread::sleep(Duration::from_millis(800));
+
+    // Read every object across 3 rounds from a fresh client connected only to b and c while a repairs in parallel.
+    let reader = NetNode::start(
+        Keypair::generate_ed25519(),
+        NodeOptions {
+            listen: vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
+            ..NodeOptions::default()
+        },
+    )
+    .unwrap();
+    for h in &holders {
+        block_on(reader.dial(h.5.parse().unwrap())).unwrap();
+    }
+    let rplace = Placement::new(
+        ShardClient::new(reader.clone()),
+        PlacementOptions {
+            k: 2,
+            m: 1,
+            peers: Some(ids.clone()),
+            ..PlacementOptions::default()
+        },
+    )
+    .unwrap();
+    for round in 0..3 {
+        for (idx, (rec, expected)) in objs.iter().enumerate() {
+            let got = block_on(rplace.get(rec))
+                .unwrap_or_else(|e| panic!("round {round} obj {idx} failed with d down: {e}"));
+            assert_eq!(&got, expected);
+        }
+    }
+    reader.shutdown();
+    drop(holders);
+    drop(_a);
+    let _ = std::fs::remove_dir_all(&root);
+}

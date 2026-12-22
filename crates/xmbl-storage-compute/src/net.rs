@@ -984,6 +984,7 @@ impl Placement {
         let mut order = Self::shard_list(record);
         order.sort_by_key(|s| s.0);
         let mut got: Vec<Option<Vec<u8>>> = vec![None; k + m];
+        let mut errs: Vec<String> = Vec::new();
         let (mut have, mut next) = (0, 0);
         while have < k && next < order.len() {
             let batch = &order[next..(next + (k - have)).min(order.len())];
@@ -994,16 +995,25 @@ impl Placement {
                     .map(|(_, id, peer)| self.shards.fetch_shard(peer, id)),
             )
             .await;
-            for ((i, _, _), r) in batch.iter().zip(res) {
-                if let (Ok((_, data)), true) = (r, *i < k + m) {
-                    got[*i] = Some(data);
-                    have += 1;
+            for ((i, _, peer), r) in batch.iter().zip(res) {
+                match r {
+                    Ok((_, data)) if *i < k + m => {
+                        got[*i] = Some(data);
+                        have += 1;
+                    }
+                    Ok(_) => errs.push(format!("shard {i} ({peer}): index out of range")),
+                    Err(e) => errs.push(format!("shard {i} ({peer}) [{}]: {}", e.code, e.message)),
                 }
             }
         }
         if have < k {
+            let detail = if errs.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", errs.join("; "))
+            };
             return Err(format!(
-                "unrecoverable: only {have} of the needed {k} shards are reachable"
+                "unrecoverable: only {have} of the needed {k} shards are reachable{detail}"
             ));
         }
         ReedSolomon::new(k, m)
