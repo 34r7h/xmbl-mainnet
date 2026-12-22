@@ -2087,7 +2087,9 @@ if (!CHECK && (SNP || !existsSync(snpFile))) {
         mempool: diff(`${n.name}/mempool`, await dumpDb(n.wf.mempool.db)), ledger: diff(`${n.name}/ledger`, await dumpDb(n.led.db)) };
       if (solo) n.out.length = 0;
     }
-    steps.push(step);
+    // memOf and the outbox hold live references (validationTimestamps arrays, task objects) that later steps mutate:
+    // the step is frozen here, or it would serialize as the end-of-run state.
+    steps.push(JSON.parse(JSON.stringify(step)));
   };
   let stepNo = 0;
   const tick = () => { clock = T0 + (++stepNo) * 1000; };

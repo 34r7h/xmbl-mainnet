@@ -15935,10 +15935,6 @@
            {
             "nodeId": "xmb639662eb3df7a63d8ae78e80cb4db4c1663ad9d0",
             "timestamp": 1790000109000
-           },
-           {
-            "nodeId": "xmbc77ab5c2268c4225179bad2a88a9424a03503449",
-            "timestamp": 1790000109000
            }
           ],
           1790000109000,
@@ -16051,7 +16047,7 @@
         [
          {
           "task": "388e0fd50a4cb1f4c8a03221fbd098ec90f1eeb4d71e8fb7b012244a1d555743:xmbc77ab5c2268c4225179bad2a88a9424a03503449:validate",
-          "complete": true,
+          "complete": false,
           "leaderId": "xmbc77ab5c2268c4225179bad2a88a9424a03503449"
          }
         ]
@@ -16187,10 +16183,6 @@
            {
             "nodeId": "xmbc77ab5c2268c4225179bad2a88a9424a03503449",
             "timestamp": 1790000109000
-           },
-           {
-            "nodeId": "xmb639662eb3df7a63d8ae78e80cb4db4c1663ad9d0",
-            "timestamp": 1790000109000
            }
           ],
           1790000109000,
@@ -16293,7 +16285,7 @@
         [
          {
           "task": "388e0fd50a4cb1f4c8a03221fbd098ec90f1eeb4d71e8fb7b012244a1d555743:xmb639662eb3df7a63d8ae78e80cb4db4c1663ad9d0:validate",
-          "complete": true,
+          "complete": false,
           "leaderId": "xmb639662eb3df7a63d8ae78e80cb4db4c1663ad9d0"
          }
         ]
