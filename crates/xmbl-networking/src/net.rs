@@ -340,6 +340,7 @@ enum Cmd {
     Addrs(oneshot::Sender<Vec<Multiaddr>>),
     Peers(oneshot::Sender<Vec<PeerId>>),
     KnownAddrs(PeerId, oneshot::Sender<Vec<Multiaddr>>),
+    LiveAddrs(PeerId, oneshot::Sender<Vec<Multiaddr>>),
     Subscribe(String, oneshot::Sender<Result<(), String>>),
     Unsubscribe(String, oneshot::Sender<()>),
     Publish(String, Vec<u8>, oneshot::Sender<Result<(), String>>),
@@ -463,9 +464,15 @@ impl NetNode {
     }
 
     /// The addresses this node knows for `peer`, each ending in `/p2p/<peer>`: those it dialled it on and those the
-    /// peer's identify listed (at most 16 of them per identify). Empty for a peer it never met.
+    /// peer's identify listed (at most 16 of them per identify). Empty for a peer it never met. Replaced on reconnect
+    /// and on each identify so addresses from before a peer restart do not linger.
     pub async fn known_addrs(&self, peer: PeerId) -> Result<Vec<Multiaddr>, String> {
         self.ask(|tx| Cmd::KnownAddrs(peer, tx)).await
+    }
+
+    /// Like [`NetNode::known_addrs`], but only while `peer` currently has an open connection; empty when disconnected.
+    pub async fn live_addrs(&self, peer: PeerId) -> Result<Vec<Multiaddr>, String> {
+        self.ask(|tx| Cmd::LiveAddrs(peer, tx)).await
     }
 
     /// The peers with an open connection.
@@ -672,6 +679,28 @@ async fn run(
     }
 
     let mut book: HashMap<PeerId, BTreeSet<Multiaddr>> = HashMap::new();
+    // Latest non-circuit listen addresses reported by `Identify::Received` per peer.
+    let mut identify_addrs: HashMap<PeerId, BTreeSet<Multiaddr>> = HashMap::new();
+    // Remote addresses of currently open outbound connections per peer.
+    let mut active_dialed: HashMap<PeerId, HashMap<ConnectionId, Multiaddr>> = HashMap::new();
+    // Addresses last added to kad for each peer on `Identify::Received`, so stale ones are removed on restart.
+    let mut kad_addrs: HashMap<PeerId, Vec<Multiaddr>> = HashMap::new();
+    let rebuild_book =
+        |peer: PeerId,
+         book: &mut HashMap<PeerId, BTreeSet<Multiaddr>>,
+         identify_addrs: &HashMap<PeerId, BTreeSet<Multiaddr>>,
+         active_dialed: &HashMap<PeerId, HashMap<ConnectionId, Multiaddr>>| {
+            let mut set: BTreeSet<Multiaddr> =
+                identify_addrs.get(&peer).cloned().unwrap_or_default();
+            if let Some(dialed) = active_dialed.get(&peer) {
+                set.extend(dialed.values().cloned());
+            }
+            if set.is_empty() {
+                book.remove(&peer);
+            } else {
+                book.insert(peer, set);
+            }
+        };
     let mut dials: HashMap<ConnectionId, oneshot::Sender<Result<PeerId, String>>> = HashMap::new();
     let mut connects: BTreeMap<PeerId, Vec<oneshot::Sender<Result<(), String>>>> = BTreeMap::new();
     // The one relay this node reserves on (JS `discoverRelays: 1`) and the listener that holds the reservation.
@@ -687,11 +716,16 @@ async fn run(
     let me = *swarm.local_peer_id();
     let only = opts.dial_discovered_only.clone();
     // Dial a peer discovery found, once: not this node, not a peer already connected or being dialled.
+    // Do not merge third-party DHT/mDNS addresses into `book` for an already-connected peer whose live identify we hold.
     let discovered = |swarm: &mut libp2p::Swarm<Behaviour>,
                       book: &mut HashMap<PeerId, BTreeSet<Multiaddr>>,
                       peer: PeerId,
                       addrs: Vec<Multiaddr>| {
-        if peer == me || addrs.is_empty() || only.as_ref().is_some_and(|o| !o.contains(&peer)) {
+        if peer == me
+            || addrs.is_empty()
+            || only.as_ref().is_some_and(|o| !o.contains(&peer))
+            || swarm.is_connected(&peer)
+        {
             return;
         }
         let set = book.entry(peer).or_default();
@@ -706,9 +740,6 @@ async fn run(
             })
             .collect();
         set.extend(addrs.iter().cloned());
-        if swarm.is_connected(&peer) {
-            return;
-        }
         let _ = swarm.dial(
             DialOpts::peer_id(peer)
                 .condition(PeerCondition::DisconnectedAndNotDialing)
@@ -736,13 +767,11 @@ async fn run(
             cmd = rx.recv() => match cmd {
                 None | Some(Cmd::Shutdown) => break,
                 Some(Cmd::Dial(addr, tx)) => {
-                    let peer = peer_of(&addr);
-                    if let Some(p) = peer {
+                    if let Some(p) = peer_of(&addr) {
                         if swarm.is_connected(&p) {
                             let _ = tx.send(Ok(p));
                             continue;
                         }
-                        book.entry(p).or_default().insert(addr.clone());
                     }
                     // A new local port per dial: reusing the listen port (libp2p's default) gives every redial to one address
                     // the same 4-tuple, which macOS refuses with EADDRINUSE while the last connection is in TIME_WAIT, and
@@ -784,6 +813,14 @@ async fn run(
                 Some(Cmd::KnownAddrs(peer, tx)) => {
                     let _ = tx.send(book.get(&peer).map(|s| s.iter().cloned().collect()).unwrap_or_default());
                 }
+                Some(Cmd::LiveAddrs(peer, tx)) => {
+                    let addrs = if swarm.is_connected(&peer) {
+                        book.get(&peer).map(|s| s.iter().cloned().collect()).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    let _ = tx.send(addrs);
+                }
                 Some(Cmd::Peers(tx)) => { let _ = tx.send(swarm.connected_peers().cloned().collect()); }
                 Some(Cmd::Subscribe(topic, tx)) => {
                     let r = swarm.behaviour_mut().pubsub.subscribe(&gossipsub::IdentTopic::new(topic.clone()));
@@ -804,10 +841,18 @@ async fn run(
                 }
             },
             ev = swarm.select_next_some() => match ev {
-                SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, .. } => {
+                SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, num_established, .. } => {
+                    if num_established.get() == 1 {
+                        // Fresh connection after being disconnected (or first connect): drop any addresses remembered
+                        // from an earlier run before a restart on a new port.
+                        book.remove(&peer_id);
+                        identify_addrs.remove(&peer_id);
+                        active_dialed.remove(&peer_id);
+                    }
                     if endpoint.is_dialer() {
                         let a = endpoint.get_remote_address().clone();
                         let a = if peer_of(&a).is_some() { a } else { a.with(Protocol::P2p(peer_id)) };
+                        active_dialed.entry(peer_id).or_default().insert(connection_id, a.clone());
                         book.entry(peer_id).or_default().insert(a);
                     }
                     if let Some(tx) = dials.remove(&connection_id) { let _ = tx.send(Ok(peer_id)); }
@@ -846,23 +891,36 @@ async fn run(
                     let hop = info.protocols.iter().any(|p| p.as_ref() == relay::HOP_PROTOCOL_NAME.as_ref());
                     if info.protocols.iter().any(|p| p.as_ref() == XMBL_KAD_PROTOCOL) {
                         // Every address the peer states, circuit and private ones included (the JS passthroughMapper).
-                        for a in info.listen_addrs.iter().take(16) {
+                        // Drop addresses from an earlier run so kad does not hand back stale ports after a restart.
+                        let fresh_kad: Vec<Multiaddr> = info.listen_addrs.iter().take(16).cloned().collect();
+                        if let Some(prev) = kad_addrs.get(&peer_id) {
+                            for old in prev {
+                                if !fresh_kad.contains(old) {
+                                    swarm.behaviour_mut().kad.remove_address(&peer_id, old);
+                                }
+                            }
+                        }
+                        for a in &fresh_kad {
                             swarm.behaviour_mut().kad.add_address(&peer_id, a.clone());
                         }
+                        kad_addrs.insert(peer_id, fresh_kad);
                     }
-                    let set = book.entry(peer_id).or_default();
+                    let mut live: BTreeSet<Multiaddr> = BTreeSet::new();
                     for a in info.listen_addrs.into_iter().take(16) {
                         if a.iter().any(|p| p == Protocol::P2pCircuit) {
                             continue;
                         }
-                        set.insert(if peer_of(&a).is_some() { a } else { a.with(Protocol::P2p(peer_id)) });
+                        live.insert(if peer_of(&a).is_some() { a } else { a.with(Protocol::P2p(peer_id)) });
                     }
+                    identify_addrs.insert(peer_id, live);
+                    rebuild_book(peer_id, &mut book, &identify_addrs, &active_dialed);
                     if hop && reserved.is_none() {
                         // Reserve through the address this node reached the relay on, else one the relay listed.
-                        let via = set
-                            .iter()
-                            .find(|a| peer_of(a) == Some(peer_id) && !a.iter().any(|p| p == Protocol::P2pCircuit))
-                            .cloned();
+                        let via = book.get(&peer_id).and_then(|set| {
+                            set.iter()
+                                .find(|a| peer_of(a) == Some(peer_id) && !a.iter().any(|p| p == Protocol::P2pCircuit))
+                                .cloned()
+                        });
                         if let Some(a) = via {
                             if let Ok(id) = swarm.listen_on(a.with(Protocol::P2pCircuit)) {
                                 reserved = Some((peer_id, id));
@@ -912,11 +970,20 @@ async fn run(
                     // The reservation is gone: the next relay identify reports is reserved on.
                     reserved = None;
                 }
-                SwarmEvent::ConnectionClosed { peer_id, num_established: 0, .. }
-                    if reserved.map(|(r, _)| r) == Some(peer_id) =>
-                {
-                    if let Some((_, l)) = reserved.take() {
-                        swarm.remove_listener(l);
+                SwarmEvent::ConnectionClosed { peer_id, connection_id, num_established, .. } => {
+                    if let Some(dialed) = active_dialed.get_mut(&peer_id) {
+                        dialed.remove(&connection_id);
+                        if dialed.is_empty() {
+                            active_dialed.remove(&peer_id);
+                        }
+                    }
+                    if num_established > 0 {
+                        // Drop the closed outbound address if another live connection to the peer remains.
+                        rebuild_book(peer_id, &mut book, &identify_addrs, &active_dialed);
+                    } else if reserved.map(|(r, _)| r) == Some(peer_id) {
+                        if let Some((_, l)) = reserved.take() {
+                            swarm.remove_listener(l);
+                        }
                     }
                 }
                 _ => {}

@@ -1068,13 +1068,22 @@ impl Daemon {
                                 continue;
                             }
                             // The peer id is the one that signed the message, whatever the presence says, and an
-                            // address is kept only for that peer id.
+                            // address is kept only for that peer id. Only addresses from a live connection augment a
+                            // presence that already states its own addresses, so a disconnected peerstore entry from
+                            // before a restart is never appended to a fresh presence.
                             p.peer_id = m.from.map(|f| f.to_string());
                             p.multiaddrs = match m.from {
                                 Some(f) => {
-                                    let known = futures::executor::block_on(net.known_addrs(f))
+                                    let live = futures::executor::block_on(net.live_addrs(f))
                                         .unwrap_or_default();
-                                    peer_addrs(&p.multiaddrs, f, &known)
+                                    let out = peer_addrs(&p.multiaddrs, f, &live);
+                                    if out.is_empty() {
+                                        let known = futures::executor::block_on(net.known_addrs(f))
+                                            .unwrap_or_default();
+                                        peer_addrs(&[], f, &known)
+                                    } else {
+                                        out
+                                    }
                                 }
                                 None => Vec::new(),
                             };
