@@ -717,6 +717,55 @@ fn repair_heals_in_place_when_no_fresh_peer_qualifies() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// One failed stat does not drop a live peer: k = 2, m = 1 over exactly three Rust peers, the third unreachable for
+/// the first put (which must fail: only two qualify, and that failure is cached and holds the peer down), then
+/// reachable. The very next put, inside the stat cache window and the breaker's 10 s, places on all three.
+#[test]
+fn placement_restats_a_peer_whose_last_stat_failed() {
+    let root = scratch("restat");
+    let me = rust_peer(None);
+    let peers: Vec<RustPeer> = (0..3)
+        .map(|i| rust_peer_in(Some(&format!("rack-{i}")), Some(root.join(format!("r{i}")))))
+        .collect();
+    let ids: Vec<String> = peers.iter().map(RustPeer::id).collect();
+    for p in &peers[..2] {
+        block_on(me.node.dial(p.addr().parse().unwrap())).unwrap();
+    }
+    let p = Placement::new(
+        ShardClient::new(me.node.clone()).with_timeout(Duration::from_secs(5)),
+        PlacementOptions {
+            k: 2,
+            m: 1,
+            peers: Some(ids.clone()),
+            ..PlacementOptions::default()
+        },
+    )
+    .unwrap();
+    let data = bytes(9, 100_001);
+    let err = block_on(p.put("obj-a", &data, None)).expect_err("two peers cannot take k + m = 3");
+    assert!(err.contains("only 2 qualify"), "{err}");
+    assert!(
+        p.shards.down_peers().iter().any(|d| d.0 == ids[2]),
+        "the unreachable peer is held down: {:?}",
+        p.shards.down_peers()
+    );
+
+    block_on(me.node.dial(peers[2].addr().parse().unwrap())).unwrap();
+    let rec =
+        block_on(p.put("obj-b", &data, None)).expect("the peer answers now, so it is placed on");
+    let holders: std::collections::HashSet<&str> = rec["shards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["peer"].as_str().unwrap())
+        .collect();
+    assert_eq!(holders.len(), 3, "{rec}");
+    assert_eq!(peers.iter().map(RustPeer::count).sum::<usize>(), 3);
+    assert_eq!(peers[2].count(), 1);
+    assert_eq!(block_on(p.get(&rec)).unwrap(), data);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn writer_grant_admits_a_writer_off_every_holders_allowlist() {
     use xmbl_storage_compute::writer_grant::WriterGrant;

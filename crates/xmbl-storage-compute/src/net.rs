@@ -752,7 +752,45 @@ impl Placement {
         s
     }
 
-    async fn candidates(&self, need: u64, exclude: &HashSet<String>) -> Vec<Cand> {
+    /// Candidates for at least `n` shards of `need` bytes. A peer whose stat failed (a failure cached for
+    /// `stat_cache_ms`, or a stat refused while the breaker holds the peer down after one slow or failed shard call)
+    /// is asked once more, past the breaker, before the placement settles for fewer than `n`: a stat that answers
+    /// proves the peer up, so one missed call no longer drops a live peer from every placement for the window.
+    async fn candidates_for(&self, need: u64, exclude: &HashSet<String>, n: usize) -> Vec<Cand> {
+        let (first, failed) = self.candidates_with_failed(need, exclude).await;
+        if first.len() >= n || failed.is_empty() {
+            return first;
+        }
+        for p in &failed {
+            self.restat(p).await;
+        }
+        self.candidates_with_failed(need, exclude).await.0
+    }
+
+    /// Ask `peer` for its stat now, past the cache and the breaker, under a deadline of at most 10 s.
+    async fn restat(&self, peer: &str) -> Option<Value> {
+        self.shards.mark_up(peer);
+        let client = self
+            .shards
+            .clone()
+            .with_timeout(self.shards.call_timeout.min(Duration::from_secs(10)));
+        let s = client.peer_stat(peer).await.ok();
+        lock(&self.stats).insert(peer.to_string(), (Instant::now(), s.clone()));
+        s
+    }
+
+    fn has_room(s: &Value, need: u64) -> bool {
+        let free = s.get("free").and_then(Value::as_f64).unwrap_or(0.0);
+        s.get("acceptPeerPuts") == Some(&json!(true))
+            && s.get("durable") != Some(&json!(false))
+            && free >= need as f64
+    }
+
+    async fn candidates_with_failed(
+        &self,
+        need: u64,
+        exclude: &HashSet<String>,
+    ) -> (Vec<Cand>, Vec<String>) {
         let me = self.shards.node().peer_id().to_string();
         let mut seen = HashSet::new();
         let ids: Vec<String> = self
@@ -766,14 +804,19 @@ impl Placement {
             })
             .collect();
         let stats = futures::future::join_all(ids.iter().map(|p| self.stat(p))).await;
-        ids.into_iter()
+        let failed: Vec<String> = ids
+            .iter()
+            .zip(&stats)
+            .filter(|(_, s)| s.is_none())
+            .map(|(p, _)| p.clone())
+            .collect();
+        let cands = ids
+            .into_iter()
             .zip(stats)
             .filter_map(|(peer, s)| {
                 let s = s?;
                 let free = s.get("free").and_then(Value::as_f64).unwrap_or(0.0);
-                let ok = s.get("acceptPeerPuts") == Some(&json!(true))
-                    && s.get("durable") != Some(&json!(false))
-                    && free >= need as f64;
+                let ok = Self::has_room(&s, need);
                 let domain = match s.get("failureDomain") {
                     Some(d) if js::truthy(Some(d)) => js::string(Some(d)),
                     _ => format!("peer:{peer}"),
@@ -786,7 +829,8 @@ impl Placement {
                     },
                 })
             })
-            .collect()
+            .collect();
+        (cands, failed)
     }
 
     fn rank(&self) -> impl Fn(&Candidate) -> Option<f64> + '_ {
@@ -813,6 +857,7 @@ impl Placement {
         let mut target = first;
         let mut last = String::from("no peer");
         let mut attempt = 0;
+        let mut same_again = false;
         while let Some(t) = target.take() {
             if attempt > self.opts.put_retries {
                 break;
@@ -832,11 +877,29 @@ impl Placement {
                 Err(e) => {
                     last = e.message;
                     lock(&self.stats).remove(&t.peer);
-                    let mut tk = lock(taken);
-                    target = spares.iter().find(|c| !tk.contains(&c.peer)).cloned();
-                    if let Some(c) = &target {
-                        tk.insert(c.peer.clone());
-                    }
+                    let spare = {
+                        let mut tk = lock(taken);
+                        let c = spares.iter().find(|c| !tk.contains(&c.peer)).cloned();
+                        if let Some(c) = &c {
+                            tk.insert(c.peer.clone());
+                        }
+                        c
+                    };
+                    target = match spare {
+                        Some(c) => Some(c),
+                        // No spare left (a pool of exactly k + m peers): one more try on the same peer when it still
+                        // answers its stat with room, so one slow call does not fail the whole object. A shard is
+                        // content addressed, so a put that did land the first time is simply held again.
+                        None if !same_again => {
+                            same_again = true;
+                            let need = bytes.len() as u64;
+                            match self.restat(&t.peer).await {
+                                Some(s) if Self::has_room(&s, need) => Some(t),
+                                _ => None,
+                            }
+                        }
+                        None => None,
+                    };
                 }
             }
         }
@@ -856,7 +919,7 @@ impl Placement {
         let enc = self.rs.encode(data);
         let n = self.opts.k + self.opts.m;
         let cands = self
-            .candidates(enc.shard_size as u64, &HashSet::new())
+            .candidates_for(enc.shard_size as u64, &HashSet::new(), n)
             .await;
         let list: Vec<Candidate> = cands.into_iter().map(|c| c.c).collect();
         let choice = choose_preferring(&list, n, &[], self.rank())?;
@@ -1072,7 +1135,7 @@ impl Placement {
         exclude.extend(due_peers.iter().filter(|p| !answered.contains(*p)).cloned());
         let shard_size = record["shardSize"].as_u64().unwrap_or(0);
         let pool: Vec<Candidate> = self
-            .candidates(shard_size, &exclude)
+            .candidates_for(shard_size, &exclude, due.len())
             .await
             .into_iter()
             .map(|c| c.c)
