@@ -13,7 +13,9 @@
 //! streamed), [`chunk_crypto`], [`object_store`] (encrypted objects: streamed put, get, base reuse, drop),
 //! [`placement`] (choice, preferred peers, spares), [`shard_index`] (a storage node's writer refs, capacity,
 //! listing, writer allowlist, and the peer circuit breaker), [`compute_slots`] (leasable compute slots with
-//! fencing epochs), [`host_memory`] (available memory), [`probe_proof`].
+//! fencing epochs), [`host_memory`] (available memory), [`probe_proof`], and [`lng`]: the LNG contract
+//! language's lexer, parser, on-chain determinism gate and WASM (XCL) compiler, whose modules are
+//! byte-identical to `@xmbl/lng`'s `compile` (so a contract has the same content-addressed id on either node).
 //!
 //! With feature `net` (Rust 1.88+): [`net`] — the `/xmbl/shard/1.0.0` and `/xmbl/compute/1.0.0` stream protocols,
 //! server and client, wire-compatible with the JS nodes (tests/interop.rs drives a JS peer both ways), and
@@ -21,8 +23,11 @@
 //! plugs into [`object_store::ObjectStore`] for streamed encrypted objects over the network. [`shard_store`] is
 //! the storage node's shard store (in memory, or durable in a directory of its own).
 //!
+//! With feature `contracts`: [`xcl`], the XCL contract host (wasmi): deploy, call, metering, frames, staged
+//! writes, revert and the byteState / wordAbi / compose / crypto / utxo host ABIs, against JS-emitted vectors.
+//!
 //! NOT ported: StorageNode's LevelDB format (a Rust node keeps its own directory and does not read a JS node's
-//! store) and the WASM compute sandbox.
+//! store) and the zk / he / fhe / air contract host ABIs (a contract that imports them is refused at deploy).
 use sha2::{Digest, Sha256};
 
 pub mod cdc;
@@ -31,6 +36,7 @@ pub mod compute_slots;
 pub mod frames;
 pub mod host_memory;
 pub mod js;
+pub mod lng;
 #[cfg(feature = "net")]
 pub mod net;
 pub mod object_store;
@@ -40,6 +46,8 @@ pub mod shard_index;
 pub mod shard_store;
 #[cfg(feature = "net")]
 pub mod writer_grant;
+#[cfg(feature = "contracts")]
+pub mod xcl;
 pub use reed_solomon::{Encoded, ReedSolomon, RsError};
 
 /// Availability-probe proof: `sha256(nonce || shard bytes)`. A fresh nonce per probe means a

@@ -18,11 +18,16 @@
 //! the JS pidfile, status file and machine lock, and answers the JS control-socket ops `status`, `roles`, `peers`,
 //! `addrs`, `connect`, `compute_capacity` (slots and live leases), `xsc` and `store_shard`, the ledger ops, and
 //! with a keystore record the validate and lead roles ([`consensus_ops`]: `submit_tx`, `submit_batch`,
-//! `validations`). NOT ported: the contracts role (the daemon refuses a config that turns it on) and the rest of
-//! the runtime that boots it.
+//! `validations`), and the contracts role ([`contract_ops`]: `contract_deploy`, `contract_call`, `contracts`,
+//! `settlement_seal`, anchored as ledger txs and replayed at boot). A face the ledger seals is applied to the
+//! state machine (the JS `block:added`). NOT ported: the zk / he / fhe / air contract host ABIs.
 
 #[cfg(all(feature = "net", unix))]
+pub mod compute_ops;
+#[cfg(all(feature = "net", unix))]
 pub mod consensus_ops;
+#[cfg(all(feature = "net", unix))]
+pub mod contract_ops;
 #[cfg(all(feature = "net", unix))]
 pub mod daemon;
 #[cfg(all(feature = "net", unix))]

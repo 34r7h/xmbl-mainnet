@@ -403,6 +403,13 @@ impl StateMachine {
         }
     }
 
+    /// Set one tree key directly, journaled like every other state write: the write a contract host applies
+    /// (`ContractHost` calls the JS `VerkleStateTree.insert`, which persists the same `state:` row).
+    pub fn tree_insert(&mut self, key: &str, value: Value) {
+        self.log_state_put(key, &value);
+        self.state_tree.insert(key, value);
+    }
+
     fn log_state_put(&mut self, key: &str, value: &Value) {
         if self.journal.is_some() {
             self.log(Write::StatePut(key.to_string(), jsjson::stringify(value)));

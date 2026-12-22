@@ -44,6 +44,10 @@ import { SUPPORTED_CHAINS } from '../packages/identity/src/settlement.js';
 import { ComputeSlots } from '../packages/storage-compute/src/compute-slots.js';
 import { StorageNode, PeerDownError } from '../packages/storage-compute/src/storage-node.js';
 import { parseVmStat, parseMemAvailable } from '../packages/storage-compute/src/host-memory.js';
+import { lex as lngLex } from '../packages/lng/src/lng.js';
+import { checkDeterminism as lngCheckDeterminism, assertDeterministic as lngAssertDeterministic } from '../packages/lng/src/typecheck.js';
+import { compile as lngCompile, contractFields as lngContractFields } from '../packages/lng/src/compile-wasm.js';
+import { verify as cubicSigVerify } from '../packages/identity/src/cubic-sig.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const CHECK = process.argv.includes('--check');
@@ -2213,6 +2217,481 @@ if (!CHECK && (SNP || !existsSync(snpFile))) {
     rmSync(root, { recursive: true, force: true });
   }
   put('xmbl-consensus', 'workflow', { fixtures: fx, extra: { unsignedAnchor, unsignedPlain, stateRoot: STATE_ROOT, t0: T0 }, steps });
+}
+
+// ── storage-compute: the LNG contract compiler (lex, determinism gate, WASM/XCL compile, contractFields) ──
+// A contract's id is sha256 of its compiled bytes, so the Rust compiler must emit EXACTLY the bytes @xmbl/lng does
+// or a contract deployed from LNG source gets a different id on a Rust node. The corpus is every LNG contract source
+// in the JS test suites (frozen into the vector file, so a Rust run needs no JS) plus hand-written edge cases, each
+// compiled under every option set; refusals must match the JS error text exactly.
+{
+  const lngLiterals = (t) => {
+    const out = []; let i = 0;
+    while (i < t.length) {
+      const c = t[i];
+      if (c === '/' && t[i + 1] === '/') { while (i < t.length && t[i] !== '\n') i++; continue; }
+      if (c === '/' && t[i + 1] === '*') { i = t.indexOf('*/', i + 2); if (i < 0) break; i += 2; continue; }
+      if (c === "'" || c === '"' || c === '`') {
+        let j = i + 1;
+        while (j < t.length && t[j] !== c) { if (t[j] === '\\') j++; else if (c !== '`' && t[j] === '\n') break; j++; }
+        const lit = t.slice(i, j + 1);
+        if (!(c === '`' && lit.includes('${'))) { try { out.push(new Function('return ' + lit)()); } catch {} }
+        i = j + 1; continue;
+      }
+      i++;
+    }
+    return out;
+  };
+  const lngDir = join(ROOT, 'packages/lng/src');
+  const files = readdirSync(lngDir).filter((f) => f.endsWith('.test.mjs')).sort().map((f) => join(lngDir, f))
+    .concat(['packages/contracts/src/xcl/contract-compose-lng.test.mjs', 'packages/contracts/src/xcl/contract-host.test.mjs', 'packages/core/contract-ops.test.mjs'].map((f) => join(ROOT, f)));
+  const C = (body, state = '') => '~contract `E { ' + (state ? '~state { ~public { ' + state + ' } } ' : '') + body + ' }';
+  const edges = [
+    C('~on `constructor() { return 1 } ~on `toString(`a ~u256) { return `a }'),
+    C('~on `valueOf() { return 1 } ~on `valueOf(`a ~u256) { return `a } ~on `hasOwnProperty(`a ~u256, `b ~u256) { return `b }'),
+    C('~on `__proto__() { return 2 }'),
+    C('~on `f() { return 1 } ~on `f(`a ~u256) { return `a } ~on `f__1(`a ~u256) { return `a }'),
+    C('~on `f(`a ~u256) { return `a } ~on `f(`a ~u256) { return `a + 1 }'),
+    C('~on `g() { return `a }', '`a ~u256 1 `a ~u256 2'),
+    C('~on `f() { return 115792089237316195423570985008687907853269984665640564039457584007913129639935 }'),
+    C('~on `f() { return 115792089237316195423570985008687907853269984665640564039457584007913129639936 }'),
+    C('~on `f() { return 1000000000000000000000 + 4294967296 + 18446744073709551616 + 9007199254740993 }'),
+    C('~on `f() { return 0 + 1 + 255 + 256 + 65535 + 65536 }'),
+    C("~on `f() { return `xmbl.mayo.verify('0x123') }"),
+    C("~on `f() { return `xmbl.mayo.verify('0x') }"),
+    C("~on `f() { return `xmbl.mayo.verify('héllo ✓') }"),
+    C("~on `f() { return `xmbl.mayo.verify('0xABCDEF') + `xmbl.mayo.verify('0xabcdef') }"),
+    C('~on `f() { return (1.5 ~is ~decimal) }'),
+    C('~on `f() { return `zz }'),
+    C('~on `f() { return `foo(1) }'),
+    C('~on `f() { return `xmbl.foo() }'),
+    C('~on `f() { return `xmbl() }'),
+    C('~on `f() { return `xmbl.coord.read(0) }'),
+    C('~on `f() { `xmbl.coord.send(0) }'),
+    C("~on `f() { return `xmbl.cubic.verify('0x01') }"),
+    C("~on `f() { return `xmbl.cubic.verify('0x01', '0x02') }"),
+    C('~on `f() { return `xmbl.utxo.count(1) }'),
+    C('~on `f() { return `xmbl.utxo.count() }'),
+    C('~on `f() { return `xmbl.utxo.amount() }'),
+    C("~on `f() { return `xmbl.utxo.amount('0x0a') }"),
+    C('~on `f() { return `xmbl.utxo.amount(`xmbl.utxo.input_id(1)) }'),
+    C("~on `f() { return `xmbl.utxo.create('0x0a') }"),
+    C("~on `f(`n ~u256) { return `xmbl.utxo.create('0x0a', `n) }"),
+    C('~on `f() { return `xmbl.utxo.spend(`xmbl.utxo.input_id()) }'),
+    C('~on `f() { return `xmbl.utxo.spend(5) }'),
+    C('~on `f() { return `xmbl.utxo.bogus() }'),
+    C('~on `f() { return 1 }', '`b ~bytes 0'),
+    C('~on `f(`b ~bytes) { return 1 }'),
+    C('~on `f(`a ~i64) { return `a }'),
+    C('~on `f(`a ~decimal) { return 1 }'),
+    C('~on `f(`a ~u8, `b ~u16, `c ~u32, `d ~u64, `e ~u128, `g ~address, `h ~bool) { return `a + `b + `c + `d + `e }'),
+    C('~on `f(`x ~u256) { `y ~u256 `x !> 1 ? { 5 } | { `x }; return `y }'),
+    C('~on `f(`x ~u256) { `y ~u256 `x !> 1 ? { `z ~u256 1 } | { 2 }; return `y }'),
+    C('~on `f(`x ~u256) { return `x !> 1 ? 1 | `x !> 2 ? 2 | `x !> 3 ? 3 | 4 }'),
+    C('~on `f(`x ~u256) { `x !> 1 ? { `v = 1 } | `x !> 2 ? { `v = 2 } | { `v = 3 }; return `v }', '`v ~u256 0'),
+    C('~on `f(`x ~u256) { `x > 1 ? { `v = 1 }; return `v }', '`v ~u256 0'),
+    C('~on `f(`a ~u256, `b ~u256) { return (`a == `b) + (`a !== `b) + (`a > `b) + (`a < `b) + (`a !> `b) + (`a !< `b) }'),
+    C('~on `f(`a ~u256, `b ~u256) { return (`a & `b) + (`a | `b) + !`a + -`a + b~`a }'),
+    C('~on `f(`a ~u256, `b ~u256) { return `a b< 3 + `a b> `b }'),
+    C('~on `f(`a ~u256) { `s ~u256 0; ~for `i `a 10 { `s = `s + `i; ~for `j 1 `i { `s = `s + `j } }; return `s }'),
+    C("~event `Moved(`who ~address, `n ~u256) ~on `f(`n ~u256) { ~emit `Moved(1, `n); ~emit `Moved(2, `n); ~e 'nope ✓'; return `n }"),
+    C('~on `f() { ~e }'),
+    C('~on `f() { ~p 1 }'),
+    C('~on `f() { ~exit 1 }'),
+    C('~on `f() { `d ~deploy `E(); return 1 }'),
+    C('~on `f() { return { `a: 1 } }'),
+    C('~on `f() { return [1, 2] }'),
+    C("~on `f() { return 'str' }"),
+    C('~on `f() { return t }'),
+    C('~on `f() { return n }'),
+    C('~on `f() { ~fn `g() { return 1 } return 1 }'),
+    C('~on `f() { return `a.b }'),
+    C('~on `f() { return }'),
+    C('~on `f() { }'),
+    C(''),
+    C('~on `f() { return 1 }', '`a ~u256 7 `b ~u8 (3 + 4) `c ~bool t `d ~address 0'),
+    C('~on `f() { return 1 }', '`r ~decimal 1.05'),
+    C('~on `f() { return 1 }', '`x ~number 1'),
+    C('~on `f() { return 1 }', '`x ~i256 0'),
+    C('~on `f(`x ~number) { return 1 }'),
+    C('~on `f() { return `rand.next() + `clock.now() + `http.get(1) }'),
+    C('~on `f() { return `fs.x + `ai[1] }'),
+    C('~onsignal(`s) { ~p `s; `q ~number 1.25 }'),
+    C("~state { ~public { `a ~u256 1 } ~private { `b ~u256 2 } } ~perm `f ~rules 'ok' ~on `f() { return `a + `b }"),
+    '~contract `Two { ~on `f() { return 1 } }\n~contract `Three { ~on `g() { return 2 } }',
+    '`x ~u256 1\n~p `x',
+    '',
+    '~contract',
+    '~contract `X {',
+    C('~on `f() { return 1 ^ 2 }'),
+    C('~on `f() { return "dq" }'),
+    C('~on `f() { return ~ }'),
+    C("~on `f() { return 'unterminated }"),
+    C('~on `f(`a ~u256) { return `a\n}\n'),
+    '\n\n' + C('~on `f() {\n  return 1.5\n}') + '\n',
+    C("~on `f() { return `xmbl.utxo.create('BENEF01', `xmbl.utxo.amount(`xmbl.utxo.input_id(0))) + `xmbl.utxo.count() }"),
+    C('~on `f() { return `xmbl.coord.read(1, 2) + `xmbl.coord.read(4294967295, 0) }'),
+    C('~on `f(`a ~u256) { `xmbl.coord.send(1, `a, `a, `a, `a) }'),
+  ];
+  const corpus = new Set();
+  for (const f of files) for (const s of lngLiterals(readFileSync(f, 'utf8'))) if (typeof s === 'string' && s.includes('~contract')) corpus.add(s);
+  for (const e of edges) corpus.add(e);
+  const opts = [{}, { hostState: true }, { compose: true }, { crypto: true }, { utxo: true }, { hostState: true, compose: true, crypto: true, utxo: true }];
+  const tryIt = (f) => { try { return { ok: f() }; } catch (e) { return { error: e.message }; } };
+  // full bytes for a few modules (a byte diff then shows WHERE the port diverges); the rest carry sha256 + length
+  const fullHex = new Set([edges[0], edges[3], edges[44], edges[edges.length - 3]]);
+  const cases = [...corpus].map((src) => {
+    const compiled = opts.map((o) => {
+      const r = tryIt(() => lngCompile(src, o));
+      if (r.error !== undefined) return { error: r.error };
+      const b = Buffer.from(r.ok);
+      const out = { sha256: createHash('sha256').update(b).digest('hex'), len: b.length };
+      if (fullHex.has(src)) out.hex = b.toString('hex');
+      return out;
+    });
+    const lexed = tryIt(() => lngLex(src).map((t) => {
+      const o = { type: t.type, value: t.value, line: t.line };
+      if (t.space !== undefined) o.space = t.space;
+      return o;
+    }));
+    const det = tryIt(() => lngCheckDeterminism(src));
+    const gate = tryIt(() => { lngAssertDeterministic(src, 'WASM backend'); return true; });
+    const fields = tryIt(() => lngContractFields(src));
+    return { src, compiled, lex: lexed.error !== undefined ? { error: lexed.error } : { ok: lexed.ok },
+      determinism: det.error !== undefined ? { error: det.error } : { ok: det.ok },
+      gate: gate.error !== undefined ? { error: gate.error } : { ok: true },
+      fields: fields.error !== undefined ? { error: fields.error } : { ok: fields.ok } };
+  });
+  put('xmbl-storage-compute', 'lng', { opts, cases });
+}
+
+// ── identity: Cubic-SIG verify, as the contract crypto host calls it (env.xmbl_cubic_sig_verify) ──
+// The staged material arrives over the control socket as JSON with {"__bigint__":…} tags, revived exactly as
+// control-socket.js reviveBigInts does, then `!c.sig || !c.pk || !c.cubeContext` → 0, else cubic-sig.js verify. The
+// signatures are fixed (minted once by cubic-sig.js sign under the key below); tampered and malformed variants of them
+// pin every branch, including the TypeErrors JS throws on material that is not a BigInt.
+{
+  const T = (h) => ({ __bigint__: BigInt('0x' + h).toString() });
+  const revive = (v) => {
+    if (v === null || typeof v !== 'object') return v;
+    if (typeof v.__bigint__ === 'string') return BigInt(v.__bigint__);
+    if (Array.isArray(v)) return v.map(revive);
+    const o = {}; for (const k of Object.keys(v)) o[k] = revive(v[k]); return o;
+  };
+  const pk = { x: T('85fe2ca7a5758957ea811bd8e743d9cee6bc20072f1470a888c43a1091a8e8b'), y: T('6c24b94641fa44c371b757127afcba3652e884413ada780be21d0585190deeac') };
+  const ctxs = [
+    { cubeAddress: 'cube-0001', coordinates: [{ x: 1, y: 2, z: 3 }, { x: 4, y: 0, z: -1 }, { x: -2, y: 5, z: 2 }] },
+    { cubeAddress: 77, coordinates: [{ x: 1, y: 0, z: -1, magnitude: 3 }, { x: 0, y: 1, z: 1, magnitude: 1.5 }, { x: -1, y: -1, z: 0 }, { x: 9, y: 9, z: 9, magnitude: 'big' }] },
+    { coordinates: [{ x: 1, y: 1, z: 0 }, { x: 0, y: 1, z: 1 }, { x: 1, y: 0, z: 1 }] },
+  ];
+  const msgs = ['transfer 100 to BENEF01', 'hello', ''];
+  const sigs = [
+    ['ecdfbc3e2a800a82c32634426819fa9e6a8e79b7d98a5b98476b56026dfb77c', 'ea5849bfb19c5df00af5f5a16d7c7942a53dae608f47ac7cf6d5e6ba88095981', '9211d3b47caef684c8cf91472659144a1e5939b9e86e079eefe4a6eed7da3161'],
+    ['28be393033887d7ddd6ebc0a75f90e1cdf6c85c42917d5d408132454894d6f4', '1b72db4dca434f934eb5986d6fd676ba56dea0c5a5efa25fec04dfb8e8c40aed', '28703b7ab68f29f1bbd45d9b03e56cf65d31e0c48fcda63ba8e62f573722e87c'],
+    ['aca08d19c9b55a314cbef3c46df6500d5edf7838a492bed37c37dde643a5d6b3', 'fa9a2b4d267b8641918f647cc213e1bde5e7b2165671a1ef6b1f5e8f2e155a0c', '9ccd1bf100a2c866b965ec3bc0b6a93006f1d17999a783a20551dff129ba7780'],
+  ].map(([x, y, s]) => ({ R: { x: T(x), y: T(y) }, s: T(s) }));
+  const st = (i, patch = {}) => ({ sig: sigs[i], pk, cubeContext: ctxs[i], ...patch });
+  const J = (v) => JSON.parse(JSON.stringify(v));
+  const raw = [];
+  for (let i = 0; i < 3; i++) {
+    raw.push([msgs[i], st(i)]);
+    raw.push([msgs[i] + 'x', st(i)]);
+    raw.push([msgs[(i + 1) % 3], st(i)]);
+  }
+  const bump = (t) => ({ __bigint__: (BigInt(t.__bigint__) + 1n).toString() });
+  raw.push([msgs[0], st(0, { sig: { ...sigs[0], s: bump(sigs[0].s) } })]);
+  raw.push([msgs[0], st(0, { sig: { ...sigs[0], R: { ...sigs[0].R, y: bump(sigs[0].R.y) } } })]);
+  raw.push([msgs[0], st(0, { pk: { ...pk, x: bump(pk.x) } })]);
+  raw.push([msgs[0], st(0, { pk: sigs[1].R })]);
+  raw.push([msgs[0], st(0, { cubeContext: { ...ctxs[0], cubeAddress: 'cube-0002' } })]);
+  raw.push([msgs[0], st(0, { cubeContext: { ...ctxs[0], cubeAddress: undefined } })]);
+  raw.push([msgs[0], st(0, { cubeContext: { ...ctxs[0], coordinates: [ctxs[0].coordinates[1], ctxs[0].coordinates[0], ctxs[0].coordinates[2]] } })]);
+  raw.push([msgs[0], st(0, { cubeContext: { ...ctxs[0], coordinates: ctxs[0].coordinates.slice(0, 2) } })]);
+  raw.push([msgs[0], st(0, { cubeContext: { cubeAddress: 'cube-0001' } })]);
+  raw.push([msgs[0], st(0, { cubeContext: { ...ctxs[0], coordinates: [{ x: 1.5, y: 2, z: 3 }, ...ctxs[0].coordinates.slice(1)] } })]);
+  raw.push([msgs[0], st(0, { cubeContext: { ...ctxs[0], coordinates: [{ x: '1', y: 2, z: 3 }, ...ctxs[0].coordinates.slice(1)] } })]);
+  raw.push([msgs[1], st(1, { cubeContext: { ...ctxs[1], coordinates: ctxs[1].coordinates.map((c) => ({ ...c, magnitude: undefined })) } })]);
+  raw.push([msgs[1], st(1, { cubeContext: { ...ctxs[1], cubeAddress: '77' } })]);
+  raw.push([msgs[1], st(1, { cubeContext: { ...ctxs[1], cubeAddress: true } })]);
+  raw.push([msgs[1], st(1, { cubeContext: { ...ctxs[1], cubeAddress: null } })]);
+  raw.push([msgs[0], st(0, { sig: { ...sigs[0], s: 5 } })]);
+  raw.push([msgs[0], st(0, { sig: { ...sigs[0], s: 0 } })]);
+  raw.push([msgs[0], st(0, { sig: { ...sigs[0], s: '5' } })]);
+  raw.push([msgs[0], st(0, { sig: { R: sigs[0].R } })]);
+  raw.push([msgs[0], st(0, { sig: { ...sigs[0], R: { x: 1, y: 2 } } })]);
+  raw.push([msgs[0], st(0, { pk: { x: 1, y: 2 } })]);
+  raw.push([msgs[0], st(0, { sig: null })]);
+  raw.push([msgs[0], st(0, { pk: 0 })]);
+  raw.push([msgs[0], st(0, { cubeContext: '' })]);
+  raw.push([msgs[0], st(0, { sig: { ...sigs[0], R: null } })]);
+  raw.push([msgs[0], st(0, { sig: { ...sigs[0], s: { __bigint__: '0' } } })]);
+  raw.push([msgs[0], null]);
+  const cases = raw.map(([m, s]) => {
+    const staged = J(s ?? null);
+    const c = revive(staged);
+    const msg = Buffer.from(m, 'utf8');
+    let expect;
+    if (!c || !c.sig || !c.pk || !c.cubeContext) expect = { ok: false };
+    else { try { expect = { ok: cubicSigVerify(new Uint8Array(msg), c.sig, c.pk, c.cubeContext) }; } catch (e) { expect = { error: e.message }; } }
+    return { msg: msg.toString('hex'), staged, expect };
+  });
+  put('xmbl-identity', 'cubic_sig', { cases });
+}
+
+// ── storage-compute: XCL contracts — ContractHost (packages/contracts) over the real ComputeRuntime sandbox ──
+// Scripts of deploy / link / seed / call against one host and a real VerkleStateTree; after every op the vector holds
+// the outcome (result, raw and transaction write-sets, frames, utxo, or the error text) and the state root. A case
+// marked `loose` is one where V8 and wasmi word the failure differently (a malformed module, the time limit, a stack
+// overflow): there only the failure itself must match.
+{
+  const { ContractHost } = await import('../packages/contracts/src/xcl/contract-host.js');
+  const { ComputeRuntime } = await import('../packages/storage-compute/src/compute.js');
+  const UF = await import('../packages/contracts/src/xcl/utxo-fixtures.mjs');
+  const MAX_MEMORY = 256 * 65536, MAX_TIME = 3000;
+  const I32 = 0x7f, I64 = 0x7e, F64 = 0x7c;
+  const HDR = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+  const uleb = (n) => { const b = []; let v = n; do { let x = v & 0x7f; v = Math.floor(v / 128); if (v > 0) x |= 0x80; b.push(x); } while (v > 0); return b; };
+  const sleb = (n) => { const b = []; let more = true; let val = n | 0; while (more) { let byte = val & 0x7f; val >>= 7; if ((val === 0 && (byte & 0x40) === 0) || (val === -1 && (byte & 0x40) !== 0)) more = false; else byte |= 0x80; b.push(byte & 0xff); } return b; };
+  const wname = (s) => [...uleb(s.length), ...Array.from(s, (c) => c.charCodeAt(0))];
+  const sect = (id, body) => [id, ...uleb(body.length), ...body];
+  const vec = (items) => [...uleb(items.length), ...items.flat()];
+  const ftype = (p, r) => [0x60, ...uleb(p.length), ...p, ...uleb(r.length), ...r];
+  const func = (locals, instrs) => { const l = [...uleb(locals.length)]; for (const [c, t] of locals) l.push(...uleb(c), t); const body = [...l, ...instrs, 0x0b]; return [...uleb(body.length), ...body]; };
+  const imp = (m, n, t) => [...wname(m), ...wname(n), 0x00, ...uleb(t)];
+  const exp = (n, f) => [...wname(n), 0x00, ...uleb(f)];
+  const mod = (...s) => Uint8Array.from([...HDR, ...s.flat()]);
+  const C = (n) => [0x41, ...sleb(n)], G = (i) => [0x20, ...uleb(i)], CALL = (i) => [0x10, ...uleb(i)], DROP = 0x1a;
+
+  const COUNTER = mod(
+    sect(1, vec([ftype([I32], [I32]), ftype([I32, I32], [I32]), ftype([], [I32])])),
+    sect(2, vec([imp('env', 'xmbl_verkle_get', 0), imp('env', 'xmbl_verkle_set', 1)])),
+    sect(3, vec([[2]])), sect(7, vec([exp('increment', 2)])),
+    sect(10, vec([func([[1, I32]], [...C(0), ...CALL(0), ...C(1), 0x6a, 0x21, 0, ...C(0), ...G(0), ...CALL(1), DROP, ...G(0)])])),
+  );
+  const CALLER = mod(
+    sect(1, vec([ftype([], [I32])])), sect(2, vec([imp('env', 'xmbl_caller', 0)])),
+    sect(3, vec([[0]])), sect(7, vec([exp('who', 1)])), sect(10, vec([func([], [...CALL(0)])])),
+  );
+  // Plain exports for the argument coercions and the sandbox's own failures.
+  const PLAIN = mod(
+    sect(1, vec([ftype([I32], [I32]), ftype([I64], [I64]), ftype([F64], [F64]), ftype([], [I32, I32]), ftype([], []), ftype([I32, I32], [I32]), ftype([], [I32])])),
+    sect(3, vec([[0], [1], [2], [3], [4], [4], [5], [4], [6]])),
+    sect(5, vec([[0x01, 1, 8]])),
+    sect(7, vec([exp('memory', 0).map((b, i, a) => (i === a.length - 2 ? 0x02 : b)), exp('e32', 0), exp('e64', 1), exp('ef64', 2), exp('pair', 3), exp('trap', 4), exp('spin', 5), exp('div', 6), exp('deep', 7), exp('grow', 8)])),
+    sect(10, vec([
+      func([], [...G(0)]),
+      func([], [...G(0)]),
+      func([], [...G(0), 0x44, 0, 0, 0, 0, 0, 0, 0xf8, 0x3f, 0xa0]),
+      func([], [...C(7), ...C(-9)]),
+      func([], [0x00]),
+      func([], [0x03, 0x40, 0x0c, 0x00, 0x0b]),
+      func([], [...G(0), ...G(1), 0x6d]),
+      func([], [...CALL(7)]),
+      func([], [...C(3), 0x40, 0x00]),
+    ])),
+  );
+  const DENIED = mod(sect(1, vec([ftype([], [])])), sect(2, vec([imp('env', 'xmbl_spawn', 0)])), sect(3, vec([[0]])), sect(7, vec([exp('go', 1)])), sect(10, vec([func([], [])])));
+  const UNBOUNDED = mod(sect(1, vec([ftype([], [])])), sect(3, vec([[0]])), sect(5, vec([[0x00, 1]])), sect(7, vec([exp('go', 0)])), sect(10, vec([func([], [])])));
+  const TOO_BIG = mod(sect(1, vec([ftype([], [])])), sect(3, vec([[0]])), sect(5, vec([[0x01, 1, 0x80, 0x04]])), sect(7, vec([exp('go', 0)])), sect(10, vec([func([], [])])));
+  // i32 compose: PING writes slot0 and messages peer0; THROWER traps; SENDER writes then messages; READER mirrors a
+  // declared foreign slot; BADSEND messages a peer index that is not linked.
+  const T_GS = ftype([I32, I32], [I32]), T_1V = ftype([I32], []);
+  const PING = (v) => mod(sect(1, vec([T_GS, T_1V])), sect(2, vec([imp('env', 'xmbl_verkle_set', 0), imp('env', 'xmbl_send', 0)])), sect(3, vec([[1]])), sect(7, vec([exp('go', 2)])),
+    sect(10, vec([func([], [...C(0), ...C(v), ...CALL(0), DROP, ...C(0), ...G(0), ...CALL(1), DROP])])));
+  const THROWER = mod(sect(1, vec([ftype([I32], [])])), sect(3, vec([[0]])), sect(7, vec([exp('boom', 0)])), sect(10, vec([func([], [0x00])])));
+  const READER = mod(sect(1, vec([T_GS, ftype([], [I32])])), sect(2, vec([imp('env', 'xmbl_read', 0), imp('env', 'xmbl_verkle_set', 0)])), sect(3, vec([[1]])), sect(7, vec([exp('pull', 2)])),
+    sect(10, vec([func([], [...C(0), ...C(0), ...C(0), ...CALL(0), ...CALL(1), DROP, ...C(0), ...C(4), ...CALL(0)])])));
+  const BADSEND = mod(sect(1, vec([T_GS, ftype([], [I32])])), sect(2, vec([imp('env', 'xmbl_send', 0)])), sect(3, vec([[1]])), sect(7, vec([exp('go', 1)])),
+    sect(10, vec([func([], [...C(3), ...C(1), ...CALL(0)])])));
+
+  const ALU = lngCompile('~contract `A { ~on `add(`a ~u256, `b ~u256) { return `a + `b } ~on `sub(`a ~u256, `b ~u256) { return `a - `b } ~on `div(`a ~u256, `b ~u256) { return `a / `b } }');
+  const CNT = lngCompile('~contract `Counter { ~state { ~public { `count ~u256 0 } } ~on `inc(`by ~u256) { `count = `count + `by; return `count } }', { hostState: true });
+  const RECEIVER_SRC = "~contract `R {\n  ~state { ~public { `got ~u256 0 } }\n  ~on `take(`amount ~u256) { `got = `amount }\n}";
+  const SENDER_SRC = "~contract `S {\n  ~state { ~public { `sent ~u256 0 } }\n  ~on `fire(`amount ~u256) { `sent = `amount\n `xmbl.coord.send(0, `amount) }\n}";
+  const SENDER_BAD_SRC = "~contract `SB {\n  ~on `fire(`amount ~u256) { `xmbl.coord.send(5, `amount) }\n}";
+  const READER_SRC = "~contract `RD {\n  ~state { ~public { `mirror ~u256 0 } }\n  ~on `pull() { `mirror = `xmbl.coord.read(0, 1) }\n}";
+  const HOLDER2_SRC = "~contract `H2 {\n  ~state { ~public { `a ~u256 0\n `b ~u256 0 } }\n  ~on `seta(`v ~u256) { `a = `v }\n  ~on `setb(`v ~u256) { `b = `v }\n}";
+  const MSG = Buffer.from('transfer 100 to BENEF01', 'utf8');
+  const SIGS = lngCompile(`~contract \`Sigs { ~state { ~public { \`cubic ~u256 0 } } ~on \`check() { \`cubic = \`xmbl.cubic.verify('0x${MSG.toString('hex')}'); return \`cubic } }`, { hostState: true, crypto: true });
+  const T = (h) => ({ __bigint__: BigInt('0x' + h).toString() });
+  const cubicSig = {
+    sig: { R: { x: T('ecdfbc3e2a800a82c32634426819fa9e6a8e79b7d98a5b98476b56026dfb77c'), y: T('ea5849bfb19c5df00af5f5a16d7c7942a53dae608f47ac7cf6d5e6ba88095981') }, s: T('9211d3b47caef684c8cf91472659144a1e5939b9e86e079eefe4a6eed7da3161') },
+    pk: { x: T('85fe2ca7a5758957ea811bd8e743d9cee6bc20072f1470a888c43a1091a8e8b'), y: T('6c24b94641fa44c371b757127afcba3652e884413ada780be21d0585190deeac') },
+    cubeContext: { cubeAddress: 'cube-0001', coordinates: [{ x: 1, y: 2, z: 3 }, { x: 4, y: 0, z: -1 }, { x: -2, y: 5, z: 2 }] },
+  };
+
+  const BIG = { __bigint__: ((1n << 100n) + 7n).toString() };
+  const MASK = { __bigint__: ((1n << 256n) - 1n).toString() };
+  const revive = (v) => {
+    if (v === null || typeof v !== 'object') return v;
+    if (typeof v.__bigint__ === 'string') return BigInt(v.__bigint__);
+    if (Array.isArray(v)) return v.map(revive);
+    const o = {}; for (const k of Object.keys(v)) o[k] = revive(v[k]); return o;
+  };
+  const tag = (v) => {
+    if (typeof v === 'bigint') return { __bigint__: v.toString() };
+    if (v === undefined) return { __undefined__: true };
+    if (Array.isArray(v)) return v.map(tag);
+    if (v && typeof v === 'object') { const o = {}; for (const k of Object.keys(v)) o[k] = tag(v[k]); return o; }
+    return v;
+  };
+  const scripts = [];
+  const script = async (name, build) => {
+    const host = new ContractHost({ runtime: new ComputeRuntime({ maxMemory: MAX_MEMORY, maxTime: MAX_TIME }), state: new VerkleStateTree() });
+    const ops = [];
+    const ids = {};
+    const at = (r) => (r in ids ? ids[r] : r);
+    const run = async (op) => {
+      const o = { ...op };
+      let expect;
+      try {
+        if (op.op === 'deploy') {
+          const { id, coordinates } = host.deploy(Buffer.from(op.wasm, 'hex'), op.slots, op.opts);
+          ids[op.as] = id;
+          expect = { id, coordinates };
+        } else if (op.op === 'link') {
+          o.id = at(op.id);
+          if (op.peers) o.peers = op.peers.map((p) => ({ id: at(p.id), fn: p.fn }));
+          host.link(o.id, { peers: o.peers, reads: op.reads });
+          expect = { ok: true };
+        } else if (op.op === 'seed') {
+          await host.state.insert(op.key, op.value);
+          expect = { ok: true };
+        } else {
+          o.id = at(op.id);
+          const opts = revive(op.opts || {});
+          const out = await host.call(o.id, op.fn, revive(op.args), opts);
+          expect = { ok: true, result: tag(out.result), writes: tag(out.writes), allWrites: out.allWrites, frames: out.frames, utxo: out.utxo ?? null };
+        }
+      } catch (e) { expect = { error: e.message }; }
+      expect.root = host.state.getRoot();
+      delete o.as;
+      ops.push({ ...o, expect });
+    };
+    await build(run);
+    scripts.push({ name, ops });
+  };
+  const W = (b) => Buffer.from(b).toString('hex');
+
+  await script('slot abi', async (run) => {
+    await run({ op: 'deploy', as: 'c', wasm: W(COUNTER), slots: [0], opts: {} });
+    for (let i = 0; i < 3; i++) await run({ op: 'call', id: 'c', fn: 'increment', args: [] });
+    await run({ op: 'call', id: 'c', fn: 'nope', args: [] });
+    await run({ op: 'deploy', as: 'w', wasm: W(CALLER), slots: [], opts: {} });
+    for (const caller of [77, -5, '12', 4294967301, null, 2.9]) await run({ op: 'call', id: 'w', fn: 'who', args: [], opts: { caller } });
+    await run({ op: 'call', id: 'unknown', fn: 'who', args: [] });
+  });
+  await script('arguments and sandbox', async (run) => {
+    await run({ op: 'deploy', as: 'p', wasm: W(PLAIN), slots: [], opts: {} });
+    for (const a of [42, '42', ' 0x1f ', 3.7, -1, 4294967301, true, null, 'abc', [7], { __bigint__: '5' }]) await run({ op: 'call', id: 'p', fn: 'e32', args: [a] });
+    await run({ op: 'call', id: 'p', fn: 'e32', args: [] });
+    for (const a of [{ __bigint__: '-3' }, { __bigint__: '18446744073709551621' }, '12345678901234567890', '0x10', 5, true, null, 'x1', '']) await run({ op: 'call', id: 'p', fn: 'e64', args: [a] });
+    for (const a of [2, '2.25', null]) await run({ op: 'call', id: 'p', fn: 'ef64', args: [a] });
+    await run({ op: 'call', id: 'p', fn: 'pair', args: [] });
+    await run({ op: 'call', id: 'p', fn: 'trap', args: [] });
+    await run({ op: 'call', id: 'p', fn: 'div', args: [7, 0] });
+    await run({ op: 'call', id: 'p', fn: 'div', args: [-2147483648, -1] });
+    await run({ op: 'call', id: 'p', fn: 'div', args: [-7, 2] });
+    await run({ op: 'call', id: 'p', fn: 'grow', args: [] });
+    await run({ op: 'call', id: 'p', fn: 'spin', args: [], loose: true });
+    await run({ op: 'call', id: 'p', fn: 'deep', args: [], loose: true });
+    await run({ op: 'deploy', as: 'd', wasm: W(DENIED), slots: [], opts: {} });
+    await run({ op: 'call', id: 'd', fn: 'go', args: [] });
+    await run({ op: 'deploy', as: 'u', wasm: W(UNBOUNDED), slots: [], opts: {} });
+    await run({ op: 'call', id: 'u', fn: 'go', args: [] });
+    await run({ op: 'deploy', as: 't', wasm: W(TOO_BIG), slots: [], opts: {} });
+    await run({ op: 'call', id: 't', fn: 'go', args: [] });
+    await run({ op: 'deploy', as: 'x', wasm: '0061736d01000000ff', slots: [], opts: {} });
+    await run({ op: 'call', id: 'x', fn: 'go', args: [], loose: true });
+  });
+  await script('word abi', async (run) => {
+    await run({ op: 'deploy', as: 'a', wasm: W(ALU), slots: [], opts: { wordAbi: true } });
+    for (const args of [[7, 3], [BIG, BIG], ['5', 3], [MASK, 1], [3, 5], [6, 0], [1.5, 2], [null, 1], [MASK, MASK], [{ __bigint__: '-1' }, 0]]) {
+      await run({ op: 'call', id: 'a', fn: args === null ? 'add' : 'add', args });
+    }
+    await run({ op: 'call', id: 'a', fn: 'sub', args: [BIG, 7] });
+    await run({ op: 'call', id: 'a', fn: 'div', args: [MASK, 3] });
+    await run({ op: 'deploy', as: 'c', wasm: W(CNT), slots: [], opts: { byteState: true, wordAbi: true } });
+    await run({ op: 'call', id: 'c', fn: 'inc', args: [5] });
+    await run({ op: 'call', id: 'c', fn: 'inc', args: [{ __bigint__: '37' }] });
+    await run({ op: 'deploy', as: 'n', wasm: W(COUNTER), slots: [0], opts: { wordAbi: true } });
+    await run({ op: 'call', id: 'n', fn: 'increment', args: [1] });
+  });
+  await script('utxo', async (run) => {
+    const rec = (amount) => ({ from: 'genesis', to: 'alice', amount });
+    for (const [k, v] of [['u1', rec('100')], ['u2', rec('100')], ['u3', rec('100')], ['u4', rec('100')], ['u5', rec('30')], ['u6', rec('12')], ['u7', { from: 'a' }], ['u8', '55']]) await run({ op: 'seed', key: `utxo:${k}`, value: v });
+    await run({ op: 'deploy', as: 't', wasm: W(UF.TRANSFER), slots: [], opts: { utxoHost: true } });
+    await run({ op: 'call', id: 't', fn: 'transfer', args: [], opts: { inputs: ['u1'] } });
+    await run({ op: 'call', id: 't', fn: 'transfer', args: [], opts: { inputs: ['u1'] } });
+    await run({ op: 'call', id: 't', fn: 'transfer', args: [], opts: { inputs: ['nope'] } });
+    await run({ op: 'call', id: 't', fn: 'transfer', args: [], opts: { inputs: ['u7'] } });
+    await run({ op: 'call', id: 't', fn: 'transfer', args: [], opts: { inputs: ['u8'] } });
+    await run({ op: 'call', id: 't', fn: 'transfer', args: [], opts: {} });
+    await run({ op: 'deploy', as: 'f', wasm: W(UF.TRANSFER_FEE), slots: [], opts: { utxoHost: true } });
+    await run({ op: 'call', id: 'f', fn: 'transfer', args: [], opts: { inputs: ['u2'] } });
+    await run({ op: 'call', id: 'f', fn: 'transfer', args: [], opts: { inputs: ['u2'], fee: 10 } });
+    await run({ op: 'deploy', as: 's', wasm: W(UF.SPLIT), slots: [], opts: { utxoHost: true } });
+    await run({ op: 'call', id: 's', fn: 'transfer', args: [], opts: { inputs: ['u3'] } });
+    await run({ op: 'deploy', as: 'k', wasm: W(UF.CONSOLIDATE), slots: [], opts: { utxoHost: true } });
+    await run({ op: 'call', id: 'k', fn: 'transfer', args: [], opts: { inputs: ['u6', 'u5', 'u6', 'u4'] } });
+  });
+  await script('compose i32', async (run) => {
+    await run({ op: 'deploy', as: 'a', wasm: W(PING(1)), slots: [], opts: { composeHost: true } });
+    await run({ op: 'deploy', as: 'b', wasm: W(PING(2)), slots: [], opts: { composeHost: true } });
+    await run({ op: 'link', id: 'a', peers: [{ id: 'b', fn: 'go' }] });
+    await run({ op: 'link', id: 'b', peers: [{ id: 'a', fn: 'go' }] });
+    await run({ op: 'call', id: 'a', fn: 'go', args: [0], opts: { maxFrames: 6 } });
+    await run({ op: 'link', id: 'b', peers: [] });
+    await run({ op: 'call', id: 'a', fn: 'go', args: [9] });
+    await run({ op: 'deploy', as: 't', wasm: W(THROWER), slots: [], opts: {} });
+    await run({ op: 'link', id: 'b', peers: [{ id: 't', fn: 'boom' }] });
+    await run({ op: 'call', id: 'a', fn: 'go', args: [1] });
+    await run({ op: 'link', id: 'a', peers: [{ id: 'missing', fn: 'go' }] });
+    await run({ op: 'link', id: 'missing', peers: [] });
+    await run({ op: 'deploy', as: 'r', wasm: W(READER), slots: [], opts: { composeHost: true } });
+    await run({ op: 'link', id: 'r', peers: [{ id: 'b', fn: 'go' }], reads: [[0, 0]] });
+    await run({ op: 'call', id: 'r', fn: 'pull', args: [] });
+    await run({ op: 'link', id: 'r', reads: [[0, 0], [0, 4]] });
+    await run({ op: 'call', id: 'r', fn: 'pull', args: [] });
+    await run({ op: 'deploy', as: 'x', wasm: W(BADSEND), slots: [], opts: { composeHost: true } });
+    await run({ op: 'link', id: 'x', peers: [{ id: 'r', fn: 'pull' }] });
+    await run({ op: 'call', id: 'x', fn: 'go', args: [] });
+  });
+  await script('compose word', async (run) => {
+    await run({ op: 'deploy', as: 'r', wasm: W(lngCompile(RECEIVER_SRC, { hostState: true })), slots: [], opts: { byteState: true, wordAbi: true, fields: lngContractFields(RECEIVER_SRC) } });
+    await run({ op: 'deploy', as: 's', wasm: W(lngCompile(SENDER_SRC, { hostState: true, compose: true })), slots: [], opts: { byteState: true, wordAbi: true, composeHost: true } });
+    await run({ op: 'link', id: 's', peers: [{ id: 'r', fn: 'take' }] });
+    await run({ op: 'call', id: 's', fn: 'fire', args: [BIG] });
+    await run({ op: 'deploy', as: 'b', wasm: W(lngCompile(SENDER_BAD_SRC, { compose: true })), slots: [], opts: { wordAbi: true, composeHost: true } });
+    await run({ op: 'link', id: 'b', peers: [{ id: 'r', fn: 'take' }] });
+    await run({ op: 'call', id: 'b', fn: 'fire', args: [3] });
+    await run({ op: 'deploy', as: 'i', wasm: W(COUNTER), slots: [0], opts: {} });
+    await run({ op: 'link', id: 's', peers: [{ id: 'i', fn: 'increment' }] });
+    await run({ op: 'deploy', as: 'h', wasm: W(lngCompile(HOLDER2_SRC, { hostState: true })), slots: [], opts: { byteState: true, wordAbi: true, fields: lngContractFields(HOLDER2_SRC) } });
+    await run({ op: 'deploy', as: 'q', wasm: W(lngCompile(READER_SRC, { hostState: true, compose: true })), slots: [], opts: { byteState: true, wordAbi: true, composeHost: true } });
+    await run({ op: 'link', id: 'q', reads: [[0, 1]] });
+    await run({ op: 'link', id: 'q', peers: [{ id: 's', fn: 'fire' }], reads: [[0, 1]] });
+    await run({ op: 'link', id: 'q', peers: [{ id: 'r', fn: 'take' }], reads: [[0, 1]] });
+    await run({ op: 'link', id: 'q', peers: [{ id: 'h', fn: 'seta' }], reads: [[0, 2]] });
+    await run({ op: 'link', id: 'q', peers: [{ id: 'h', fn: 'seta' }], reads: [[0, 1]] });
+    await run({ op: 'call', id: 'q', fn: 'pull', args: [] });
+    await run({ op: 'call', id: 'h', fn: 'setb', args: [BIG] });
+    await run({ op: 'call', id: 'q', fn: 'pull', args: [] });
+    await run({ op: 'link', id: 'q', reads: [[0, 0]] });
+    await run({ op: 'call', id: 'q', fn: 'pull', args: [] });
+  });
+  await script('gated and crypto', async (run) => {
+    await run({ op: 'deploy', as: 'g', wasm: W(COUNTER), slots: [0], opts: { gated: true } });
+    await run({ op: 'call', id: 'g', fn: 'increment', args: [] });
+    await run({ op: 'deploy', as: 'v', wasm: W(SIGS), slots: [], opts: { byteState: true, wordAbi: true, cryptoHost: true } });
+    await run({ op: 'call', id: 'v', fn: 'check', args: [], opts: { crypto: { cubicSig } } });
+    await run({ op: 'call', id: 'v', fn: 'check', args: [], opts: { crypto: { cubicSig: { ...cubicSig, pk: cubicSig.sig.R } } } });
+    await run({ op: 'call', id: 'v', fn: 'check', args: [] });
+    await run({ op: 'call', id: 'v', fn: 'check', args: [], opts: { crypto: { cubicSig: { ...cubicSig, sig: { ...cubicSig.sig, R: { x: 1, y: 2 } } } } } });
+    await run({ op: 'deploy', as: 'n', wasm: W(SIGS), slots: [], opts: { byteState: true, wordAbi: true } });
+    await run({ op: 'call', id: 'n', fn: 'check', args: [], opts: { crypto: { cubicSig } } });
+  });
+  put('xmbl-storage-compute', 'xcl', { maxMemory: MAX_MEMORY, maxTime: MAX_TIME, scripts });
 }
 
 if (CHECK && drift) { console.log(`\n${drift} vector file(s) drifted from the JS reference — run node scripts/gen-rust-vectors.mjs`); process.exit(1); }

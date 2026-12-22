@@ -167,3 +167,78 @@ fn canon_digest_matches_js() {
         }
     }
 }
+
+/// Consensus v2 (`XPC_CONSENSUS_V2=1`): a local count seals nothing; `sealAgreedBlocks` seals an agreed nine into a
+/// face queued for L2, `sealAgreedCube` makes three agreed faces one cube, and a reopen replays both from the seal
+/// stamps (`_replaySeals`), with a face not yet in a cube back in the L2 queue.
+#[test]
+fn consensus_v2_agreed_seal_and_replay() {
+    let tx = |i: usize| {
+        let t = json!({ "type": "anchor", "event": "task.created", "hash": format!("{i:064x}"), "ts": i, "from": "a" });
+        xmbl_cubic_ledger::tx_validator::micromine_tx(&t).unwrap()
+    };
+    let mut l = Ledger::open(MemKv::default(), Box::new(|| 1_700_000_000_000.0));
+    l.set_consensus_v2(true);
+    let mut noop = |_: &mut Value| {};
+    for i in 0..27 {
+        match l.add_transaction(&tx(i), "t", &mut noop).unwrap() {
+            Added::Pooled { sealed_faces, .. } => assert_eq!(sealed_faces, 0),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(l.pool_len(), 27);
+    assert!(l.take_sealed().is_empty());
+    let members = l.pool_members();
+    // fewer than nine agreed ids seal nothing
+    let few: Vec<String> = members.iter().take(8).map(|m| m.0.clone()).collect();
+    assert_eq!(l.seal_agreed_blocks(&few).unwrap(), None);
+    let mut roots = Vec::new();
+    for chunk in members.chunks(9) {
+        let ids: Vec<String> = chunk.iter().map(|m| m.0.clone()).collect();
+        roots.push(l.seal_agreed_blocks(&ids).unwrap().expect("a face"));
+    }
+    assert_eq!(l.pool_len(), 0);
+    assert_eq!(l.take_sealed().len(), 27);
+    assert_eq!(l.pending_face_roots(), roots);
+    assert_eq!(l.pending_face_ids(&roots[0]).unwrap().len(), 9);
+    assert!(l.kv.0.contains_key("pool:pendingfaces"));
+    assert_eq!(l.cubes_len(), 0);
+
+    // two faces survive a reopen in the L2 queue
+    let mut l = Ledger::open(l.kv, Box::new(|| 1_700_000_000_000.0));
+    assert!(l.replay().is_some_and(|r| r.ok), "{:?}", l.replay());
+    assert_eq!(l.pending_face_roots(), roots);
+    assert_eq!(l.blocks_len(), 27);
+
+    let mut events = Vec::new();
+    let mut hook = |e: &mut Value| events.push(e.clone());
+    let id = l
+        .seal_agreed_cube(&roots, &mut hook)
+        .unwrap()
+        .expect("a cube");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["cubeId"], json!(id));
+    assert!(l.pending_face_roots().is_empty());
+    assert_eq!(l.cubes_len(), 1);
+    assert_eq!(l.seal_agreed_cube(&roots, &mut noop).unwrap(), None);
+    let snap = l.snapshot();
+
+    // the cube replays: same cube, no face left pending, nothing re-emitted
+    let mut l = Ledger::open(l.kv, Box::new(|| 1_700_000_000_000.0));
+    assert!(l.replay().is_some_and(|r| r.ok), "{:?}", l.replay());
+    assert_eq!(l.cubes_len(), 1);
+    assert!(l.pending_face_roots().is_empty());
+    assert_eq!(l.pool_len(), 0);
+    assert!(l.take_sealed().is_empty());
+    let mut got = l.snapshot();
+    let mut want = snap;
+    assert_eq!(got["agreed_cubes"][0]["id"], json!(id), "{got}");
+    assert_eq!(
+        got["agreed_cubes"][0]["faces"].as_array().map(Vec::len),
+        Some(3)
+    );
+    assert!(got.get("pending_faces").is_none());
+    got["replay"] = Value::Null;
+    want["replay"] = Value::Null;
+    assert_eq!(got, want);
+}

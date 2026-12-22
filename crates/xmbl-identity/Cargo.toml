@@ -17,6 +17,9 @@ default = []
 # MAYO-1 signatures: builds the vendored MAYO-C under `mayo-c/` (the same sources and defines as the JS WASM
 # artifact in packages/identity/mayo-cube) with the `cc` crate, so it needs a C compiler.
 mayo = ["dep:cc"]
+# Settlement key release (settlement.js sealChainKey): secp256k1 and ed25519 account keys for evm, bitcoin, solana and
+# sui, sealed to a PQ-Cubic-LWE public key.
+settlement = ["dep:k256", "dep:ed25519-dalek", "dep:sha3", "dep:blake2", "dep:ripemd", "dep:rand_core"]
 
 [build-dependencies]
 cc = { version = "1", optional = true }
@@ -28,8 +31,16 @@ serde.workspace = true
 # exactly as JS reads them. Both are set here, not inherited, so this crate is right when built on its own.
 serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
 hex = "0.4"
+num-bigint = "0.4"
+num-traits = "0.2"
 base64 = "0.22"
 hkdf = "0.12"
 aes-gcm = "0.10"
 p384 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
+k256 = { version = "0.13", optional = true, default-features = false, features = ["arithmetic", "std"] }
+ed25519-dalek = { version = "2", optional = true }
+sha3 = { version = "0.10", optional = true }
+blake2 = { version = "0.10", optional = true }
+ripemd = { version = "0.1", optional = true }
+rand_core = { version = "0.6", optional = true, features = ["getrandom"] }
