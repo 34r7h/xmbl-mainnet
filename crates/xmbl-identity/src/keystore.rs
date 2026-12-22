@@ -7,9 +7,13 @@
 //! associated data, so a record moved to another agent id does not open.
 //!
 //! The master key is 32 bytes, from `HANDOFF_XMBL_MASTER_KEY` (64 hex digits, else base64), else the file
-//! `~/.handoff/keys/xmbl-master.key`, else the legacy `~/.handoff/xmbl-master.key`. ⛔ This module only reads it. The
-//! JS keystore creates it on a box's first keygen; a second reader that minted its own would leave every identity on
-//! the box sealed under a key nothing else has.
+//! `~/.handoff/keys/xmbl-master.key`, else the legacy `~/.handoff/xmbl-master.key`. [`load_master_key`] only reads it;
+//! [`ensure_master_key`] creates it on a box's first keygen exactly as the JS keystore does: one exclusive create of
+//! the final path, so two first keygens racing (JS or Rust) agree on one key, the loser adopting the winner's. A
+//! creator that wrote a temp file and renamed would leave every identity the other sealed under a key nothing has.
+//!
+//! [`ensure_identity_at_path`] (feature `mayo`) is `ensureIdentityAtPath`: create-once, 0600, a record that exists is
+//! never regenerated, and one missing a field is refused rather than overwritten.
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -74,7 +78,7 @@ pub fn master_key_path(home: &Path) -> PathBuf {
 
 /// The machine master key, in the JS keystore's order: `HANDOFF_XMBL_MASTER_KEY`, then the file `path` when one is
 /// given (a node whose keystore sits under its own master key), then the master key file under the home directory.
-/// Never creates one.
+/// Never creates one ([`ensure_master_key`] does).
 pub fn load_master_key(path: Option<&Path>) -> Result<[u8; MASTER_KEY_BYTES], String> {
     if let Ok(s) = std::env::var("HANDOFF_XMBL_MASTER_KEY") {
         if !s.trim().is_empty() {
@@ -93,7 +97,7 @@ pub fn load_master_key(path: Option<&Path>) -> Result<[u8; MASTER_KEY_BYTES], St
     match std::fs::read_to_string(&p) {
         Ok(s) => decode_master_key(&s).map_err(|e| format!("{}: {e}", p.display())),
         Err(e) => Err(format!(
-            "no master key at {} ({e}); this node does not create one: the JS keystore creates it with the identity",
+            "no master key at {} ({e}); one is created with the box's first identity",
             p.display()
         )),
     }
@@ -186,6 +190,221 @@ pub fn decrypt_secret(
                 .to_string()
         })?;
     String::from_utf8(pt).map_err(|_| "secret is not UTF-8".to_string())
+}
+
+fn random_bytes<const N: usize>() -> Result<[u8; N], String> {
+    let mut b = [0u8; N];
+    getrandom::getrandom(&mut b).map_err(|e| format!("no system randomness: {e}"))?;
+    Ok(b)
+}
+
+fn b64(b: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(b)
+}
+
+/// Seal `plaintext` for `agent_id` under `master`: the JS `encryptSecret` envelope, fresh salt and iv.
+pub fn encrypt_secret(
+    plaintext: &str,
+    master: &[u8; MASTER_KEY_BYTES],
+    agent_id: &str,
+) -> Result<Value, String> {
+    let salt = random_bytes::<16>()?;
+    let iv = random_bytes::<12>()?;
+    let key = kek(master, &salt, agent_id);
+    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| e.to_string())?;
+    let mut ct = cipher
+        .encrypt(
+            &Nonce::from(iv),
+            Payload {
+                msg: plaintext.as_bytes(),
+                aad: agent_id.as_bytes(),
+            },
+        )
+        .map_err(|_| "secret does not seal".to_string())?;
+    let tag = ct.split_off(ct.len() - 16);
+    Ok(serde_json::json!({
+        "v": 1, "alg": "AES-256-GCM", "kdf": "HKDF-SHA256",
+        "salt": b64(&salt), "iv": b64(&iv), "tag": b64(&tag), "ct": b64(&ct),
+    }))
+}
+
+#[cfg(unix)]
+fn chmod600(p: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("{}: {e}", p.display()))
+}
+
+#[cfg(not(unix))]
+fn chmod600(_: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+fn create_600(p: &Path) -> std::io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o.open(p)
+}
+
+/// The machine master key as the JS keystore's `loadMasterKey` resolves it, creating it on first use:
+/// `HANDOFF_XMBL_MASTER_KEY`, else the file at `path` (or the default under the home directory), else a fresh key
+/// written there with one exclusive create (0600, base64 and a newline). A create that loses the race to another
+/// first keygen adopts the key the winner wrote.
+pub fn ensure_master_key(path: Option<&Path>) -> Result<[u8; MASTER_KEY_BYTES], String> {
+    use std::io::Write as _;
+    if let Ok(s) = std::env::var("HANDOFF_XMBL_MASTER_KEY") {
+        if !s.trim().is_empty() {
+            return decode_master_key(&s).map_err(|e| format!("HANDOFF_XMBL_MASTER_KEY: {e}"));
+        }
+    }
+    let p = match path {
+        Some(p) => p.to_path_buf(),
+        None => master_key_path(
+            &std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(PathBuf::from)
+                .ok_or("no home directory to keep the master key under")?,
+        ),
+    };
+    if p.exists() {
+        chmod600(&p)?;
+        let s = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+        return decode_master_key(&s).map_err(|e| format!("{}: {e}", p.display()));
+    }
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+    }
+    let key = random_bytes::<MASTER_KEY_BYTES>()?;
+    match create_600(&p) {
+        Ok(mut f) => {
+            f.write_all(format!("{}\n", b64(&key)).as_bytes())
+                .and_then(|_| f.sync_all())
+                .map_err(|e| format!("{}: {e}", p.display()))?;
+            chmod600(&p)?;
+            Ok(key)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            // Lost the create race: the winner's bytes land within microseconds of its create.
+            let mut last = String::from("empty file");
+            for _ in 0..200 {
+                match std::fs::read_to_string(&p) {
+                    Ok(s) if !s.trim().is_empty() => {
+                        let k =
+                            decode_master_key(&s).map_err(|e| format!("{}: {e}", p.display()))?;
+                        chmod600(&p)?;
+                        return Ok(k);
+                    }
+                    Ok(_) => {}
+                    Err(e) => last = e.to_string(),
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(format!(
+                "master key at {} unreadable after wait: {last}",
+                p.display()
+            ))
+        }
+        Err(e) => Err(format!("{}: {e}", p.display())),
+    }
+}
+
+/// What [`ensure_identity_at_path`] found or made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ensured {
+    /// The record's address.
+    pub address: String,
+    /// The base64 public key.
+    pub public_key: String,
+    /// Whether this call minted the record.
+    pub created: bool,
+}
+
+/// `ensureIdentityAtPath`: the record at `<dir>/<agent_id>/xmbl.json` if there is one (0600 enforced, never
+/// regenerated; one missing `public_key`, `address` or `secret_key_encrypted` is refused, not overwritten), else a
+/// fresh MAYO keypair sealed under the machine master key ([`ensure_master_key`]) and written atomically 0600, in
+/// the JS record's shape. `created_at` is the caller's `new Date().toISOString()`.
+#[cfg(feature = "mayo")]
+pub fn ensure_identity_at_path(
+    identity_path: &Path,
+    master_key_path: Option<&Path>,
+    created_at: &str,
+) -> Result<Ensured, String> {
+    use std::io::Write as _;
+    let agent_id = agent_id_of(identity_path)?;
+    if identity_path.exists() {
+        let raw = std::fs::read_to_string(identity_path)
+            .map_err(|e| format!("{}: {e}", identity_path.display()))?;
+        let rec: Value = serde_json::from_str(&raw)
+            .map_err(|e| format!("{}: not JSON: {e}", identity_path.display()))?;
+        // JS `!rec[k]`: missing, null, false, 0, NaN and "" are all missing.
+        let field = |k: &str| match &rec[k] {
+            Value::Null | Value::Bool(false) => false,
+            Value::String(s) => !s.is_empty(),
+            Value::Number(n) => n.as_f64() != Some(0.0),
+            _ => true,
+        };
+        if !field("public_key") || !field("address") || !field("secret_key_encrypted") {
+            return Err(format!(
+                "{} exists but is missing fields; refusing to overwrite",
+                identity_path.display()
+            ));
+        }
+        chmod600(identity_path)?;
+        let s = |k: &str| match &rec[k] {
+            Value::String(s) => s.clone(),
+            v => v.to_string(),
+        };
+        return Ok(Ensured {
+            address: s("address"),
+            public_key: s("public_key"),
+            created: false,
+        });
+    }
+    let master = ensure_master_key(master_key_path)?;
+    let (pk, sk) = crate::mayo::keypair()?;
+    let (public_key, secret) = (b64(&pk), b64(&sk));
+    let address = crate::address_of(&public_key)?.0;
+    let record = serde_json::json!({
+        "version": 1,
+        "agent_id": agent_id,
+        "address": address,
+        "public_key": public_key,
+        "secret_key_encrypted": encrypt_secret(&secret, &master, &agent_id)?,
+        "created_at": created_at,
+    });
+    let text = serde_json::to_string_pretty(&record).map_err(|e| e.to_string())? + "\n";
+    let dir = identity_path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let tmp = dir.join(format!(
+        ".xmbl.json.tmp-{}-{}",
+        std::process::id(),
+        hex::encode(random_bytes::<4>()?)
+    ));
+    let write = || -> std::io::Result<()> {
+        let mut f = create_600(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()
+    };
+    if let Err(e) = write() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("{}: {e}", tmp.display()));
+    }
+    std::fs::rename(&tmp, identity_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("{}: {e}", identity_path.display())
+    })?;
+    chmod600(identity_path)?;
+    Ok(Ensured {
+        address,
+        public_key,
+        created: true,
+    })
 }
 
 /// A keystore record read from disk.

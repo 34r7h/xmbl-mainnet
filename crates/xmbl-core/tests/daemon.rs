@@ -167,6 +167,30 @@ fn daemon_serves_storage_and_compute() {
     let st = ok(&sock, json!({ "op": "status" }));
     let peer_id = st["peer_id"].as_str().unwrap().to_string();
     assert_eq!(st["implementation"], json!("rust"));
+    // The version proof, in the JS node's shape: `versions.core` and the running code's digest (the binary's sha256).
+    let exe = std::fs::read(BIN).unwrap();
+    let digest: String = <sha2::Sha256 as sha2::Digest>::digest(&exe)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(
+        st["versions"]["core"],
+        json!(env!("CARGO_PKG_VERSION")),
+        "{st}"
+    );
+    assert_eq!(
+        st["versions"]["storage-compute"],
+        json!(env!("CARGO_PKG_VERSION"))
+    );
+    assert_eq!(
+        st["build"],
+        json!(digest),
+        "status.build is the binary's sha256"
+    );
+    let rel = ok(&sock, json!({ "op": "release" }));
+    assert_eq!(rel["versions"], st["versions"]);
+    assert_eq!(rel["build"]["digest"], json!(digest), "{rel}");
+    assert_eq!(rel["suspended"], Value::Null);
     assert_eq!(ok(&sock, json!({ "op": "roles" }))["roles"], roles);
     let addrs = ok(&sock, json!({ "op": "addrs" }));
     let addr = addrs["addrs"][0].as_str().unwrap().to_string();
@@ -174,11 +198,15 @@ fn daemon_serves_storage_and_compute() {
         addr.contains("/tcp/") && addr.ends_with(&format!("/p2p/{peer_id}")),
         "{addr}"
     );
-    assert!(!addrs["addrs"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|a| a.as_str().unwrap().contains("/ws")));
+    // The `/ws` listen address is listened on too.
+    assert!(
+        addrs["addrs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a.as_str().unwrap().ends_with(&format!("/ws/p2p/{peer_id}"))),
+        "{addrs}"
+    );
     let cap = ok(&sock, json!({ "op": "compute_capacity" }));
     assert_eq!(cap["totalSlots"], json!(4), "{cap}");
     assert_eq!(cap["leases"], json!([]));
@@ -543,10 +571,15 @@ struct JsGossip {
 
 impl JsGossip {
     fn spawn(script: &Path, address: &str) -> JsGossip {
+        Self::spawn_with(script, address, &[])
+    }
+
+    fn spawn_with(script: &Path, address: &str, env: &[(&str, &str)]) -> JsGossip {
         use std::io::BufRead;
         let mut child = Command::new("node")
             .arg(script)
             .env("JS_ADDRESS", address)
+            .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -899,6 +932,121 @@ impl Drop for JsIdentity {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// A node started with no keystore record and no master key on the box mints both as the JS node's
+/// `ensureIdentityAtPath` would (create-once, 0600), signs and announces as that identity, and the JS keystore opens
+/// the record and signs with it. A restart keeps the identity; a record missing a field is never overwritten.
+#[test]
+fn daemon_mints_its_identity_as_the_js_keystore_would() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(mut js) = js_identity() else { return };
+    let root = scratch("mint");
+    let roles = json!({ "storage": true, "compute": false, "validate": false, "lead": false, "contracts": false });
+    let mut cfg: Value =
+        serde_json::from_str(&std::fs::read_to_string(write_config(&root, "m", roles)).unwrap())
+            .unwrap();
+    let id = root.join("agents/agent-m/xmbl.json");
+    cfg["identity_path"] = json!(id.display().to_string());
+    let cfg_path = root.join("m.json");
+    std::fs::write(&cfg_path, cfg.to_string()).unwrap();
+    let sock = root.join("m/node.sock");
+    let cmd = || {
+        let mut c = node_cmd(&cfg_path, &root.join("m.lock"), "start");
+        c.env("HOME", &root).env_remove("HANDOFF_XMBL_MASTER_KEY");
+        c
+    };
+    let kf = root.join(".handoff/xmbl-master.key");
+    assert!(!kf.exists() && !id.exists());
+
+    let run = start_cmd(cmd(), &sock);
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!((mode(&kf), mode(&id)), (0o600, 0o600));
+    let rec: Value = serde_json::from_str(&std::fs::read_to_string(&id).unwrap()).unwrap();
+    let keys: Vec<&str> = rec
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "version",
+            "agent_id",
+            "address",
+            "public_key",
+            "secret_key_encrypted",
+            "created_at"
+        ]
+    );
+    assert_eq!(rec["agent_id"], json!("agent-m"));
+    assert_eq!(rec["secret_key_encrypted"]["alg"], json!("AES-256-GCM"));
+    let s = ok(&sock, json!({ "op": "signing" }));
+    assert_eq!(s["can_sign"], json!(true), "{s}");
+    assert_eq!(s["address"], rec["address"]);
+    let st = ok(&sock, json!({ "op": "status" }));
+    assert_eq!(st["address"], rec["address"]);
+    assert_eq!(
+        ok(&sock, json!({ "op": "presence" }))["announcing"],
+        json!(true)
+    );
+    let ch = ok(&sock, json!({ "op": "chain" }));
+    assert!(xmbl_identity::mayo::verify_b64(
+        ch["stmt"].as_str().unwrap().as_bytes(),
+        ch["sig"].as_str().unwrap(),
+        rec["public_key"].as_str().unwrap()
+    ));
+    drop(run);
+
+    // The JS keystore opens it under the master key the node created, and what it signs the record's key verifies.
+    let master: String =
+        xmbl_identity::keystore::decode_master_key(&std::fs::read_to_string(&kf).unwrap())
+            .unwrap()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+    let before = std::fs::read(&id).unwrap();
+    let j = js.call(json!({ "op": "ensure_at_path", "path": id, "master": master }));
+    assert_eq!(
+        std::fs::read(&id).unwrap(),
+        before,
+        "the JS keystore left it as it was"
+    );
+    assert_eq!(
+        (&j["address"], &j["publicKey"]),
+        (&rec["address"], &rec["public_key"])
+    );
+    let msg = b64(b"minted in rust");
+    let sig = js.call(json!({ "op": "sign", "msg": msg, "sk": j["privateKey"] }));
+    assert!(xmbl_identity::mayo::verify_b64(
+        b"minted in rust",
+        sig["sig"].as_str().unwrap(),
+        rec["public_key"].as_str().unwrap()
+    ));
+
+    // A restart is the same identity: nothing is minted twice.
+    let key_before = std::fs::read(&kf).unwrap();
+    let run = start_cmd(cmd(), &sock);
+    assert_eq!(
+        ok(&sock, json!({ "op": "status" }))["address"],
+        rec["address"]
+    );
+    drop(run);
+    assert_eq!(std::fs::read(&id).unwrap(), before);
+    assert_eq!(std::fs::read(&kf).unwrap(), key_before);
+
+    // ensure_identity_at_path refuses a record missing a field, and leaves it as it was.
+    let broken = root.join("agents/agent-b/xmbl.json");
+    std::fs::create_dir_all(broken.parent().unwrap()).unwrap();
+    std::fs::write(&broken, r#"{"address":"xmb0","public_key":""}"#).unwrap();
+    let e = xmbl_identity::keystore::ensure_identity_at_path(&broken, Some(&kf), "t").unwrap_err();
+    assert!(e.contains("missing fields"), "{e}");
+    assert_eq!(
+        std::fs::read_to_string(&broken).unwrap(),
+        r#"{"address":"xmb0","public_key":""}"#
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -2405,7 +2553,8 @@ fn daemon_validates_leads_and_seals_submitted_txs() {
         let mut c = node_cmd(cfg, &root.join(lock), "start");
         c.env("HOME", &root)
             .env("HANDOFF_XMBL_MASTER_KEY", &master)
-            .env("XMBL_MDNS", "0");
+            .env("XMBL_MDNS", "0")
+            .env("XZK_COMMIT", "1");
         c
     };
     let (cfg_a, sock_a, made_a) = node("agent-a", json!({}));
@@ -2529,6 +2678,48 @@ fn daemon_validates_leads_and_seals_submitted_txs() {
     assert!(seen.contains(&first.as_str()), "{v}");
     assert_eq!(v["validations"][0]["validator"], made_a["address"]);
 
+    // XZK_COMMIT=1: each sealed face is committed and proved off the ledger thread
+    let faces = ch["cube_curve"]["faces_sealed_since_boot"]
+        .as_u64()
+        .unwrap();
+    let until = Instant::now() + Duration::from_secs(300);
+    let mut zk = ok(&sock_a, json!({ "op": "zk" }));
+    while Instant::now() < until && zk["count"].as_u64() < Some(faces) {
+        std::thread::sleep(Duration::from_millis(500));
+        zk = ok(&sock_a, json!({ "op": "zk" }));
+    }
+    assert_eq!(zk["enabled"], json!(true), "{zk}");
+    assert_eq!(zk["count"].as_u64(), Some(faces), "{zk}");
+    assert_eq!(zk["verified"], zk["count"], "{zk}");
+    let rec = &zk["recent"][0];
+    let keys: Vec<&str> = rec
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "faceIndex",
+            "cubeId",
+            "rootP",
+            "rootC",
+            "verified",
+            "blocks",
+            "at"
+        ],
+        "{rec}"
+    );
+    assert_eq!(rec["blocks"], json!(9), "{rec}");
+    assert!(
+        rec["cubeId"].as_str().unwrap().starts_with("cube#"),
+        "{rec}"
+    );
+    assert_eq!(rec["rootP"].as_str().unwrap().len(), 64, "{rec}");
+    let one = ok(&sock_a, json!({ "op": "zk", "limit": 1 }));
+    assert_eq!(one["recent"].as_array().unwrap().len(), 1, "{one}");
+
     // the mempool is on disk: a restart on the same data restores it
     let tx_count = ch["tx_count"].clone();
     assert_eq!(
@@ -2539,6 +2730,11 @@ fn daemon_validates_leads_and_seals_submitted_txs() {
     let a = start_cmd(cmd(&cfg_a, "a.lock"), &sock_a);
     let ch = ok(&sock_a, json!({ "op": "chain" }));
     assert_eq!(ch["tx_count"], tx_count, "{ch}");
+    // a face the boot replays was committed when it was sealed
+    assert_eq!(
+        ok(&sock_a, json!({ "op": "zk" })),
+        json!({ "ok": true, "enabled": true, "count": 0, "verified": 0, "recent": [] })
+    );
     assert!(
         ch["cube_curve"]["blocks_persisted"].as_u64() >= Some(9),
         "{ch}"
@@ -2729,8 +2925,8 @@ fn daemon_runs_contracts() {
     for h in ["zk", "he", "fhe", "air"] {
         assert_eq!(
             caps["hosts"][h],
-            json!(false),
-            "{h}: not carried by the Rust node"
+            json!("wasm"),
+            "{h}: carried as on a JS node"
         );
     }
     assert_eq!(caps["wasm_max_bytes"], json!(262144));
@@ -3695,5 +3891,232 @@ fn daemon_pubsub_and_compute_jobs_with_a_js_node() {
     assert!(x["compute"]["jobs_run"].as_u64().unwrap() >= 1, "{x}");
     drop(js);
     drop(a);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Wait up to `secs` for `sock`'s peers to include `peer`.
+fn sees_peer(sock: &Path, peer: &Value, secs: u64) -> bool {
+    let until = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < until {
+        if ok(sock, json!({ "op": "peers" }))["peers"]
+            .as_array()
+            .unwrap()
+            .contains(peer)
+        {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
+/// The port of the first `/ws` address in `addrs`.
+fn ws_port(addrs: &Value) -> u16 {
+    let a = addrs
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|a| a.as_str())
+        .find(|a| a.contains("/ws"))
+        .unwrap_or_else(|| panic!("no /ws address in {addrs}"));
+    let i = a.find("/tcp/").unwrap() + 5;
+    a[i..].split('/').next().unwrap().parse().unwrap()
+}
+
+/// A throwaway CA and a `localhost` server certificate it signed (CA, leaf key, leaf cert), or `None` without openssl
+/// — a failure under XMBL_INTEROP_REQUIRED=1.
+fn test_certs(dir: &Path) -> Option<(PathBuf, PathBuf, PathBuf)> {
+    let p = |f: &str| dir.join(f).display().to_string();
+    std::fs::write(
+        dir.join("leaf.ext"),
+        "subjectAltName=DNS:localhost\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n",
+    )
+    .unwrap();
+    let steps: [Vec<String>; 3] = [
+        [
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .chain(["-keyout".into(), p("ca.key"), "-out".into(), p("ca.pem")])
+        .chain(["-days", "2", "-subj", "/CN=xmbl-test-ca"].map(String::from))
+        .collect(),
+        [
+            "req",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .chain([
+            "-keyout".into(),
+            p("leaf.key"),
+            "-out".into(),
+            p("leaf.csr"),
+        ])
+        .chain(["-subj", "/CN=localhost"].map(String::from))
+        .collect(),
+        [
+            "x509",
+            "-req",
+            "-in",
+            &p("leaf.csr"),
+            "-CA",
+            &p("ca.pem"),
+            "-CAkey",
+            &p("ca.key"),
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .chain(["-CAcreateserial".into(), "-out".into(), p("leaf.pem")])
+        .chain(["-days".into(), "2".into(), "-extfile".into(), p("leaf.ext")])
+        .collect(),
+    ];
+    for args in steps {
+        let ran = Command::new("openssl")
+            .args(&args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if !matches!(ran, Ok(s) if s.success()) {
+            if std::env::var("XMBL_INTEROP_REQUIRED").as_deref() == Ok("1") {
+                panic!("XMBL_INTEROP_REQUIRED=1 but openssl {args:?} failed: {ran:?}");
+            }
+            eprintln!("skipping: openssl is missing or failed");
+            return None;
+        }
+    }
+    Some((
+        dir.join("ca.pem"),
+        dir.join("leaf.key"),
+        dir.join("leaf.pem"),
+    ))
+}
+
+/// The broker path a NAT'd coordinator takes: a Rust daemon dials `/dns4/localhost/tcp/<443>/tls/ws/http-path/xmbl-p2p/
+/// p2p/<id>` (the JS `/http-path` form) through a TLS WebSocket reverse proxy to another daemon's `/ws` listener,
+/// checking the proxy's certificate; and a JS node and the daemons reach each other over plain `/ws`, both ways.
+#[test]
+fn daemon_dials_tls_ws_http_path_and_listens_on_ws() {
+    let Some(script) = js_gossip_peer() else {
+        return;
+    };
+    let root = scratch("wss");
+    let Some((ca, leaf_key, leaf)) = test_certs(&root) else {
+        let _ = std::fs::remove_dir_all(&root);
+        return;
+    };
+    let roles = json!({ "storage": true, "compute": true, "validate": false, "lead": false, "contracts": false });
+    let (lock_a, lock_b) = (root.join("a.lock"), root.join("b.lock"));
+    let cfg_a = write_config(&root, "a", roles.clone());
+    let mut cfg: Value = serde_json::from_str(
+        &std::fs::read_to_string(write_config(&root, "b", roles.clone())).unwrap(),
+    )
+    .unwrap();
+    cfg["identity_path"] = json!(root.join("keys-b/identity.json").display().to_string());
+    let cfg_b = root.join("b.json");
+    std::fs::write(&cfg_b, cfg.to_string()).unwrap();
+    let (sock_a, sock_b) = (root.join("a/node.sock"), root.join("b/node.sock"));
+    // a trusts the test CA; b trusts only the webpki roots.
+    let mut cmd_a = node_cmd(&cfg_a, &lock_a, "start");
+    cmd_a.env("XMBL_TLS_CA_FILE", &ca);
+    let a = start_cmd(cmd_a, &sock_a);
+    let mut cmd_b = node_cmd(&cfg_b, &lock_b, "start");
+    cmd_b.env_remove("XMBL_TLS_CA_FILE");
+    let b = start_cmd(cmd_b, &sock_b);
+    let (id_a, id_b) = (
+        ok(&sock_a, json!({ "op": "status" }))["peer_id"].clone(),
+        ok(&sock_b, json!({ "op": "status" }))["peer_id"].clone(),
+    );
+    // Both listen on the /ws address in their listen_addrs.
+    let (ws_a, ws_b) = (
+        ws_port(&ok(&sock_a, json!({ "op": "addrs" }))["addrs"]),
+        ws_port(&ok(&sock_b, json!({ "op": "addrs" }))["addrs"]),
+    );
+
+    let mut proxy = Command::new("node")
+        .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/wss_proxy.mjs"))
+        .args([&leaf_key, &leaf])
+        .arg(json!({ "/xmbl-p2p": ws_b, "/to-a": ws_a }).to_string())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(proxy.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let port = serde_json::from_str::<Value>(&line).unwrap()["port"]
+        .as_u64()
+        .unwrap();
+
+    // b does not trust the proxy's certificate: its dial fails, and a and b stay apart.
+    let to_a = format!(
+        "/dns4/localhost/tcp/{port}/tls/ws/http-path/to-a/p2p/{}",
+        id_a.as_str().unwrap()
+    );
+    let r = ask(&sock_b, json!({ "op": "connect", "address": to_a })).unwrap();
+    assert_eq!(
+        r["ok"],
+        json!(false),
+        "an untrusted certificate is refused: {r}"
+    );
+    assert!(
+        r["error"].as_str().unwrap().contains("UnknownIssuer"),
+        "refused for its certificate: {r}"
+    );
+    assert!(!sees_peer(&sock_a, &id_b, 1));
+
+    // a does: the JS mesh_join form reaches b's /ws listener through the proxy.
+    let to_b = format!(
+        "/dns4/localhost/tcp/{port}/tls/ws/http-path/xmbl-p2p/p2p/{}",
+        id_b.as_str().unwrap()
+    );
+    assert_eq!(
+        ok(&sock_a, json!({ "op": "connect", "address": to_b }))["address"],
+        json!(to_b)
+    );
+    assert!(sees_peer(&sock_a, &id_b, 15), "a reached b over tls/ws");
+    assert!(sees_peer(&sock_b, &id_a, 15), "b sees a over tls/ws");
+    let _ = proxy.kill();
+    let _ = proxy.wait();
+
+    // A JS node listening on /ws only: it dials a's /ws listener, and b dials its /ws listener.
+    let mut js = JsGossip::spawn_with(
+        &script,
+        "xmbjsws000000000000000000000000000000000",
+        &[("JS_LISTEN", "/ip4/127.0.0.1/tcp/0/ws")],
+    );
+    let js_peer = js.ready["peer"].clone();
+    let js_ws = js.ready["addrs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|a| a.as_str())
+        .find(|a| a.contains("/ws"))
+        .unwrap_or_else(|| panic!("js node has no /ws address: {}", js.ready))
+        .to_string();
+    js.call(json!({ "cmd": "connect", "addr": format!("/ip4/127.0.0.1/tcp/{ws_a}/ws/p2p/{}", id_a.as_str().unwrap()) }));
+    assert!(sees_peer(&sock_a, &js_peer, 15), "js reached a over /ws");
+    assert_eq!(
+        ok(&sock_b, json!({ "op": "connect", "address": js_ws }))["address"],
+        json!(js_ws)
+    );
+    assert!(sees_peer(&sock_b, &js_peer, 15), "b reached js over /ws");
+    drop(js);
+
+    for (cfg, lock, n) in [(&cfg_b, &lock_b, b), (&cfg_a, &lock_a, a)] {
+        assert_eq!(run(cfg, lock, "stop").status.code(), Some(0));
+        assert_eq!(n.exit_code(Duration::from_secs(1)), Some(0));
+    }
     let _ = std::fs::remove_dir_all(&root);
 }

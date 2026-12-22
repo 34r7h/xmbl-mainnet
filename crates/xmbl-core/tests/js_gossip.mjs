@@ -24,7 +24,8 @@ class Libp2pOnlyGossip extends ConsensusGossip {
 
 const self = process.env.JS_ADDRESS || 'xmbjs0000000000000000000000000000000000000';
 const roles = { validate: true, lead: true, storage: false, compute: false, relay: false };
-const xn = new XNNode({ addresses: ['/ip4/127.0.0.1/tcp/0'], mdns: false });
+// JS_LISTEN: comma-separated listen addresses (a /ws one for the WebSocket test); 127.0.0.1 TCP when unset.
+const xn = new XNNode({ addresses: (process.env.JS_LISTEN || '/ip4/127.0.0.1/tcp/0').split(','), mdns: false });
 await xn.start();
 const gossip = new Libp2pOnlyGossip({ xn });
 const peerRegistry = new Map();

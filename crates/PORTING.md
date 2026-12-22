@@ -34,7 +34,7 @@ not the test.
 | (Rust only) host disk and KVM in capacity | `host_memory::disk_bytes`, `kvm_usable`, `HostProbe::disk`/`kvm`, `Capacity` `diskFreeBytes`/`diskTotalBytes`/`kvm` | unit test against statvfs of the temp dir; `xmbl-core/tests/daemon.rs`: `compute_capacity` and a peer's `cap` reply carry the data dir's disk total and whether `/dev/kvm` opens; the JS vectors are unchanged (a scripted host says neither, so neither is reported) |
 | storage-compute `StorageNode` (writer refs, capacity, listing, writer allowlist, breaker) | `shard_index::ShardIndex`, `shard_index::PeerBreaker` | 6 scenarios driving a JS `StorageNode`: every id, ref count, delete, page and `next`, `used` and shard count after each step; breaker marks, expiry, order and the `PeerDownError` text (ISO time incl. year 10000) |
 | lng `compile` (lexer, parser, determinism gate, WASM/XCL backend) | `xmbl_storage_compute::lng` | `tests/lng.rs`: every JS-emitted module byte-identical (same content-addressed contract id), every compile error |
-| contracts XCL host (`runtime.js`: deploy, call, frames, staged writes, host ABIs) | `xmbl_storage_compute::xcl` (feature `contracts`, wasmi) | `tests/xcl.rs`: JS-emitted call vectors — results, write sets, frames, reverts, refusals, byte-state keys; zk / he / fhe / air refused |
+| contracts XCL host (`runtime.js`: deploy, call, frames, staged writes, host ABIs) | `xmbl_storage_compute::xcl` (feature `contracts`, wasmi) | `tests/xcl.rs`: JS-emitted call vectors — results, write sets, frames, reverts, refusals, byte-state keys; zk / he / fhe / air hosts against JS verdicts (fhe: add, mul with and without relinearization, digests of computed and staged ciphertexts) |
 | core `core-config` (`toCoreConfig`) | `xmbl_core::node_config::to_core_config` | every valid node config × 5 data dirs (path joins normalised like `path.posix.join`) |
 | storage-compute `storage-net` wire (`/xmbl/shard/1.0.0`) | `xmbl_storage_compute::net::{serve_shards, ShardClient}` (feature `net`) | `tests/interop.rs`: Rust pushes, lists, fetches, probes, unrefs on a JS `StorageNode` and JS does the same on Rust; shard counts on both sides after each step; refusal codes |
 | storage-compute `compute` wire (`/xmbl/compute/1.0.0`) | `net::{serve_compute, ComputeClient}` (feature `net`) | `tests/interop.rs`: capacity, lease, renew, findCapacity, release both ways; JS and Rust lease counts; `NO_LEASE` and over-lease refusals |
@@ -74,8 +74,7 @@ attestation decision until the chain check is ported.
 
 - **storage-compute**: the suites `availability`, `compute`, `durability`, `microbox-e2e`, `sharding`, `storage-net`
   are not replayed as such; their wire protocols, placement and repair are covered by `tests/interop.rs` against a
-  live JS peer (above). Not ported: StorageNode's LevelDB format (a Rust node uses its own `xsc-shards` directory)
-  and the zk / he / fhe / air contract host ABIs (the XCL host itself is ported, `xmbl_storage_compute::xcl`).
+  live JS peer (above). Not ported: StorageNode's LevelDB format (a Rust node uses its own `xsc-shards` directory).
 - **core**: `boot-gate`, `canon-append`, `canon-cursor-restart`, `canonical-self-feed`, `chain-during-write`,
   `contract-ops`, `contract-settlement`, `control-socket-lines`, `control-socket-ops`, `evict-op`,
   `ledger-capabilities`, `ledger-op-lock`, `lifecycle-log`, `ota-preflight`, `ota-restart`, `processing-role`,
@@ -94,9 +93,13 @@ attestation decision until the chain check is ported.
   to `"anchor"` / `"state_diff"` strictly, so `type: ["state_diff"]` passes shape without the write check and
   `["anchor"]` without the digest check. Nothing downstream coerces the type (the ledger and state machine compare
   with `===`), so such a transaction is admitted but never applied as a state_diff or an anchor.
-- **identity**: `bfv`, `cubic-crypto`, `delegation`, `durable-nonce-registry`, `fhew`, `mayo-cache`, `seal`,
-  `settlement`, `signtx-invariant` — FHE, delegation and settlement code with no Rust implementation yet; keystore
-  creation (Rust only reads a record, and never mints a master key). Transactions whose JSON text holds a lone
+- **identity**: `bfv` (its key-free half — add, the lifted multiply, relinearization, serialization — is ported as
+  `xmbl_identity::bfv` and checked through the fhe contract host vectors in `xmbl-storage-compute/tests/xcl.rs`;
+  key generation, encryption and decryption are not), `cubic-crypto`, `delegation`, `durable-nonce-registry`, `fhew`, `mayo-cache`, `seal`,
+  `settlement`, `signtx-invariant` — FHE, delegation and settlement code with no Rust implementation yet. Keystore
+  creation is ported (`keystore::ensure_identity_at_path`, `ensure_master_key`: the node mints a missing record at
+  boot, as the JS node's `ensureIdentityAtPath`; `daemon_mints_its_identity_as_the_js_keystore_would` has the JS
+  keystore open and sign with it). Transactions whose JSON text holds a lone
   surrogate escape or a number beyond a double are signed by JS and refused by Rust (`jsjson` docs).
 - **consensus** (`byzantine-matrix`'s own matrix): `gossip-batch`'s outbox (the batching sender) is not ported — the
   Rust node reads batches and sends each message on its own.
@@ -104,12 +107,13 @@ attestation decision until the chain check is ported.
   `rehydration`, `restart-append`, `state-diff-confinement`, `verkle-integration` run it on LevelDB over the
   JS cubic-ledger `Ledger` and its events. `StateMachine`, its LevelDB store and the `Ledger` are ported (above),
   and the daemon hands each sealed cube to the state machine; these suites drive the JS objects themselves.
-- **networking** (12): libp2p — `node.js` (join, random walk, mDNS, WAN discovery, peer cache;
-  dial, accept, streams, the circuit relay server and client and dcutr ARE ported as `xmbl_networking::net`, feature
+- **networking** (12): libp2p — `node.js` (join, random walk, peer cache;
+  dial, accept, streams, WebSockets, kad-dht on `/xmbl/kad/1.0.0`, mDNS, the circuit relay server and client and dcutr ARE ported as `xmbl_networking::net`, feature
   `net`, and the relay election as `xmbl_core::daemon::relay_server`), `@libp2p/crypto` keys (`peer-identity`), `@multiformats/multiaddr` (`own-logic`, `join-warn-throttle`
   via `discovery.js`).
 - **zero-knowledge** (2): `air` and `xzk` test the AIR/FRI prover (`air.js` 354 + `fri.js` 306 + `xzk.js` 120 lines,
-  `node:crypto` only). Portable, not yet ported; proofs draw `randomBytes`, so vectors need a seeded source first.
+  `node:crypto` only). Ported as `xmbl_storage_compute::zk` (`fri`, `xzk`, `air`): `tests/zk.rs` and `tests/air.rs`
+  replay JS proofs built from a seeded `randomBytes`, byte for byte, with every tamper verdict.
 - **contracts** (5), **cli** (12), **desktop-app** (3), **browser-extension** (2), **simulator** (2):
   toolchains and shells, not protocol crates; they stay JS. **lng**'s compiler IS ported
   (`xmbl_storage_compute::lng`, byte-identical modules, `tests/lng.rs`).
@@ -183,7 +187,7 @@ every row below is done. Each row is an op or role those callers depend on, the 
 | 19 | `status` pid (handoff-lib `xmblNodeRunningFrom`) | pid | done |
 | 20 | `apply_backfill` (broker xop) | state_root_before, started, applied | done |
 | 21 | `state_tree {key}` (broker xop) | mode, key path | done |
-| 22 | `contracts` (broker xop, the inventory whose ok is the gate) | ok | done (the JS capabilities; hosts zk, he, fhe and air are `false`: the JS node says `wasm`, the Rust node does not carry them) |
+| 22 | `contracts` (broker xop, the inventory whose ok is the gate) | ok | done (the JS capabilities; hosts zk, he, fhe and air are `wasm` as on the JS node) |
 | 23 | `contract_deploy` (broker xop) | receipt | done (LNG source or wasm, the 262144-byte cap, every JS refusal) |
 | 24 | `contract_call` (broker xop) | result, write_set, state_root_before/after | done (30 s deadline, revert leaves the root, receipt anchored) |
 | 25 | `settlement_chains` (broker xop) | chains | done (no role; the JS reply, chains in `@xmbl/identity` order) |
@@ -191,6 +195,8 @@ every row below is done. Each row is an op or role those callers depend on, the 
 | 27 | role `relay` (circuit relay server) and the relay client | reserve, `/p2p-circuit` addrs | done (forced, `roles.relay` or self-elected on a public own address, as `node.js`; every node reserves on a relay it meets, plus dcutr) |
 | 28 | `XPC_CONSENSUS_V2=1` (the launcher always sets it): no local seal on a count; L1 and L2 seal rounds agree the face and cube sets over `seal_proposal` gossip (`sealAgreedBlocks`, `sealAgreedCube`, `pool:pendingfaces`, agreed faces replayed at boot), and the validation retry sweep | seal stamps `k: 'a'`, `c` | done (quorum a strict majority of `XPC_LEAD_ALLOWLIST`, one when unset; the agreed keyspace byte-identical to the JS ledger's; an agreed face does not count in `faces_sealed_since_boot`, as JS) |
 | 29 | every op of `packages/core/control-socket.js` (35 `case` ops and `subscribe`) | no `unknown op` | done (`daemon_answers_every_js_control_op` reads the op list from the JS source; also `wallet`, `leaders`, `list_cube_keys`, `earnings`, `modules`, `identity_status`, `zk`, `publish`, `subscribe` and `compute_job` with the JS replies) |
+| 30 | WebSockets: listen on a `/ws` listen address; dial `/ws`, `/wss` and `/tls/ws` by IP or DNS name, including the JS `/http-path/<path>` form a broker's `mesh_join` gives (`/dns4/h/tcp/443/tls/ws/http-path/xmbl-p2p/p2p/<id>`) | `connect` that address, peers on both ends | done (`daemon_dials_tls_ws_http_path_and_listens_on_ws`: through a TLS WebSocket reverse proxy, as the broker's nginx; the certificate checked against the webpki roots and `XMBL_TLS_CA_FILE`, an untrusted one refused; a JS node and the daemon over `/ws` both ways. `/wss` listening is not: it needs a server certificate, which the proxy holds) |
+| 31 | Peer discovery: kad-dht on the mesh's own `/xmbl/kad/1.0.0` (server mode, every address kept, as the JS `passthroughMapper`), mDNS unless `XMBL_MDNS=0`, every discovered peer dialled once, `connect` to a peer with no known address asks the DHT | peers found that no one gave the node | done (`xmbl-networking/tests/discovery.rs`: Rust nodes given only a hub meet; two Rust nodes given only a JS node meet through the JS DHT; a JS node given only a Rust node finds a third through the Rust DHT and dials it; `connect` by peer id alone; mDNS meets on the LAN, and with `XMBL_MDNS=0` no UDP 5353 socket) |
 
 Rows 29's ops, as the JS node answers them: `wallet` (address, public key); `identity_status` (a real MAYO sign and
 verify, no key material); `leaders` (live leads, `seal_quorum`, `required_validations` from `XPC_VALIDATIONS`,
@@ -199,8 +205,7 @@ joined by `|`); `earnings` (paper rates validate 1, storage 1, compute 1, lead 5
 probes); `publish` (no subscribed peer is `ok`, as floodsub); `subscribe` (a stream of `message` lines; closing it
 drops the listener, not the topic, as JS); `compute_job` and the `compute:job_request` / `compute:job_response`
 topics (`ComputeNode.runJob`: wasm on the XCL engine, metered to `resource_caps.compute_cpu_ms` and
-`compute_mem_mb`, no imports, a killed job billed, the market price). Not on the Rust node: zk commitments (`zk`
-reports `enabled: false`) and the zk / he / fhe / air contract host ABIs. The `modules` relay row is live when the
+`compute_mem_mb`, no imports, a killed job billed, the market price). The `modules` relay row is live when the
 node runs the circuit-relay server (row 27), as JS reads `xn.relayServer`. Pubsub with a JS node is gossipsub with floodsub support (`xmbl-networking`):
 `daemon_pubsub_and_compute_jobs_with_a_js_node` has a JS XNNode hear the daemon's `publish`, the daemon's `subscribe`
 hear JS, and a JS `compute:job_request` answered on `compute:job_response`. The validation retry sweep matches JS by

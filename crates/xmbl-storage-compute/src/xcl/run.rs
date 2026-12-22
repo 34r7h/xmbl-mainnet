@@ -34,6 +34,14 @@ pub(crate) struct Stage {
     pub peers_len: usize,
     pub foreign_i32: HashMap<String, i32>,
     pub foreign_word: HashMap<String, String>,
+    /// `ctx.data.he`: the additive-HE public parameters `{ n, q }`.
+    pub he: Value,
+    /// `ctx.data.zk`: the staged `{ opts?, proof, publicPoints }` the zk host verifies against.
+    pub zk: Value,
+    /// `ctx.data.air`: the staged `{ statement, proof }` the AIR host verifies a claimed value against.
+    pub air: Value,
+    /// `ctx.data.fhe`: the staged `{ inputs, rlk }` the FHE host's handle table starts from.
+    pub fhe: Value,
 }
 
 /// Which host ABIs this frame composes (`parts` and `inits` in `_runFrame`).
@@ -94,6 +102,12 @@ enum HostFn {
     SendWord,
     CubicSig,
     Mayo,
+    HeAdd,
+    ZkVerify,
+    AirVerify,
+    FheAdd,
+    FheMul,
+    FheDigest,
 }
 
 struct HostState {
@@ -104,6 +118,56 @@ struct HostState {
     ready: bool,
     err: Option<String>,
     limits: StoreLimits,
+    /// The HE binding's `(n, q)`, fixed when the binding is made (the JS init reads `ctx.data.he` once).
+    he: Option<(i32, BigInt)>,
+    /// The zk binding, fixed when it is made (the JS init reads `ctx.data.zk` once).
+    zk: Option<ZkBind>,
+    /// The AIR binding `(statement name, proof)`, fixed when it is made (the JS init reads `ctx.data.air` once);
+    /// `None` inside when either staged field is falsy, so every verify answers 0.
+    air: Option<Option<(String, Value)>>,
+    /// The FHE handle table and relinearization key (the JS init copies `ctx.data.fhe.inputs` once per call).
+    fhe: Option<super::fhe::Bind>,
+}
+
+/// The AIR init's reading of `ctx.data.air`: `staged.statement || null` and `staged.proof || null`. The statement
+/// is looked up as `STATEMENTS[statement]`, so it keys by its string form.
+fn air_binding(staged: &Value) -> Option<(String, Value)> {
+    use crate::zk::{js_str, prop, truthy};
+    let st = Some(staged).filter(|v| truthy(Some(v)));
+    let field = |k| prop(st, k).filter(|v| truthy(Some(v)));
+    let statement = field("statement")?;
+    let proof = field("proof")?.clone();
+    Some((js_str(Some(statement)), proof))
+}
+
+/// The zk init's reading of `ctx.data.zk`: the verifier's parameters are the module defaults (`setup({})`), and a
+/// staged `opts` that moves any of them leaves the binding without a proof, so every verify answers 0.
+struct ZkBind {
+    ctx: crate::zk::xzk::Ctx,
+    /// `(proof, publicPoints)`, both truthy, when the staged parameters are pinned.
+    staged: Option<(Value, Value)>,
+}
+
+fn zk_binding(staged: &Value) -> ZkBind {
+    use crate::zk::{is_num, prop, truthy};
+    let ctx = crate::zk::xzk::Ctx::default();
+    // `staged = ctx.data.zk || {}`, `sopts = staged.opts || {}`: a falsy value reads as an empty object.
+    let st = Some(staged).filter(|v| truthy(Some(v)));
+    let sopts = prop(st, "opts").filter(|v| truthy(Some(v)));
+    let pinned = [
+        ("degreeBound", ctx.k),
+        ("domainSize", ctx.n),
+        ("nQueries", ctx.nq),
+        ("nConstraints", ctx.nc),
+    ]
+    .iter()
+    .all(|(k, d)| prop(sopts, k).map_or(true, |v| is_num(Some(v), *d as f64)));
+    let field = |k| prop(st, k).filter(|v| truthy(Some(v))).cloned();
+    let staged = match (pinned, field("proof"), field("publicPoints")) {
+        (true, Some(p), Some(q)) => Some((p, q)),
+        _ => None,
+    };
+    ZkBind { ctx, staged }
 }
 
 /// The sandbox limits: `ComputeRuntime({ maxMemory, maxTime })`.
@@ -553,6 +617,117 @@ fn host_call(caller: &mut Caller<'_, HostState>, f: HostFn, a: &[JsVal]) -> Resu
             };
             Ok(Num(if ok { 1.0 } else { 0.0 }))
         }
+        HostFn::HeAdd => {
+            let (ap, bp, op) = (num(a, 0)?, num(a, 1)?, num(a, 2)?);
+            let Some((n, q)) = caller.data().he.clone() else {
+                return Ok(Num(1.0));
+            };
+            if n <= 0 {
+                return Ok(Num(1.0));
+            }
+            let Some(m) = mem else { return Ok(Num(1.0)) };
+            let v = m.data_mut(&mut *caller);
+            let span = (f64::from(n) + 1.0) * WORD as f64;
+            let len = v.len() as f64;
+            for p in [ap, bp, op] {
+                if p < 0.0 || p + span > len {
+                    return Ok(Num(2.0));
+                }
+            }
+            // `v[ptr + i]` past an integral offset is `undefined`, which `BigInt(...)` refuses.
+            if [ap, bp, op].iter().any(|p| p.fract() != 0.0) {
+                return Err("Cannot convert undefined to a BigInt".into());
+            }
+            if q.is_zero() {
+                return Err("Division by zero".into());
+            }
+            let (ap, bp, op) = (ap as usize, bp as usize, op as usize);
+            let n = n as usize;
+            let sum: Vec<BigInt> = (0..=n)
+                .map(|i| (word_at(v, ap + i * WORD) + word_at(v, bp + i * WORD)) % &q)
+                .collect();
+            for (i, x) in sum.iter().enumerate() {
+                put_word(v, op + i * WORD, &js_mod(x, &q));
+            }
+            Ok(Num(0.0))
+        }
+        HostFn::ZkVerify => {
+            let Some(ZkBind {
+                ctx,
+                staged: Some((proof, pts)),
+            }) = caller.data().zk.as_ref()
+            else {
+                return Ok(Num(0.0));
+            };
+            let (xp, yp) = (i32_of(a, 0)?, i32_of(a, 1)?);
+            let Some(m) = mem else { return Ok(Num(0.0)) };
+            let v = m.data(&*caller);
+            let word =
+                |p: i32| (p >= 0 && p as usize + WORD <= v.len()).then(|| word_at(v, p as usize));
+            let (Some(x), Some(y)) = (word(xp), word(yp)) else {
+                return Ok(Num(0.0));
+            };
+            let ok = crate::zk::xzk::verify(ctx, proof, pts, &x, &y);
+            Ok(Num(if ok { 1.0 } else { 0.0 }))
+        }
+        HostFn::AirVerify => {
+            let Some(Some((name, proof))) = caller.data().air.as_ref() else {
+                return Ok(Num(0.0));
+            };
+            let p = i32_of(a, 0)?;
+            let Some(m) = mem else { return Ok(Num(0.0)) };
+            let v = m.data(&*caller);
+            if p < 0 || p as usize + WORD > v.len() {
+                return Ok(Num(0.0));
+            }
+            let x = word_at(v, p as usize);
+            let ok = crate::zk::air::verify_statement(name, proof, &x);
+            Ok(Num(if ok { 1.0 } else { 0.0 }))
+        }
+        HostFn::FheAdd | HostFn::FheMul => {
+            use super::fhe;
+            let (ha, hb) = (i32_of(a, 0)?, i32_of(a, 1)?);
+            let Some(b) = caller.data_mut().fhe.as_mut() else {
+                return Ok(Num(-1.0));
+            };
+            let (Some(x), Some(y)) = (fhe::get(b, ha), fhe::get(b, hb)) else {
+                return Ok(Num(-1.0));
+            };
+            if !x.truthy() || !y.truthy() {
+                return Ok(Num(-1.0));
+            }
+            let r = if matches!(f, HostFn::FheAdd) {
+                fhe::add(x, y)?
+            } else {
+                fhe::mul(x, y, b.rlk.as_ref())
+            };
+            match r {
+                Some(ct) => Ok(Num(f64::from(fhe::push(b, ct)?))),
+                None => Ok(Num(-1.0)),
+            }
+        }
+        HostFn::FheDigest => {
+            use super::fhe;
+            let (h, p) = (i32_of(a, 0)?, i32_of(a, 1)?);
+            let d = {
+                let Some(b) = caller.data().fhe.as_ref() else {
+                    return Ok(Num(1.0));
+                };
+                match fhe::get(b, h) {
+                    Some(x) if x.truthy() => x.clone(),
+                    _ => return Ok(Num(1.0)),
+                }
+            };
+            let Some(m) = mem else { return Ok(Num(1.0)) };
+            let len = m.data(&*caller).len();
+            if p < 0 || p as usize + WORD > len {
+                return Ok(Num(2.0));
+            }
+            let d = fhe::digest(&d)?;
+            let p = p as usize;
+            m.data_mut(&mut *caller)[p..p + WORD].copy_from_slice(&d);
+            Ok(Num(0.0))
+        }
     }
 }
 
@@ -596,19 +771,68 @@ fn host_table(abis: &Abis) -> HashMap<&'static str, HostFn> {
         t.insert("env.xmbl_cubic_sig_verify", HostFn::CubicSig);
         t.insert("env.xmbl_mayo_verify", HostFn::Mayo);
     }
+    if abis.he {
+        t.insert("env.xmbl_he_add", HostFn::HeAdd);
+    }
+    if abis.zk {
+        t.insert("env.xmbl_zk_verify", HostFn::ZkVerify);
+    }
+    if abis.air {
+        t.insert("env.xmbl_air_verify", HostFn::AirVerify);
+    }
+    if abis.fhe {
+        t.insert("env.xmbl_fhe_add", HostFn::FheAdd);
+        t.insert("env.xmbl_fhe_mul", HostFn::FheMul);
+        t.insert("env.xmbl_fhe_digest", HostFn::FheDigest);
+    }
     t
 }
 
-/// The capability hosts a Rust node does not carry. A JS node binds these only when the guest declares the import,
-/// so a contract that sets the flag but never imports the function runs here too.
-const NOT_CARRIED: [(&str, &str); 6] = [
-    ("env.xmbl_zk_verify", "zk"),
-    ("env.xmbl_he_add", "he"),
-    ("env.xmbl_fhe_add", "fhe"),
-    ("env.xmbl_fhe_mul", "fhe"),
-    ("env.xmbl_fhe_digest", "fhe"),
-    ("env.xmbl_air_verify", "air"),
-];
+/// A JS value's truthiness.
+fn js_truthy(v: &JsVal) -> bool {
+    match v {
+        JsVal::Undefined | JsVal::Null => false,
+        JsVal::Bool(b) => *b,
+        JsVal::Num(x) => *x != 0.0 && !x.is_nan(),
+        JsVal::Str(s) => !s.is_empty(),
+        JsVal::Big(b) => !b.is_zero(),
+        JsVal::Json(_) => true,
+    }
+}
+
+/// The HE init's reading of `ctx.data.he`: `n = he.n | 0`, `q = he.q ? BigInt(he.q) : 3329n`. A `q` that `BigInt`
+/// refuses fails the call, as the JS init's throw does.
+fn he_params(he: &Value) -> Result<(i32, BigInt), String> {
+    let field = |k: &str| he.get(k).map_or(JsVal::Undefined, JsVal::from_json);
+    // `he.n | 0` on a BigInt is a mixed-type `|`, not a number conversion.
+    let n = match field("n") {
+        JsVal::Big(_) => {
+            return Err("Cannot mix BigInt and other types, use explicit conversions".into())
+        }
+        v => js::to_int32(js::to_number(&v)?),
+    };
+    let q = field("q");
+    let q = if js_truthy(&q) {
+        js::bigint_ctor(&q)?
+    } else {
+        BigInt::from(3329)
+    };
+    Ok((n, q))
+}
+
+/// `((x % q) + q) % q` with JS BigInt's truncating remainder.
+fn js_mod(x: &BigInt, q: &BigInt) -> BigInt {
+    ((x % q) + q) % q
+}
+
+/// `writeWord`: the low 32 bytes of `t`'s two's-complement form, little-endian.
+fn put_word(v: &mut [u8], p: usize, t: &BigInt) {
+    let full = (BigInt::from(1) << (WORD * 8)) - 1;
+    let (_, le) = (t & &full).to_bytes_le();
+    v[p..p + WORD].fill(0);
+    let k = le.len().min(WORD);
+    v[p..p + k].copy_from_slice(&le[..k]);
+}
 
 fn kind_name(t: &ExternType) -> &'static str {
     match t {
@@ -656,19 +880,23 @@ pub(crate) fn execute(
         .imports()
         .map(|i| format!("{}.{}", i.module(), i.name()))
         .collect();
-    for (name, host) in NOT_CARRIED {
-        let flagged = match host {
-            "zk" => abis.zk,
-            "he" => abis.he,
-            "fhe" => abis.fhe,
-            _ => abis.air,
-        };
-        if flagged && declared.iter().any(|d| d == name) {
-            return Err(format!(
-                "{name} needs the {host} host, which the Rust node does not carry — a {host}Host contract that imports it runs only on a JS node"
-            ));
-        }
-    }
+    let he = if abis.he && declared.iter().any(|d| d == "env.xmbl_he_add") {
+        Some(he_params(&stage.he)?)
+    } else {
+        None
+    };
+    let zk = (abis.zk && declared.iter().any(|d| d == "env.xmbl_zk_verify"))
+        .then(|| zk_binding(&stage.zk));
+    let fhe = if abis.fhe
+        && declared.iter().any(|d| {
+            d == "env.xmbl_fhe_add" || d == "env.xmbl_fhe_mul" || d == "env.xmbl_fhe_digest"
+        }) {
+        Some(super::fhe::bind(&stage.fhe)?)
+    } else {
+        None
+    };
+    let air = (abis.air && declared.iter().any(|d| d == "env.xmbl_air_verify"))
+        .then(|| air_binding(&stage.air));
     let table = host_table(&abis);
     let mut linker = <Linker<HostState>>::new(engine);
     for (i, imp) in module.imports().enumerate() {
@@ -717,6 +945,10 @@ pub(crate) fn execute(
         limits: StoreLimitsBuilder::new()
             .memory_size((limits.max_pages * PAGE) as usize)
             .build(),
+        he,
+        zk,
+        air,
+        fhe,
     };
     let mut store = Store::new(engine, state);
     store.limiter(|s| &mut s.limits);
@@ -862,6 +1094,10 @@ pub fn run_job(
         limits: StoreLimitsBuilder::new()
             .memory_size((limits.max_pages * PAGE) as usize)
             .build(),
+        he: None,
+        zk: None,
+        air: None,
+        fhe: None,
     };
     let mut store = Store::new(&engine, state);
     store.limiter(|s| &mut s.limits);

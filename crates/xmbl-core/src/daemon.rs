@@ -41,8 +41,10 @@
 //! `<data_dir>/xpc/mempool`, the validation worker when `roles.validate` is on, finalize and seal when `roles.lead` is
 //! on, the `raw_tx` and `validation_report` gossip, and the `submit_tx`, `submit_batch` and `validations` ops.
 //!
-//! At boot it opens the record's sealed secret with the machine master key (`HANDOFF_XMBL_MASTER_KEY`, else
-//! `~/.handoff/keys/xmbl-master.key`, else `~/.handoff/xmbl-master.key`, where the JS node looks; it never creates one) and signs and verifies
+//! At boot a `<dir>/<agent_id>/xmbl.json` `identity_path` that does not exist is minted, as the JS node's
+//! `ensureIdentityAtPath` does: a MAYO-1 keypair sealed under the machine master key (`HANDOFF_XMBL_MASTER_KEY`, else
+//! `~/.handoff/keys/xmbl-master.key`, else `~/.handoff/xmbl-master.key`, where the JS node looks), the key file
+//! created 0600 on the box's first keygen with one exclusive create. It then opens the record's sealed secret and signs and verifies
 //! `xmbl-signing-self-test:<address>` with MAYO-1, as the JS `Identity.verifySigning` does. `status` and the `signing`
 //! op report the verdict: `can_sign`, `keypair_consistent`, `address_consistent`, `reason`. A node that cannot sign
 //! still serves storage and compute.
@@ -65,7 +67,7 @@ use xmbl_consensus::gossip::{
 use xmbl_identity::keystore::{load_master_key, Record};
 use xmbl_identity::mayo;
 use xmbl_networking::net::{
-    load_or_create_peer_key, peer_of, Multiaddr, NetNode, NodeOptions, PeerId, Protocol,
+    load_or_create_peer_key, parse_addr, peer_of, Multiaddr, NetNode, NodeOptions, PeerId, Protocol,
 };
 use xmbl_storage_compute::compute_slots::{ComputeSlots, SlotConfig};
 use xmbl_storage_compute::host_memory::LiveHost;
@@ -318,7 +320,7 @@ fn f(v: &Value, d: f64) -> f64 {
 pub fn peer_addrs(announced: &[String], peer: PeerId, known: &[Multiaddr]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let stated = announced.iter().filter_map(|a| {
-        let a: Multiaddr = a.parse().ok()?;
+        let a = parse_addr(a).ok()?;
         match peer_of(&a) {
             None => Some(a.with(Protocol::P2p(peer))),
             Some(p) if p == peer => Some(a),
@@ -440,7 +442,8 @@ pub fn settlement_chains() -> Value {
         "note": "key release gated by an XMBL authorization — the settling chain verifies nothing about XMBL" })
 }
 
-/// The TCP addresses of `addrs` this node can listen on, and those it cannot (no WebSocket or relay transport).
+/// The TCP and WebSocket (`/ws`) addresses of `addrs` this node can listen on, and those it cannot (`/wss` needs a
+/// server certificate; `/p2p-circuit` is the relay client's own).
 pub fn split_listen(addrs: &[String]) -> (Vec<Multiaddr>, Vec<String>) {
     let (mut ok, mut skipped) = (Vec::new(), Vec::new());
     for a in addrs {
@@ -449,7 +452,11 @@ pub fn split_listen(addrs: &[String]) -> (Vec<Multiaddr>, Vec<String>) {
                 if m.iter().all(|p| {
                     matches!(
                         p,
-                        Protocol::Ip4(_) | Protocol::Ip6(_) | Protocol::Tcp(_) | Protocol::P2p(_)
+                        Protocol::Ip4(_)
+                            | Protocol::Ip6(_)
+                            | Protocol::Tcp(_)
+                            | Protocol::Ws(_)
+                            | Protocol::P2p(_)
                     )
                 }) =>
             {
@@ -470,6 +477,21 @@ impl Daemon {
         }
         let dir = data_dir(&cfg);
         let identity = PathBuf::from(cfg["identity_path"].as_str().unwrap_or(""));
+        // The JS node's `ensureIdentityAtPath` before start: a `<dir>/<agent_id>/xmbl.json` that is not there yet is
+        // minted (create-once, 0600, sealed under the machine master key, which is created on the box's first
+        // keygen), so a node needs nothing but this binary to have an identity, sign and announce presence.
+        if !identity.as_os_str().is_empty()
+            && !identity.exists()
+            && xmbl_identity::keystore::agent_id_of(&identity).is_ok()
+        {
+            let made =
+                xmbl_identity::keystore::ensure_identity_at_path(&identity, None, &iso_now())?;
+            eprintln!(
+                "xmbl-node: minted identity {} at {}",
+                made.address,
+                identity.display()
+            );
+        }
         let key_path = identity
             .parent()
             .unwrap_or(Path::new("."))
@@ -489,12 +511,10 @@ impl Daemon {
         let (listen, skipped) = split_listen(&listen);
         // `/p2p-circuit` is the relay client's own listener: it opens on the first relay this node reaches.
         for s in skipped.iter().filter(|s| s.as_str() != "/p2p-circuit") {
-            eprintln!(
-                "xmbl-node: not listening on {s}: this daemon has TCP and circuit relay only"
-            );
+            eprintln!("xmbl-node: not listening on {s}: this daemon listens on TCP and /ws only");
         }
         if listen.is_empty() {
-            return Err("no TCP address in listen_addrs to listen on".into());
+            return Err("no TCP or /ws address in listen_addrs to listen on".into());
         }
         let announce = strs(&cfg["announce_addrs"]).unwrap_or_default();
         let listed = strs(&cfg["listen_addrs"]).unwrap_or_default();
@@ -1128,7 +1148,11 @@ impl Daemon {
     fn bootstrap(&self) {
         let peers: Vec<Multiaddr> = self.cfg["bootstrap_peers"]
             .as_array()
-            .map(|a| a.iter().filter_map(|s| s.as_str()?.parse().ok()).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|s| parse_addr(s.as_str()?).ok())
+                    .collect()
+            })
             .unwrap_or_default();
         if peers.is_empty() {
             return;
@@ -1247,12 +1271,23 @@ impl Daemon {
         match req["op"].as_str().unwrap_or("") {
             "status" => {
                 let mut m = self.status();
-                m.insert("versions".into(), json!({ "xmbl-core": VERSION, "xmbl-storage-compute": VERSION, "xmbl-networking": VERSION }));
+                // The JS node's version proof: `versions` under its package names, `build` the running code's digest
+                // (here the binary's sha256, the digest `chain` signs).
+                m.insert("versions".into(), ledger_ops::running_versions());
+                m.insert("build".into(), json!(ledger_ops::build_digest()));
+                m.insert("implementation".into(), json!("rust"));
+                m.insert("suspended".into(), Value::Null);
+                m.insert("ota".into(), Value::Null);
                 ok(m)
             }
-            "release" => {
-                json!({ "ok": true, "versions": { "xmbl-core": VERSION }, "implementation": "rust" })
-            }
+            "release" => json!({
+                "ok": true,
+                "versions": ledger_ops::running_versions(),
+                "build": { "digest": ledger_ops::build_digest(), "kind": "binary-sha256" },
+                "implementation": "rust",
+                "suspended": null,
+                "ota": null,
+            }),
             "roles" => json!({ "ok": true, "roles": self.cfg["roles"] }),
             "detach" => self.detach(),
             op if ledger_ops::OPS.contains(&op) => self.ledger.handle(req),
@@ -1302,7 +1337,7 @@ impl Daemon {
                 let Some(addr) = req["address"].as_str() else {
                     return json!({ "ok": false, "error": "connect requires an address (multiaddr)" });
                 };
-                let a: Multiaddr = match addr.parse() {
+                let a = match parse_addr(addr) {
                     Ok(a) => a,
                     Err(e) => return json!({ "ok": false, "error": format!("bad multiaddr: {e}") }),
                 };
@@ -1459,10 +1494,7 @@ impl Daemon {
             "earnings" => self.earnings(),
             "modules" => self.modules(),
             "identity_status" => self.identity_status(),
-            // zk commitments (`XZK_COMMIT`) are a JS-node feature: the Rust node makes none
-            "zk" => {
-                json!({ "ok": true, "enabled": false, "count": 0, "verified": 0, "recent": [] })
-            }
+            "zk" => self.ledger.zk(req),
             "publish" => self.publish(req),
             "compute_job" => match &self.compute {
                 Some(c) => c.op(req),
@@ -1790,17 +1822,20 @@ mod tests {
     }
 
     #[test]
-    fn listens_on_tcp_only() {
+    fn listens_on_tcp_and_ws() {
         let (ok, skipped) = split_listen(&[
             "/ip4/0.0.0.0/tcp/4001".into(),
             "/ip4/0.0.0.0/tcp/4002/ws".into(),
+            "/ip4/0.0.0.0/tcp/4003/wss".into(),
+            "/p2p-circuit".into(),
             "nonsense".into(),
         ]);
-        assert_eq!(ok.len(), 1);
+        assert_eq!(ok.len(), 2);
         assert_eq!(
             skipped,
             vec![
-                "/ip4/0.0.0.0/tcp/4002/ws".to_string(),
+                "/ip4/0.0.0.0/tcp/4003/wss".to_string(),
+                "/p2p-circuit".to_string(),
                 "nonsense".to_string()
             ]
         );

@@ -15,6 +15,7 @@ import { mkdtempSync, writeFileSync, readFileSync, rmSync, existsSync, mkdirSync
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { ReedSolomon } from '../packages/storage-compute/src/reed-solomon.js';
 import { chunkCDC, chunkCDCStream, GEAR, canonicalJSON, EncryptedChunkStore } from '../packages/storage-compute/src/chunk-store.js';
 import { Identity, signingMessage } from '../packages/identity/src/identity.js';
@@ -61,6 +62,20 @@ export const stream = (label, n) => {
   return out;
 };
 let drift = 0;
+// The AIR prover draws its blinds, salts and mask from `randomBytes`. Under `withSeededRandom(seed, f)` call c of
+// n bytes is the first n bytes of sha256(`air-vec:${seed}:${c}`), so a proof is reproducible (and the Rust prover,
+// fed the same stream, must rebuild it byte for byte).
+const withSeededRandom = (seed, f) => {
+  const nc = createRequire(import.meta.url)('node:crypto');
+  const real = nc.randomBytes;
+  let c = 0;
+  nc.randomBytes = (n) => {
+    if (n > 32) throw new Error(`seeded randomBytes: ${n} > 32`);
+    return createHash('sha256').update(`air-vec:${seed}:${c++}`).digest().subarray(0, n);
+  };
+  syncBuiltinESMExports();
+  try { return f(); } finally { nc.randomBytes = real; syncBuiltinESMExports(); }
+};
 const put = (crate, name, obj) => {
   const file = join(ROOT, 'crates', crate, 'tests', 'vectors', `${name}.json`);
   const text = JSON.stringify(obj, null, 1) + '\n';
@@ -2535,6 +2550,14 @@ if (!CHECK && (SNP || !existsSync(snpFile))) {
     if (v && typeof v === 'object') { const o = {}; for (const k of Object.keys(v)) o[k] = tag(v[k]); return o; }
     return v;
   };
+  // `{ $ref: name }` in a call's opts stands for REFS[name] (kept out of the file: the replay rebuilds it).
+  const REFS = {};
+  const deref = (v) => {
+    if (v === null || typeof v !== 'object') return v;
+    if (typeof v.$ref === 'string') return REFS[v.$ref];
+    if (Array.isArray(v)) return v.map(deref);
+    const o = {}; for (const k of Object.keys(v)) o[k] = deref(v[k]); return o;
+  };
   const scripts = [];
   const script = async (name, build) => {
     const host = new ContractHost({ runtime: new ComputeRuntime({ maxMemory: MAX_MEMORY, maxTime: MAX_TIME }), state: new VerkleStateTree() });
@@ -2559,7 +2582,7 @@ if (!CHECK && (SNP || !existsSync(snpFile))) {
           expect = { ok: true };
         } else {
           o.id = at(op.id);
-          const opts = revive(op.opts || {});
+          const opts = revive(deref(op.opts || {}));
           const out = await host.call(o.id, op.fn, revive(op.args), opts);
           expect = { ok: true, result: tag(out.result), writes: tag(out.writes), allWrites: out.allWrites, frames: out.frames, utxo: out.utxo ?? null };
         }
@@ -2691,7 +2714,466 @@ if (!CHECK && (SNP || !existsSync(snpFile))) {
     await run({ op: 'deploy', as: 'n', wasm: W(SIGS), slots: [], opts: { byteState: true, wordAbi: true } });
     await run({ op: 'call', id: 'n', fn: 'check', args: [], opts: { crypto: { cubicSig } } });
   });
-  put('xmbl-storage-compute', 'xcl', { maxMemory: MAX_MEMORY, maxTime: MAX_TIME, scripts });
+  // HE host: `go(a, b, o, k)` adds the ciphertexts at a and b into o through env.xmbl_he_add, then returns the
+  // status negated, or on success the i64 at o + k. The data segment holds A = (u [3000, 5], v 2^255 + 17) at 0 and
+  // B = (u [400, 3328], v 9) at 96, n = 2 words of u then v, 32-byte little-endian.
+  const leWord = (x) => { const b = []; let t = BigInt(x); for (let i = 0; i < 32; i++) { b.push(Number(t & 0xffn)); t >>= 8n; } return b; };
+  const HE_DATA = [3000, 5, (1n << 255n) + 17n, 400, 3328, 9].flatMap(leWord);
+  const HE = mod(
+    sect(1, vec([ftype([I32, I32, I32], [I32]), ftype([I32, I32, I32, I32], [I64])])),
+    sect(2, vec([imp('env', 'xmbl_he_add', 0)])),
+    sect(3, vec([[1]])),
+    sect(5, vec([[0x01, 1, 1]])),
+    sect(7, vec([[...wname('memory'), 0x02, 0], exp('go', 1)])),
+    sect(10, vec([func([[1, I32]], [...G(0), ...G(1), ...G(2), ...CALL(0), 0x21, 4, ...G(4), 0x45, 0x04, I64, ...G(2), ...G(3), 0x6a, 0x29, 3, 0, 0x05, 0x42, 0, ...G(4), 0xac, 0x7d, 0x0b])])),
+    sect(11, vec([[0x00, ...C(0), 0x0b, ...uleb(HE_DATA.length), ...HE_DATA]])),
+  );
+  await script('he host', async (run) => {
+    await run({ op: 'deploy', as: 'h', wasm: W(HE), slots: [], opts: { heHost: true } });
+    for (const k of [0, 8, 32, 64]) await run({ op: 'call', id: 'h', fn: 'go', args: [0, 96, 192, k], opts: { he: { n: 2 } } });
+    for (const q of [97, '97', { __bigint__: '97' }, -7, { __bigint__: ((1n << 200n) + 1n).toString() }, 0, '']) await run({ op: 'call', id: 'h', fn: 'go', args: [0, 96, 192, 64], opts: { he: { n: 2, q } } });
+    for (const q of ['0', 1.5, 'abc', { __bigint__: '0' }]) await run({ op: 'call', id: 'h', fn: 'go', args: [0, 96, 192, 0], opts: { he: { n: 2, q } } });
+    await run({ op: 'call', id: 'h', fn: 'go', args: [0, 96, 0, 0], opts: { he: { n: '2' } } });
+    await run({ op: 'call', id: 'h', fn: 'go', args: [0, 96, 192, 0], opts: { he: { n: 1 } } });
+    await run({ op: 'call', id: 'h', fn: 'go', args: [0, 96, 192, 0] });
+    await run({ op: 'call', id: 'h', fn: 'go', args: [0, 96, 192, 0], opts: { he: { n: 0 } } });
+    await run({ op: 'call', id: 'h', fn: 'go', args: [0, 96, 192, 0], opts: { he: { n: -3 } } });
+    await run({ op: 'call', id: 'h', fn: 'go', args: [0, 96, 192, 0], opts: { he: { n: { __bigint__: '2' } } } });
+    await run({ op: 'call', id: 'h', fn: 'go', args: [0, 96, 65536 - 95, 0], opts: { he: { n: 2 } } });
+    await run({ op: 'call', id: 'h', fn: 'go', args: [-1, 96, 192, 0], opts: { he: { n: 2 } } });
+    await run({ op: 'call', id: 'h', fn: 'go', args: [0, 96, 192, 0], opts: { he: { n: 5000 } } });
+    await run({ op: 'call', id: 'h', fn: 'go', args: [0, 96, 192, 0], opts: { he: 'x' } });
+    await run({ op: 'deploy', as: 'n', wasm: W(HE), slots: [], opts: {} });
+    await run({ op: 'call', id: 'n', fn: 'go', args: [0, 96, 192, 0], opts: { he: { n: 2 } } });
+  });
+  // ZK host: `go(x, y)` returns env.xmbl_zk_verify(x, y). The data segment holds derivedX at 0, derivedY at 32 and
+  // derivedY + 1 at 64. The staged proof is the shipped-parameters proof (setup({})), referenced as $ref zkShipped:
+  // the replay rebuilds it from `zkShipped` and checks its hash before substituting it.
+  const zx = await import('../packages/zero-knowledge/src/xzk.js');
+  const zf = await import('../packages/zero-knowledge/src/fri.js');
+  const zPub = [[1n, 0x123456789abcdefn], [2n, 0xfedcba987654321n], [3n, 0x0f0f0f0f0f0f0f0n]].map(([x, y]) => ({ x, y }));
+  const zSec = [[100n, 1n], [101n, 2n], [102n, 3n]].map(([x, y]) => ({ x, y }));
+  const zDx = (0xabcdef12345n | 1n) + 1000n;
+  const zctx = zx.setup({});
+  const zc = zx.blindedCurve(zctx, { publicPoints: zPub, secretPoints: zSec, derivedX: zDx, blindSeed: 'vec-default' });
+  const zProof = zx.prove(zctx, { Pt: zc.Pt, publicPoints: zPub, derivedX: zDx, derivedY: zc.derivedY });
+  const zJson = JSON.stringify(zProof, (k, x) => (typeof x === 'bigint' ? { __bigint__: x.toString() } : x));
+  REFS.zkShipped = JSON.parse(zJson);
+  const zkShipped = {
+    pub: zPub.map((q) => [String(q.x), String(q.y)]), sec: zSec.map((q) => [String(q.x), String(q.y)]), dx: String(zDx),
+    seed: 'vec-default', proofSha256: createHash('sha256').update(zJson).digest('hex'),
+  };
+  const ZK_DATA = [zDx, zc.derivedY, zf.add(zc.derivedY, 1n)].flatMap(leWord);
+  const ZK = mod(
+    sect(1, vec([ftype([I32, I32], [I32])])),
+    sect(2, vec([imp('env', 'xmbl_zk_verify', 0)])),
+    sect(3, vec([[0]])),
+    sect(5, vec([[0x01, 1, 1]])),
+    sect(7, vec([[...wname('memory'), 0x02, 0], exp('go', 1)])),
+    sect(10, vec([func([], [...G(0), ...G(1), ...CALL(0)])])),
+    sect(11, vec([[0x00, ...C(0), 0x0b, ...uleb(ZK_DATA.length), ...ZK_DATA]])),
+  );
+  const zPP = tag(zPub);
+  const zk = (extra = {}) => ({ zk: { proof: { $ref: 'zkShipped' }, publicPoints: zPP, ...extra } });
+  await script('zk host', async (run) => {
+    await run({ op: 'deploy', as: 'z', wasm: W(ZK), slots: [], opts: { zkHost: true } });
+    for (const [x, y] of [[0, 32], [0, 64], [32, 0], [65536 - 31, 32], [65536 - 32, 32], [-1, 32], [0, -32]]) await run({ op: 'call', id: 'z', fn: 'go', args: [x, y], opts: zk() });
+    for (const o of [{ degreeBound: 32 }, { degreeBound: 16 }, { degreeBound: { __bigint__: '32' } }, { degreeBound: null }, { degreeBound: '32' },
+      { domainSize: 512, nQueries: 88, nConstraints: 32 }, { nQueries: 87 }, { nConstraints: 31 }, { domainSize: 1024 }, 'x', 0, [], null]) {
+      await run({ op: 'call', id: 'z', fn: 'go', args: [0, 32], opts: zk({ opts: o }) });
+    }
+    await run({ op: 'call', id: 'z', fn: 'go', args: [0, 32], opts: { zk: { publicPoints: zPP } } });
+    await run({ op: 'call', id: 'z', fn: 'go', args: [0, 32], opts: { zk: { proof: { $ref: 'zkShipped' } } } });
+    for (const pp of [[], zPP.slice(0, 2), [...zPP].reverse(), 'abc', 1, { 0: zPP[0] }]) await run({ op: 'call', id: 'z', fn: 'go', args: [0, 32], opts: zk({ publicPoints: pp }) });
+    for (const z of [undefined, null, 0, '', 'x', { __bigint__: '1' }]) await run({ op: 'call', id: 'z', fn: 'go', args: [0, 32], opts: z === undefined ? {} : { zk: z } });
+    await run({ op: 'call', id: 'z', fn: 'go', args: [0, 32], opts: { zk: { proof: 1, publicPoints: zPP } } });
+    await run({ op: 'deploy', as: 'n', wasm: W(ZK), slots: [], opts: {} });
+    await run({ op: 'call', id: 'n', fn: 'go', args: [0, 32], opts: zk() });
+  });
+  // AIR host: `go(p)` returns env.xmbl_air_verify(p). The data segment holds the fib-32 claim at 0, claim + 1 at 32
+  // and claim + p at 64. The staged proof is the seeded fib-32 proof, referenced as $ref airFib32: the replay
+  // rebuilds it from `airShipped` and checks its hash before substituting it.
+  const zair = await import('../packages/zero-knowledge/src/air.js');
+  const aTrace = []; { let a = 1n, b = 1n; for (let r = 0; r < 32; r++) { aTrace.push([a, b]); const nb = zf.add(a, b); a = b; b = nb; } }
+  const aClaim = aTrace[31][0];
+  const aSt = zair.STATEMENTS['fib-32'];
+  const aProof = withSeededRandom('air-fib32', () => zair.prove(zair.statementCtx('fib-32'), { trace: aTrace, transitions: aSt.transitions, boundary: aSt.boundary(aClaim) }));
+  const aJson = JSON.stringify(aProof, (k, x) => (typeof x === 'bigint' ? { __bigint__: x.toString() } : x));
+  REFS.airFib32 = JSON.parse(aJson);
+  const airShipped = { name: 'fib-32', trace: aTrace.map((r) => r.map(String)), claimed: String(aClaim), seed: 'air-fib32',
+    proofSha256: createHash('sha256').update(aJson).digest('hex'), proofBytes: aJson.length };
+  const AIR_DATA = [aClaim, aClaim + 1n, aClaim + zf.p].flatMap(leWord);
+  const AIR = mod(
+    sect(1, vec([ftype([I32], [I32])])),
+    sect(2, vec([imp('env', 'xmbl_air_verify', 0)])),
+    sect(3, vec([[0]])),
+    sect(5, vec([[0x01, 1, 1]])),
+    sect(7, vec([[...wname('memory'), 0x02, 0], exp('go', 1)])),
+    sect(10, vec([func([], [...G(0), ...CALL(0)])])),
+    sect(11, vec([[0x00, ...C(0), 0x0b, ...uleb(AIR_DATA.length), ...AIR_DATA]])),
+  );
+  const airO = (statement = 'fib-32') => ({ air: { statement, proof: { $ref: 'airFib32' } } });
+  await script('air host', async (run) => {
+    await run({ op: 'deploy', as: 'a', wasm: W(AIR), slots: [], opts: { airHost: true } });
+    for (const p of [0, 32, 64, 65536 - 32, 65536 - 31, -1]) await run({ op: 'call', id: 'a', fn: 'go', args: [p], opts: airO() });
+    for (const st of [['fib-32'], 'hashchain-16', 'nope', '__proto__', 'constructor', 'toString', '', null, 0]) await run({ op: 'call', id: 'a', fn: 'go', args: [0], opts: airO(st) });
+    await run({ op: 'call', id: 'a', fn: 'go', args: [0], opts: { air: { statement: 'fib-32' } } });
+    await run({ op: 'call', id: 'a', fn: 'go', args: [0], opts: { air: { statement: 'fib-32', proof: 1 } } });
+    for (const x of [undefined, null, 0, '', 'x']) await run({ op: 'call', id: 'a', fn: 'go', args: [0], opts: x === undefined ? {} : { air: x } });
+    await run({ op: 'deploy', as: 'n', wasm: W(AIR), slots: [], opts: {} });
+    await run({ op: 'call', id: 'n', fn: 'go', args: [0], opts: airO() });
+  });
+  // FHE host: the handle table starts from the staged inputs; `ad` / `mu` run env.xmbl_fhe_add / _mul on two handles
+  // and `dump` the result (digest at 0, its status into slot 8 and the 32 digest bytes into slots 0..7, so every
+  // digest byte and the new handle are in the call's result). The staged ciphertexts and keys are recipes ($ref):
+  // coefficient j of polynomial `seed` is sha256("fhe-vec:<seed>:<j>") mod Q, `wild` puts it outside [0, Q) (negated,
+  // +3Q, times -Q), and the replay rebuilds each from `fheShipped` and checks its hash before substituting it.
+  const bfv = await import('../packages/identity/src/bfv.js');
+  const fheShipped = {};
+  const fpoly = ({ $poly, mode = 'plain', form = 'array', len = bfv.N, tail = [] }) => {
+    const cs = Array.from({ length: len }, (_, j) => {
+      const v = BigInt('0x' + createHash('sha256').update(`fhe-vec:${$poly}:${j}`).digest('hex')) % bfv.Q;
+      if (mode !== 'wild') return v;
+      return [-v, v + 3n * bfv.Q, v, -(v * bfv.Q)][j % 4];
+    }).map((x) => ({ __bigint__: x.toString() }));
+    const all = [...cs, ...tail];
+    if (form === 'object') { const o = {}; all.forEach((x, j) => { o[j] = x; }); return o; }
+    return all;
+  };
+  const fexpand = (t) => {
+    if (t === null || typeof t !== 'object') return t;
+    if (typeof t.$poly === 'string') return fpoly(t);
+    if (Array.isArray(t)) return t.map(fexpand);
+    const o = {}; for (const k of Object.keys(t)) o[k] = fexpand(t[k]); return o;
+  };
+  const FP = (seed, more = {}) => ({ $poly: seed, ...more });
+  const fref = (name, template) => {
+    const v = fexpand(template);
+    const text = JSON.stringify(v);
+    fheShipped[name] = { template, sha256: createHash('sha256').update(text).digest('hex') };
+    REFS[name] = v;
+    return { $ref: name };
+  };
+  const fA = fref('fheA', { c: [FP('a0'), FP('a1')] });
+  const fB = fref('fheB', { c: [FP('b0'), FP('b1')] });
+  const fW = fref('fheW', { c: [FP('w0', { mode: 'wild' }), FP('w1', { mode: 'wild' })] });
+  const fRlk = fref('fheRlk', [0, 1, 2, 3].map((i) => ({ a: FP('ra' + i), b: FP('rb' + i) })));
+  const fRlkW = fref('fheRlkW', [0, 1, 2, 3].map((i) => ({ a: FP('wa' + i, { mode: 'wild' }), b: FP('wb' + i, { mode: 'wild' }) })));
+  const fRlkO = fref('fheRlkO', { 0: { a: FP('ra0'), b: FP('rb0', { form: 'object' }) }, 1: { a: FP('ra1'), b: FP('rb1') }, 2: { a: FP('ra2'), b: FP('rb2') }, 3: { a: FP('ra3'), b: FP('rb3') } });
+  const fRlk3 = fref('fheRlk3', [0, 1, 2].map((i) => ({ a: FP('ra' + i), b: FP('rb' + i) })));
+  const fA0 = fref('fheA0', FP('a0'));
+  const fA1 = fref('fheA1', FP('a1'));
+  const fA0obj = fref('fheA0obj', FP('a0', { form: 'object' }));
+  const fA0short = fref('fheA0short', FP('a0', { len: bfv.N - 1 }));
+  const fA0long = fref('fheA0long', FP('a0', { len: bfv.N + 1 }));
+  const fA0tail = fref('fheA0tail', FP('a0', { tail: ['x'] }));
+  const FHE = mod(
+    sect(1, vec([ftype([I32, I32], [I32]), ftype([I32], [I32])])),
+    sect(2, vec([imp('env', 'xmbl_fhe_add', 0), imp('env', 'xmbl_fhe_mul', 0), imp('env', 'xmbl_fhe_digest', 0), imp('env', 'xmbl_verkle_set', 0)])),
+    sect(3, vec([[1], [0], [0], [1], [0], [0], [0], [0]])),
+    sect(5, vec([[0x01, 1, 1]])),
+    sect(7, vec([[...wname('memory'), 0x02, 0], exp('ad', 5), exp('mu', 6), exp('dg', 7), exp('dp', 8), exp('am', 9), exp('ma', 10), exp('aa', 11)])),
+    sect(10, vec([
+      func([], [...C(8), ...G(0), ...C(0), ...CALL(2), ...CALL(3), DROP,
+        ...[0, 1, 2, 3, 4, 5, 6, 7].flatMap((k) => [...C(k), ...C(0), 0x28, 0x02, k * 4, ...CALL(3), DROP]), ...G(0)]),
+      func([], [...G(0), ...G(1), ...CALL(0), ...CALL(4)]),
+      func([], [...G(0), ...G(1), ...CALL(1), ...CALL(4)]),
+      func([], [...G(0), ...CALL(4)]),
+      func([], [...G(0), ...G(1), ...CALL(2)]),
+      func([], [...G(0), ...G(1), ...CALL(0), ...G(1), ...CALL(1), ...CALL(4)]),
+      func([], [...G(0), ...G(1), ...CALL(1), ...G(0), ...CALL(0), ...CALL(4)]),
+      func([[1, I32]], [...G(0), ...G(1), ...CALL(0), 0x22, 2, ...G(2), ...CALL(0), ...CALL(4)]),
+    ])),
+  );
+  const F = (extra = {}) => ({ fhe: { inputs: [fA, fB], rlk: fRlk, ...extra } });
+  const FI = (inputs, extra = {}) => F({ inputs, ...extra });
+  await script('fhe host', async (run) => {
+    const call = (fn, args, opts) => run({ op: 'call', id: 'f', fn, args, opts });
+    await run({ op: 'deploy', as: 'f', wasm: W(FHE), slots: [], opts: { fheHost: true } });
+    // Staged digests, add, mul with and without relinearization, chains through computed handles.
+    for (const h of [0, 1]) await call('dg', [h], F());
+    for (const ab of [[0, 1], [0, 0], [1, 0]]) await call('ad', ab, F());
+    await call('mu', [0, 1], F());
+    await call('mu', [0, 1], F({ rlk: null }));
+    await call('am', [0, 1], F());
+    await call('ma', [0, 1], F({ rlk: null }));
+    await call('aa', [0, 1], F());
+    // Handles out of range, memory bounds.
+    for (const ab of [[0, 2], [-1, 0], [0, 5]]) await call('ad', ab, F());
+    await call('mu', [2, 0], F());
+    for (const h of [2, -1]) await call('dg', [h], F());
+    for (const p of [-1, 65536 - 32, 65536 - 31]) await call('dp', [0, p], F());
+    // Coefficients outside [0, Q): staged and in the relinearization key.
+    await call('ad', [0, 1], FI([fW, fA]));
+    await call('mu', [0, 1], FI([fW, fA]));
+    await call('dg', [0], FI([fW]));
+    await call('mu', [0, 1], F({ rlk: fRlkW }));
+    // Falsy entries.
+    for (const ab of [[0, 1], [2, 1], [3, 1], [4, 1], [5, 1], [6, 1]]) await call('ad', ab, FI([null, fA, 0, '', false, { __bigint__: '0' }, { __bigint__: '7' }]));
+    for (const h of [0, 2, 5, 6]) await call('dg', [h], FI([null, fA, 0, '', false, { __bigint__: '0' }, { __bigint__: '7' }]));
+    // Malformed ciphertexts, each through add, mul and digest.
+    const bad = [{}, { c: null }, { c: 5 }, { c: 'ab' }, { c: [] }, { c: { length: 2, 0: fA0 } }, { c: { length: '3' } }, { c: { length: { __bigint__: '2' } } },
+      { c: { length: 2.5 } }, { c: { length: [2] } }, { c: { length: true } }, { c: [fA0short, fA1] }, { c: [fA0obj, fA1] }, { c: [5, fA1] }, { c: [0, fA1] }, { c: ['', fA1] },
+      { c: [fA0long, fA1] }, { c: [fA0tail, fA1] }, { c: [fA0] }, { c: [fA0, fA1, 'junk'] }, { c: { 0: fA0, 1: fA1 } }, 'abc', 7, true, [fA0, fA1], { __bigint__: '9' }];
+    for (const b of bad) {
+      await call('ad', [0, 1], FI([b, fA]));
+      await call('mu', [0, 1], FI([b, fA]));
+      await call('dg', [0], FI([b]));
+    }
+    // A digest's toString(16) of every kind of staged element.
+    await call('dg', [0], FI([{ c: [[1, 2.5, -3, 0.1, 1e21, 2 ** 53 + 2, 'x', true, false, [1, [2, { __bigint__: '3' }]], { k: 1 }, { __bigint__: '-255' }], 7, 'yz', { __bigint__: '16' }] }]));
+    for (const c of [[null], [[null]], [[[null]]], [[]], [[{ __bigint__: '0' }]]]) await call('dg', [0], FI([{ c }]));
+    // Relinearization keys of every shape.
+    for (const rlk of ['abcd', 5, true, [1, 2, 3, 4], fRlk3, fRlkO, { __bigint__: '0' }, { __bigint__: '5' }, [fRlk, fRlk, fRlk, fRlk], 0, '']) await call('mu', [0, 1], F({ rlk }));
+    // The staged table itself.
+    for (const inputs of ['ab', 5, {}, true, null, 0, { __bigint__: '3' }, [], [fA]]) {
+      await call('ad', [0, 1], { fhe: { inputs } });
+      await call('dg', [0], { fhe: { inputs } });
+    }
+    for (const fhe of [undefined, null, 'x', 5, [fA]]) await call('dg', [0], fhe === undefined ? {} : { fhe });
+    await run({ op: 'deploy', as: 'p', wasm: W(CALLER), slots: [], opts: { fheHost: true } });
+    await run({ op: 'call', id: 'p', fn: 'who', args: [], opts: { fhe: { inputs: 5 } } });
+    await run({ op: 'deploy', as: 'n', wasm: W(FHE), slots: [], opts: {} });
+    await run({ op: 'call', id: 'n', fn: 'dg', args: [0], opts: F() });
+  });
+  put('xmbl-storage-compute', 'xcl', { maxMemory: MAX_MEMORY, maxTime: MAX_TIME, zkShipped, airShipped, fheShipped, scripts });
+}
+
+// ── storage-compute: zero-knowledge (FRI + xzk), seeded blinds so the proofs are reproducible ──
+{
+  const xz = await import('../packages/zero-knowledge/src/xzk.js');
+  const fr = await import('../packages/zero-knowledge/src/fri.js');
+  const tagJ = (v) => JSON.parse(JSON.stringify(v, (k, x) => (typeof x === 'bigint' ? { __bigint__: x.toString() } : x)));
+  const revive = (v) => {
+    if (v === null || typeof v !== 'object') return v;
+    if (typeof v.__bigint__ === 'string') return BigInt(v.__bigint__);
+    if (Array.isArray(v)) return v.map(revive);
+    const o = {}; for (const k of Object.keys(v)) o[k] = revive(v[k]); return o;
+  };
+  const B = (x) => ({ __bigint__: String(x) });
+  const P = fr.p;
+  // A mutation: set `value` at `path` (or push it onto the array there); dx/dy/pts replace the statement.
+  const mutate = (proof, m) => {
+    const out = JSON.parse(JSON.stringify(proof));
+    if (!m.path) return out;
+    let cur = out; for (const k of m.path.slice(0, -1)) cur = cur[k];
+    const last = m.path[m.path.length - 1];
+    if (m.push) cur[last].push(m.value); else cur[last] = m.value;
+    return out;
+  };
+  const small = { degreeBound: 8, domainSize: 64, nQueries: 6, nConstraints: 5, grindBits: 4 };
+  const pts = (a) => a.map(([x, y]) => ({ x: BigInt(x), y: BigInt(y) }));
+  const statements = [
+    { pub: [[11, 101], [12, 205], [13, 313]], sec: [[21, 55555], [22, 66666]], dx: 99, blindDegree: 3, seed: 'vec-a' },
+    { pub: [[1, '123456789012345678'], [2, '987654321098765432']], sec: [[100, 7], [101, 8], [102, 9]], dx: '1152921504606846977', blindDegree: 2, seed: 'vec-b' },
+    { pub: [[5, 50]], sec: [[6, 60]], dx: 7, blindDegree: 18, seed: 'vec-c' },   // degree past K: FRI rejects
+  ];
+  const proofs = statements.map((st) => {
+    const ctx = xz.setup(small);
+    const publicPoints = pts(st.pub), secretPoints = pts(st.sec), derivedX = BigInt(st.dx);
+    const { Pt, derivedY } = xz.blindedCurve(ctx, { publicPoints, secretPoints, derivedX, blindDegree: st.blindDegree, blindSeed: st.seed });
+    const proof = xz.prove(ctx, { Pt, publicPoints, derivedX, derivedY });
+    const ok = xz.verify(ctx, { proof, publicPoints, derivedX, derivedY });
+    return { ...st, Pt: Pt.map(String), derivedY: String(derivedY), proof: tagJ(proof), ok };
+  });
+  // Tampers on statement 0, each with the JS verdict over the revived staged JSON.
+  const s0 = proofs[0], p0 = s0.proof, fq = p0.friP.queries[0];
+  const m = [
+    { name: 'genuine' },
+    { name: 'derivedY+1', dy: B(BigInt(s0.derivedY) + 1n) },
+    { name: 'derivedX+p (same field point)', dx: B(BigInt(s0.dx) + P) },
+    { name: 'derivedY+p (same field point)', dy: B(BigInt(s0.derivedY) + P) },
+    { name: 'rootP changed', path: ['rootP'], value: '0'.repeat(64) },
+    { name: 'nonce+1', path: ['friP', 'nonce'], value: p0.friP.nonce + 1 },
+    { name: 'nonce as string', path: ['friP', 'nonce'], value: String(p0.friP.nonce) },
+    { name: 'nonce as bigint', path: ['friP', 'nonce'], value: B(p0.friP.nonce) },
+    { name: 'grindBits 0', path: ['friP', 'grindBits'], value: 0 },
+    { name: 'K as string', path: ['friP', 'K'], value: '8' },
+    { name: 'N as bigint', path: ['friP', 'N'], value: B(64) },
+    { name: 'extInput true', path: ['friP', 'extInput'], value: true },
+    { name: 'extInput "" (falsy)', path: ['friP', 'extInput'], value: '' },
+    { name: 'extInput 0n (falsy)', path: ['friP', 'extInput'], value: B(0) },
+    { name: 'base a as decimal string', path: ['friP', 'queries', 0, 'steps', 0, 'a'], value: fq.steps[0].a.__bigint__ },
+    { name: 'base a unreduced', path: ['friP', 'queries', 0, 'steps', 0, 'a'], value: B(BigInt(fq.steps[0].a.__bigint__) + P) },
+    { name: 'base a as hex bigint', path: ['friP', 'queries', 0, 'steps', 0, 'a'], value: B('0x' + BigInt(fq.steps[0].a.__bigint__).toString(16)) },
+    { name: 'ext a as object', path: ['friP', 'queries', 0, 'steps', 1, 'a'], value: Object.fromEntries(fq.steps[1].a.map((v, i) => [String(i), v])) },
+    { name: 'ext a with a fifth limb', path: ['friP', 'queries', 0, 'steps', 1, 'a'], value: [...fq.steps[1].a, B(5)] },
+    { name: 'ext a with a number limb', path: ['friP', 'queries', 0, 'steps', 1, 'a'], value: [Number(fq.steps[1].a[0].__bigint__), ...fq.steps[1].a.slice(1)] },
+    { name: 'path as one string', path: ['friP', 'queries', 0, 'steps', 0, 'pa'], value: fq.steps[0].pa.join('') },
+    { name: 'path with a null', path: ['friP', 'queries', 0, 'steps', 0, 'pa'], value: [null, ...fq.steps[0].pa.slice(1)] },
+    { name: 'step i as string', path: ['friP', 'queries', 0, 'steps', 0, 'i'], value: String(fq.steps[0].i) },
+    { name: 'step i as bigint', path: ['friP', 'queries', 0, 'steps', 1, 'i'], value: B(fq.steps[1].i) },
+    { name: 'idx0 as string', path: ['friP', 'queries', 0, 'idx0'], value: String(fq.idx0) },
+    { name: 'queries as an object', path: ['friP', 'queries'], value: Object.assign(Object.fromEntries(p0.friP.queries.map((q, i) => [String(i), q])), { length: p0.friP.queries.length }) },
+    { name: 'queries one short', path: ['friP', 'queries'], value: p0.friP.queries.slice(1) },
+    { name: 'last root as a one-element array', path: ['friP', 'roots', p0.friP.roots.length - 1], value: [p0.friP.roots[p0.friP.roots.length - 1]] },
+    { name: 'first root as a one-element array', path: ['friP', 'roots', 0], value: [p0.friP.roots[0]] },
+    { name: 'roots as an object', path: ['friP', 'roots'], value: Object.assign(Object.fromEntries(p0.friP.roots.map((r, i) => [String(i), r])), { length: p0.friP.roots.length }) },
+    { name: 'finalWord extra equal word', path: ['friP', 'finalWord'], push: true, value: p0.friP.finalWord[0] },
+    { name: 'finalWord extra other word', path: ['friP', 'finalWord'], push: true, value: [B(1), B(2), B(3), B(4)] },
+    { name: 'finalWord as an object', path: ['friP', 'finalWord'], value: { 0: p0.friP.finalWord[0], length: 1 } },
+    { name: 'finalWord limb unreduced', path: ['friP', 'finalWord', 0, 0], value: B(BigInt(p0.friP.finalWord[0][0].__bigint__) + P) },
+    { name: 'friC null', path: ['friC'], value: null },
+    { name: 'cons extra entry', path: ['cons'], push: true, value: p0.cons[0] },
+    { name: 'cons i as string', path: ['cons', 0, 'i'], value: String(p0.cons[0].i) },
+    { name: 'cons Pv as string', path: ['cons', 0, 'Pv'], value: p0.cons[0].Pv.__bigint__ },
+    { name: 'cons Cv negative alias', path: ['cons', 0, 'Cv'], value: B(BigInt(p0.cons[0].Cv.__bigint__) - P) },
+    { name: 'publicPoints x as string', pts: s0.pub.map(([x, y], i) => ({ x: i === 0 ? String(x) : B(x), y: B(y) })) },
+    { name: 'publicPoints x aliased +p', pts: s0.pub.map(([x, y], i) => ({ x: B(i === 1 ? BigInt(x) + P : BigInt(x)), y: B(y) })) },
+    { name: 'publicPoints as an object', pts: { 0: { x: B(11), y: B(101) } } },
+    { name: 'publicPoints empty', pts: [] },
+  ];
+  const tampers = m.map((t) => {
+    const ctx = xz.setup(small);
+    const proof = mutate(p0, t);
+    const ptsJ = t.pts ?? s0.pub.map(([x, y]) => ({ x: B(x), y: B(y) }));
+    const dx = t.dx ?? B(s0.dx), dy = t.dy ?? B(s0.derivedY);
+    let ok; try { ok = xz.verify(ctx, { proof: revive(proof), publicPoints: revive(ptsJ), derivedX: revive(dx), derivedY: revive(dy) }); } catch { ok = false; }
+    return { ...t, ok: !!ok, value: t.value === undefined ? null : t.value, has: t.value !== undefined };
+  });
+  // An extension-input FRI proof (an AIR composition codeword) and its verdicts.
+  const fdom = fr.domainOfSize(32);
+  const ecoef = Array.from({ length: 4 }, (_, i) => [BigInt(3 + i), BigInt(5 * i), 7n, BigInt(i * i)]);
+  const ecw = fdom.map((x) => { let r = [0n, 0n, 0n, 0n]; for (let i = ecoef.length - 1; i >= 0; i--) r = fr.eAdd(fr.eScale(r, x), ecoef[i]); return r; });
+  const ef = fr.friProve(ecw, fdom, 4, 5, 3, true);
+  const ext = {
+    cw: ecw.map((e) => e.map(String)), K: 4, N: 32, nq: 5, grind: 3, proof: tagJ(ef),
+    verdicts: { ext: fr.friVerify(ef, fdom, 4, 5, 3, true), base: fr.friVerify(ef, fdom, 4, 5, 3, false), k8: fr.friVerify(ef, fdom, 8, 5, 3, true) },
+  };
+  // The shipped parameters (setup({})): the proof is pinned by its hash to keep the file small.
+  const dctx = xz.setup({});
+  const dPub = pts([[1, '0x123456789abcdef'], [2, '0xfedcba987654321'], [3, '0x0f0f0f0f0f0f0f0']]);
+  const dSec = pts([[100, 1], [101, 2], [102, 3]]);
+  const dDx = (0xabcdef12345n | 1n) + 1000n;
+  const dc = xz.blindedCurve(dctx, { publicPoints: dPub, secretPoints: dSec, derivedX: dDx, blindSeed: 'vec-default' });
+  const dProof = xz.prove(dctx, { Pt: dc.Pt, publicPoints: dPub, derivedX: dDx, derivedY: dc.derivedY });
+  const dJson = JSON.stringify(tagJ(dProof));
+  const shipped = {
+    pub: dPub.map((q) => [String(q.x), String(q.y)]), sec: dSec.map((q) => [String(q.x), String(q.y)]), dx: String(dDx), seed: 'vec-default',
+    derivedY: String(dc.derivedY), proofSha256: createHash('sha256').update(dJson).digest('hex'), proofBytes: dJson.length,
+    ok: xz.verify(dctx, { proof: dProof, publicPoints: dPub, derivedX: dDx, derivedY: dc.derivedY }),
+    okForged: xz.verify(dctx, { proof: dProof, publicPoints: dPub, derivedX: dDx, derivedY: fr.add(dc.derivedY, 1n) }),
+  };
+  put('xmbl-storage-compute', 'zk', { small, proofs, tampers, ext, shipped });
+}
+
+
+// ── storage-compute: AIR (general zero knowledge), seeded randomness so the proofs are reproducible ──
+{
+  const air = await import('../packages/zero-knowledge/src/air.js');
+  const fr = await import('../packages/zero-knowledge/src/fri.js');
+  const tagJ = (v) => JSON.parse(JSON.stringify(v, (k, x) => (typeof x === 'bigint' ? { __bigint__: x.toString() } : x)));
+  const revive = (v) => {
+    if (v === null || typeof v !== 'object') return v;
+    if (typeof v.__bigint__ === 'string') return BigInt(v.__bigint__);
+    if (Array.isArray(v)) return v.map(revive);
+    const o = {}; for (const k of Object.keys(v)) o[k] = revive(v[k]); return o;
+  };
+  const B = (x) => ({ __bigint__: String(x) });
+  const P = fr.p;
+  const mutate = (proof, m) => {
+    const out = JSON.parse(JSON.stringify(proof));
+    if (!m.path) return out;
+    let cur = out; for (const k of m.path.slice(0, -1)) cur = cur[k];
+    const last = m.path[m.path.length - 1];
+    if (m.push) cur[last].push(m.value); else if (m.del) delete cur[last]; else cur[last] = m.value;
+    return out;
+  };
+  const S = air.STATEMENTS;
+  const fibTrace = (T) => { const t = []; let a = 1n, b = 1n; for (let r = 0; r < T; r++) { t.push([a, b]); const nb = fr.add(a, b); a = b; b = nb; } return t; };
+  const chainTrace = (T, x) => { const t = []; for (let r = 0; r < T; r++) { t.push([x]); x = fr.add(fr.mul(fr.mul(x, x), x), 987654321n); } return t; };
+  const ctxView = (c) => ({ T: c.T, W: c.W, D: c.D, K: c.K, N: c.N, blowup: c.blowup, nq: c.nq, nc: c.nc, grind: c.grind, blindDeg: c.blindDeg, g: String(c.g), step: c.step });
+  const cellsJ = (b) => b.map((c) => ({ row: c.row, col: c.col, value: String(c.value) }));
+  // Small systems, proofs inline: [name, params, statement whose transitions it uses, trace, boundary].
+  const ft = fibTrace(8), bad = ft.map((r) => r.slice()); bad[3][1] = fr.add(bad[3][1], 1n);
+  const ct = chainTrace(8, 1234567n);
+  const fibB = (t) => [{ row: 0, col: 0, value: 1n }, { row: 0, col: 1, value: 1n }, { row: 7, col: 0, value: t[7][0] }];
+  const smallFib = { traceLen: 8, width: 2, constraintDeg: 1, blowup: 4, nq: 4, nc: 3, grindBits: 4 };
+  const smallChain = { traceLen: 8, width: 1, constraintDeg: 3, blowup: 4, nq: 4, nc: 3, grindBits: 4 };
+  const systems = [
+    { name: 'fib-8', params: smallFib, rules: 'fib-32', trace: ft, boundary: fibB(ft), seed: 'air-a' },
+    { name: 'fib-8 broken trace', params: smallFib, rules: 'fib-32', trace: bad, boundary: fibB(ft), seed: 'air-b' },
+    { name: 'chain-8', params: smallChain, rules: 'hashchain-16', trace: ct, boundary: [{ row: 7, col: 0, value: ct[7][0] }], seed: 'air-c' },
+  ].map((s) => {
+    const ctx = air.setup(s.params), transitions = S[s.rules].transitions;
+    const proof = withSeededRandom(s.seed, () => air.prove(ctx, { trace: s.trace, transitions, boundary: s.boundary }));
+    const again = withSeededRandom(s.seed, () => air.prove(ctx, { trace: s.trace, transitions, boundary: s.boundary }));
+    if (JSON.stringify(tagJ(proof)) !== JSON.stringify(tagJ(again))) throw new Error('air: seeded prove is not deterministic');
+    return { name: s.name, params: s.params, rules: s.rules, ctx: ctxView(ctx), trace: s.trace.map((r) => r.map(String)), boundary: cellsJ(s.boundary), seed: s.seed,
+      proof: tagJ(proof), ok: air.verify(ctx, { proof, transitions, boundary: s.boundary }) };
+  });
+  // Staged mutations of the fib-8 proof, each with the JS verdict over the revived staged JSON.
+  const p0 = systems[0].proof, o0 = p0.opens[0];
+  const claimed = ft[7][0];
+  const m = [
+    { name: 'genuine' },
+    { name: 'claimed + 1', claimed: claimed + 1n },
+    { name: 'claimed + p (same field point, other transcript)', claimed: claimed + P },
+    { name: 'roots one short', path: ['roots'], value: p0.roots.slice(1) },
+    { name: 'roots as an object', path: ['roots'], value: { 0: p0.roots[0], 1: p0.roots[1], length: 2 } },
+    { name: 'roots[1] null', path: ['roots', 1], value: null },
+    { name: 'rootM empty', path: ['rootM'], value: '' },
+    { name: 'rootM a number', path: ['rootM'], value: 7 },
+    { name: 'rootM missing', path: ['rootM'], del: true },
+    { name: 'rootD changed', path: ['rootD'], value: '0'.repeat(64) },
+    { name: 'friC.roots[0] changed', path: ['friC', 'roots', 0], value: '0'.repeat(64) },
+    { name: 'friC null', path: ['friC'], value: null },
+    { name: 'friC nonce + 1', path: ['friC', 'nonce'], value: p0.friC.nonce + 1 },
+    { name: 'friC extInput false', path: ['friC', 'extInput'], value: false },
+    { name: 'opens one short', path: ['opens'], value: p0.opens.slice(1) },
+    { name: 'opens extra entry', path: ['opens'], push: true, value: o0 },
+    { name: 'opens as an object', path: ['opens'], value: Object.assign(Object.fromEntries(p0.opens.map((o, i) => [String(i), o])), { length: p0.opens.length }) },
+    { name: 'opens null', path: ['opens'], value: null },
+    { name: 'open i as string', path: ['opens', 0, 'i'], value: String(o0.i) },
+    { name: 'open i + 1', path: ['opens', 0, 'i'], value: o0.i + 1 },
+    { name: 'sCur missing', path: ['opens', 0, 'sCur'], del: true },
+    { name: 'sCur as an object', path: ['opens', 0, 'sCur'], value: { 0: o0.sCur[0], 1: o0.sCur[1] } },
+    { name: 'sCur extra salt', path: ['opens', 0, 'sCur'], push: true, value: 'ab' },
+    { name: 'sCur[0] short', path: ['opens', 0, 'sCur', 0], value: o0.sCur[0].slice(0, 31) },
+    { name: 'sNxt[1] a number', path: ['opens', 0, 'sNxt', 1], value: 5 },
+    { name: 'cur[0] as decimal string', path: ['opens', 0, 'cur', 0], value: o0.cur[0].__bigint__ },
+    { name: 'cur[0] as a number', path: ['opens', 0, 'cur', 0], value: Number(o0.cur[0].__bigint__) },
+    { name: 'cur[0] unreduced', path: ['opens', 0, 'cur', 0], value: B(BigInt(o0.cur[0].__bigint__) + P) },
+    { name: 'cur as an object', path: ['opens', 0, 'cur'], value: { 0: o0.cur[0], 1: o0.cur[1] } },
+    { name: 'cur extra value', path: ['opens', 0, 'cur'], push: true, value: B(9) },
+    { name: 'nxt[1] + 1', path: ['opens', 0, 'nxt', 1], value: B(fr.add(BigInt(o0.nxt[1].__bigint__), 1n)) },
+    { name: 'pCur[0] as one string', path: ['opens', 0, 'pCur', 0], value: o0.pCur[0].join('') },
+    { name: 'pNxt missing', path: ['opens', 0, 'pNxt'], del: true },
+    { name: 'Dv limb + 1', path: ['opens', 0, 'Dv', 2], value: B(fr.add(BigInt(o0.Dv[2].__bigint__), 1n)) },
+    { name: 'Dv limb unreduced', path: ['opens', 0, 'Dv', 0], value: B(BigInt(o0.Dv[0].__bigint__) + P) },
+    { name: 'Dv fifth limb', path: ['opens', 0, 'Dv'], push: true, value: B(1) },
+    { name: 'Dv as an object', path: ['opens', 0, 'Dv'], value: Object.fromEntries(o0.Dv.map((v, i) => [String(i), v])) },
+    { name: 'Dv limb a number', path: ['opens', 0, 'Dv', 1], value: Number(o0.Dv[1].__bigint__) },
+    { name: 'Mv fifth limb', path: ['opens', 0, 'Mv'], push: true, value: B(1) },
+    { name: 'Mv limb as string', path: ['opens', 0, 'Mv', 3], value: o0.Mv[3].__bigint__ },
+    { name: 'pM null', path: ['opens', 0, 'pM'], value: null },
+  ];
+  const ctx0 = air.setup(smallFib), fibT = S['fib-32'].transitions;
+  const tampers = m.map((t) => {
+    const proof = mutate(p0, t);
+    const c = t.claimed ?? claimed;
+    const boundary = [{ row: 0, col: 0, value: 1n }, { row: 0, col: 1, value: 1n }, { row: 7, col: 0, value: c }];
+    let ok; try { ok = air.verify(ctx0, { proof: revive(proof), transitions: fibT, boundary }); } catch { ok = false; }
+    return { name: t.name, path: t.path ?? null, value: t.value === undefined ? null : t.value, push: !!t.push, del: !!t.del, claimed: String(c), ok: !!ok };
+  });
+  // The registered statements at their shipped sizes: proofs pinned by hash (each is megabytes of JSON).
+  const shipped = [['fib-32', fibTrace(32), 'air-fib32'], ['hashchain-16', chainTrace(16, 1234567n), 'air-chain16']].map(([name, trace, seed]) => {
+    const st = S[name], ctx = air.statementCtx(name);
+    const claimedS = trace[st.params.traceLen - 1][0];
+    const proof = withSeededRandom(seed, () => air.prove(ctx, { trace, transitions: st.transitions, boundary: st.boundary(claimedS) }));
+    const json = JSON.stringify(tagJ(proof));
+    const other = name === 'fib-32' ? 'hashchain-16' : 'fib-32';
+    return { name, ctx: ctxView(ctx), trace: trace.map((r) => r.map(String)), claimed: String(claimedS), seed,
+      proofSha256: createHash('sha256').update(json).digest('hex'), proofBytes: json.length,
+      verdicts: {
+        genuine: air.verifyStatement(name, revive(JSON.parse(json)), claimedS),
+        plusOne: air.verifyStatement(name, revive(JSON.parse(json)), claimedS + 1n),
+        plusP: air.verifyStatement(name, revive(JSON.parse(json)), claimedS + P),
+        other: air.verifyStatement(other, revive(JSON.parse(json)), claimedS),
+        unknown: air.verifyStatement('nope', revive(JSON.parse(json)), claimedS),
+      } };
+  });
+  put('xmbl-storage-compute', 'air', { systems, tampers, shipped });
 }
 
 if (CHECK && drift) { console.log(`\n${drift} vector file(s) drifted from the JS reference — run node scripts/gen-rust-vectors.mjs`); process.exit(1); }

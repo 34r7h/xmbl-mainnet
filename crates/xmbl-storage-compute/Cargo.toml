@@ -26,6 +26,7 @@ tokio = { version = "1", optional = true, features = ["rt", "sync", "time", "mac
 wasmi = { version = "2.0", optional = true }
 num-bigint = { version = "0.4", optional = true }
 num-traits = { version = "0.2", optional = true }
+getrandom = { version = "0.2", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -37,7 +38,7 @@ default = []
 net = ["dep:xmbl-networking", "xmbl-networking/net", "dep:futures", "dep:tokio"]
 # XCL smart contracts (packages/contracts ContractHost) executed in a wasmi sandbox: deploy, link, call, with the slot,
 # byte-keyed, word, UTXO, compose and crypto host ABIs. Needs rustc 1.86 (wasmi).
-contracts = ["dep:wasmi", "dep:num-bigint", "dep:num-traits", "xmbl-identity/mayo"]
+contracts = ["dep:wasmi", "dep:num-bigint", "dep:num-traits", "dep:getrandom", "xmbl-identity/mayo"]
 
 [dev-dependencies]
 xmbl-state-machine = { path = "../xmbl-state-machine" }
