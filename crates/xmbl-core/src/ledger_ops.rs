@@ -34,15 +34,18 @@ const CANON_CURSOR: &[u8] = b"canon:cursor";
 const TOTAL_SHARDS: usize = 4;
 
 /// The ops this module answers.
-pub const OPS: [&str; 5] = [
+pub const OPS: [&str; 6] = [
     "chain",
     "ledger_capabilities",
     "apply_canonical",
     "apply_backfill",
     "state_tree",
+    "evict",
 ];
 /// The ops that write either store, one at a time (`LEDGER_WRITES`, less those not ported yet).
-const WRITES: [&str; 2] = ["apply_canonical", "apply_backfill"];
+const WRITES: [&str; 3] = ["apply_canonical", "apply_backfill", "evict"];
+/// The most keys one `evict` takes (`EVICT_MAX`).
+const EVICT_MAX: usize = 500;
 
 /// The versions this process runs, under the JS node's names (`RUNNING_VERSIONS`).
 pub fn running_versions() -> Value {
@@ -91,6 +94,23 @@ fn range(db: &mut DB, lo: &[u8], hi: &[u8]) -> Result<Rows, String> {
         }
     }
     Ok(out)
+}
+
+/// How many keys lie from `lo` up to `hi` (exclusive), without copying their values.
+fn count(db: &mut DB, lo: &[u8], hi: &[u8]) -> Result<u64, String> {
+    let mut it = db.new_iter().map_err(|e| e.to_string())?;
+    it.seek(lo);
+    let mut n = 0;
+    while let Some((k, _)) = it.current() {
+        if k.as_ref() >= hi {
+            break;
+        }
+        n += 1;
+        if !it.advance() {
+            break;
+        }
+    }
+    Ok(n)
 }
 
 /// JS truthiness of a JSON value.
@@ -203,6 +223,41 @@ impl Stores {
         )
     }
 
+    /// The ledger half of `evict` (`XCLT.evict`): the durable `evicted:` row first, then every `block:` row whose
+    /// content key is `key`, with its `pool:m:` row. Answers the block rows deleted.
+    fn evict_rows(&mut self, key: &str, reason: &str) -> Result<u64, String> {
+        let at = iso8601_ms(now_ms());
+        let row = json!({ "reason": reason, "at": at }).to_string();
+        self.ledger
+            .put(format!("evicted:{key}").as_bytes(), row.as_bytes())
+            .map_err(|e| format!("the evicted row could not be written: {e}"))?;
+        self.evicted
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(key.to_string());
+        let mut doomed = Vec::new();
+        for (k, v) in range(&mut self.ledger, b"block:", b"block;")? {
+            let Ok(raw) = jsjson::parse(&String::from_utf8_lossy(&v)) else {
+                continue;
+            };
+            if content_key(&raw["tx"]).as_deref() == Some(key) {
+                doomed.push(k[b"block:".len()..].to_vec());
+            }
+        }
+        let mut rows = 0;
+        for id in doomed {
+            if self
+                .ledger
+                .delete(&[b"block:".as_slice(), &id].concat())
+                .is_ok()
+            {
+                rows += 1;
+            }
+            let _ = self.ledger.delete(&[b"pool:m:".as_slice(), &id].concat());
+        }
+        Ok(rows)
+    }
+
     /// `clearStoredCursor`: an error stops the write before it starts.
     fn clear_cursor(&mut self) -> Result<(), String> {
         if self.ledger.get(CANON_CURSOR).is_none() {
@@ -225,8 +280,8 @@ impl Stores {
             Some((at, _, _)) => rescan > 0 && now.saturating_sub(at) > rescan,
         };
         if stale {
-            let b = range(&mut self.ledger, b"block:", b"block;").map(|r| r.len() as u64);
-            let c = range(&mut self.ledger, b"cube:", b"cube;").map(|r| r.len() as u64);
+            let b = count(&mut self.ledger, b"block:", b"block;");
+            let c = count(&mut self.ledger, b"cube:", b"cube;");
             match (b, c) {
                 (Ok(b), Ok(c)) => self.counts = Some((now, b, c)),
                 _ => return (None, None),
@@ -243,6 +298,23 @@ impl Stores {
     fn flush(&mut self) {
         let _ = self.xvsm.flush();
         let _ = self.ledger.flush();
+    }
+}
+
+/// `contentKey(tx)`: an anchor's `event:hash`, any other typed tx's `xid:<xid>`.
+fn content_key(tx: &Value) -> Option<String> {
+    if tx["type"] == json!("anchor") && truthy(tx.get("event")) && truthy(tx.get("hash")) {
+        return Some(format!(
+            "{}:{}",
+            template(&tx["event"]),
+            template(&tx["hash"])
+        ));
+    }
+    match tx.get("xid") {
+        Some(Value::String(x)) if xmbl_cubic_ledger::tx_validator::is_xid(x) => {
+            Some(format!("xid:{x}"))
+        }
+        _ => None,
     }
 }
 
@@ -437,9 +509,11 @@ impl LedgerOps {
                 // apply_canonical, which leaves the blocks alone
                 "rescues_non_anchor_blocks": false,
                 "reports_wiped_count": false,
-                "evicts_invalid_for_good": false,
-                "evict_op": false,
-                "eviction_survives_rebuild": false,
+                // the `evict` op writes a durable `evicted:` row, loaded at boot
+                "evicts_invalid_for_good": true,
+                "evict_op": true,
+                // apply_canonical, this node's only rebuild, drops every evicted row from the set it is fed
+                "eviction_survives_rebuild": true,
                 "content_addressed_block_ids": false,
                 "rekeys_legacy_rows_on_boot": false,
                 "requires_typed_anchors": false,
@@ -498,6 +572,14 @@ impl LedgerOps {
         if op == "apply_backfill" {
             return Ok(op);
         }
+        if op == "evict" {
+            let body = match &req["keys"] {
+                Value::Array(a) => Value::Array(a.clone()),
+                _ => json!([req.get("key").cloned().unwrap_or(Value::Null)]),
+            };
+            let body = serde_json::to_string(&body).unwrap_or_default();
+            return Ok(format!("{op}:{}", hex(&Sha256::digest(body.as_bytes()))));
+        }
         let anchors = req["anchors"].as_array().map_or(&[][..], Vec::as_slice);
         let kept = drop_evicted(
             &self.evicted.read().unwrap_or_else(|p| p.into_inner()),
@@ -555,9 +637,17 @@ impl LedgerOps {
             });
             slot
         };
+        // Tests hold the lock this long first, so a second write deterministically meets a running one.
+        if let Some(ms) = std::env::var("XMBL_LEDGER_WRITE_HOLD_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+        {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
         let r = match op.as_str() {
             "apply_canonical" => self.apply_canonical(req),
             "apply_backfill" => self.apply_backfill(),
+            "evict" => self.evict(req),
             _ => json!({ "ok": false, "error": "unknown op" }),
         };
         // the write's last step: the reading of what it left, taken while it still holds the lock
@@ -623,6 +713,79 @@ impl LedgerOps {
             Ok(Ok(v)) => v,
             Ok(Err(e)) | Err(e) => json!({ "ok": false, "error": e }),
         }
+    }
+
+    /// `evict {keys, reason}`: remove named anchors from the ledger (the block rows, their pool rows, and a durable
+    /// `evicted:` row every later canonical set is filtered by) and from the tree (the key and its diff).
+    fn evict(&self, req: &Value) -> Value {
+        let raw: Vec<Value> = match (&req["keys"], req.get("key")) {
+            (Value::Array(a), _) => a.clone(),
+            (_, Some(k)) if truthy(Some(k)) => vec![k.clone()],
+            _ => Vec::new(),
+        };
+        if raw.is_empty() {
+            return json!({ "ok": false, "error": "evict requires keys[] (anchor:<event>:<hash> or <event>:<hash>)" });
+        }
+        if raw.len() > EVICT_MAX {
+            return json!({ "ok": false, "error": format!("evict capped at {EVICT_MAX} keys per call (got {})", raw.len()) });
+        }
+        let reason = match req.get("reason") {
+            Some(r) if truthy(Some(r)) => template(r),
+            _ => "operator eviction".to_string(),
+        };
+        self.run(move |s| {
+            let before = s.xvsm.get_state_root();
+            let mut results = Vec::new();
+            let (mut evicted, mut blocks_deleted, mut present) = (0u64, 0u64, 0u64);
+            for k in &raw {
+                let Some(k) = k.as_str().filter(|k| !k.is_empty()) else {
+                    results.push(json!({ "key": k, "evicted": false, "block_deleted": 0, "was_present": null, "error": "not a key" }));
+                    continue;
+                };
+                let content = k.strip_prefix("anchor:").unwrap_or(k).to_string();
+                let state_key = if k.starts_with("anchor:") {
+                    Some(k.to_string())
+                } else if k.starts_with("xid:") {
+                    None
+                } else {
+                    Some(format!("anchor:{k}"))
+                };
+                let mut entry = json!({ "key": k, "content_key": content, "state_key": state_key });
+                match s.evict_rows(&content, &reason) {
+                    Ok(rows) => {
+                        entry["evicted"] = json!(true);
+                        entry["block_deleted"] = json!(rows);
+                        evicted += 1;
+                        blocks_deleted += rows;
+                    }
+                    Err(e) => {
+                        entry["evicted"] = json!(false);
+                        entry["block_deleted"] = json!(0);
+                        entry["error"] = json!(e);
+                    }
+                }
+                match &state_key {
+                    Some(sk) => {
+                        let f = s.xvsm.forget(&json!([sk]));
+                        let was = f.keys.first().and_then(|x| x.was_present);
+                        entry["was_present"] = json!(was);
+                        if was == Some(true) {
+                            present += 1;
+                        }
+                    }
+                    None => entry["was_present"] = Value::Null,
+                }
+                results.push(entry);
+            }
+            s.counts = None;
+            let after = s.xvsm.get_state_root();
+            json!({
+                "ok": true, "requested": raw.len(), "evicted": evicted, "blocks_deleted": blocks_deleted,
+                "state_keys_present": present, "state_root_before": before, "state_root": after,
+                "root_moved": before != after, "keys": results,
+            })
+        })
+        .unwrap_or_else(|e| json!({ "ok": false, "error": e }))
     }
 
     /// `apply_backfill`: apply every block row the ledger holds into the tree.

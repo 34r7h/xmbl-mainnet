@@ -166,7 +166,7 @@ every row below is done. Each row is an op or role those callers depend on, the 
 | 8 | `chain` | state_root, applied_tx_count, tx_count, cube_curve.*, mempool.*, stmt/sig/pk | done (MAYO-signed stmt; mempool null and tx_count 0 until row 15) |
 | 9 | `ledger_capabilities` | capabilities.*, canon_cursor, writing | done (rescue and append false until rows 12 and 13, so a coordinator sends apply_canonical) |
 | 10 | `apply_canonical {anchors}` | applied, evicted_skipped, state_root | done |
-| 11 | `evict {keys, reason}` | requested, evicted, blocks_deleted, state_keys_present, root_moved, keys[] | todo |
+| 11 | `evict {keys, reason}` | requested, evicted, blocks_deleted, state_keys_present, root_moved, keys[] | done (`evict_op` true, which opens the broker xop channel for rows 20-26) |
 | 12 | `rebuild_ledger {anchors, gen, root}` | preserved, untyped, rejected, state_root, faces_sealed, cubes, canon_cursor | todo |
 | 13 | `append_canonical {gen, since, prev_root, to_seq, to_root, anchors}` | busy, stale, reset, appended, forgot, canon_cursor | todo |
 | 14 | ledger write lock (busy, join, unchanged) and `chain` during_write | busy, during_write | done |

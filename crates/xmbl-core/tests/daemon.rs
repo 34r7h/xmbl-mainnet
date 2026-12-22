@@ -1676,8 +1676,8 @@ fn canonical_root(dir: &Path, set: &[Value]) -> String {
 /// The ledger ops the coordinator sends: `ledger_capabilities` vetoes a wipe, `apply_canonical` makes the tree the
 /// canonical set less the durably evicted rows (and leaves the block store alone), a repeat answers `unchanged`,
 /// one write at a time (a second set is refused `busy`, the same set joins, `chain` answers the settled reading
-/// marked `during_write`), `apply_backfill` reads the block rows, `state_tree` reads the tree, and the tree is the
-/// same after a restart. A stored canonical cursor is dropped at boot (this node does not replay the seal log).
+/// marked `during_write`), `apply_backfill` reads the block rows, `state_tree` reads the tree, `evict` removes keys
+/// from both stores for good, and the tree and the evicted set are the same after a restart. A stored canonical cursor is dropped at boot (this node does not replay the seal log).
 #[test]
 fn daemon_answers_the_coordinators_ledger_ops() {
     let root = scratch("ldg");
@@ -1713,7 +1713,10 @@ fn daemon_answers_the_coordinators_ledger_ops() {
         .unwrap();
         db.close().unwrap();
     }
-    let run = start(&cfg, &lock, &sock);
+    // Every ledger write holds the lock 1.5 s first, so the second write below meets a running one.
+    let mut cmd = node_cmd(&cfg, &lock, "start");
+    cmd.env("XMBL_LEDGER_WRITE_HOLD_MS", "1500");
+    let run = start_cmd(cmd, &sock);
 
     let caps = ok(&sock, json!({ "op": "ledger_capabilities" }));
     assert_eq!(
@@ -1794,7 +1797,6 @@ fn daemon_answers_the_coordinators_ledger_ops() {
 
     // One write at a time: a large set holds the lock while a second set is refused and the same set joins.
     let big = anchors(8000, "z");
-    let t0 = Instant::now();
     let (s1, s2, b1, b2) = (sock.clone(), sock.clone(), big.clone(), big.clone());
     let first = std::thread::spawn(move || {
         ask(&s1, json!({ "op": "apply_canonical", "anchors": b1 })).unwrap()
@@ -1834,7 +1836,11 @@ fn daemon_answers_the_coordinators_ledger_ops() {
         "the settled reading, not a half-written tree"
     );
     assert_eq!(first["applied"], json!(8000), "{first}");
-    eprintln!("8000-anchor apply_canonical: {:?}", t0.elapsed());
+    // The JS VerkleStateTree's root for these 8000 keys (`anchor:task.created:z<i>` -> `{ts: i}`).
+    assert_eq!(
+        first["state_root"],
+        json!("7af5528e52b90b7cb7bb12c72ca8d12156d760ed7aec8bed0700351943c7ba4a")
+    );
     assert_eq!(joined, first);
 
     let bf = ok(&sock, json!({ "op": "apply_backfill" }));
@@ -1844,17 +1850,99 @@ fn daemon_answers_the_coordinators_ledger_ops() {
         "{bf}"
     );
     assert_eq!(bf["state_root_before"], first["state_root"]);
-    let after = ok(&sock, json!({ "op": "chain" }))["state_root"].clone();
-    assert_eq!(after, bf["state_root"]);
+    assert_eq!(
+        ok(&sock, json!({ "op": "chain" }))["state_root"],
+        bf["state_root"]
+    );
 
-    // The tree is on disk: a restart reads back the same root.
+    // evict: the coordinator's xop channel opens on `evict_op`.
+    assert_eq!(caps["capabilities"]["evict_op"], json!(true));
+    assert_eq!(
+        caps["capabilities"]["eviction_survives_rebuild"],
+        json!(true)
+    );
+    let e = ask(&sock, json!({ "op": "evict" })).unwrap();
+    assert_eq!(
+        (e["ok"].clone(), e["error"].clone()),
+        (
+            json!(false),
+            json!("evict requires keys[] (anchor:<event>:<hash> or <event>:<hash>)")
+        )
+    );
+    let many: Vec<String> = (0..501).map(|i| format!("task.created:m{i}")).collect();
+    let e = ask(&sock, json!({ "op": "evict", "keys": many })).unwrap();
+    assert_eq!(
+        e["error"],
+        json!("evict capped at 500 keys per call (got 501)")
+    );
+    let ev = ok(
+        &sock,
+        json!({ "op": "evict", "keys": ["task.created:blk1", "anchor:task.created:z0", 42], "reason": "bad" }),
+    );
+    assert_eq!(
+        (
+            ev["requested"].clone(),
+            ev["evicted"].clone(),
+            ev["blocks_deleted"].clone(),
+            ev["state_keys_present"].clone(),
+            ev["root_moved"].clone()
+        ),
+        (json!(3), json!(2), json!(1), json!(2), json!(true)),
+        "{ev}"
+    );
+    assert_eq!(ev["state_root_before"], bf["state_root"]);
+    assert_eq!(
+        ev["keys"][0],
+        json!({ "key": "task.created:blk1", "content_key": "task.created:blk1",
+                "state_key": "anchor:task.created:blk1", "evicted": true, "block_deleted": 1, "was_present": true })
+    );
+    assert_eq!(ev["keys"][1]["content_key"], json!("task.created:z0"));
+    assert_eq!(ev["keys"][1]["block_deleted"], json!(0));
+    assert_eq!(ev["keys"][2]["error"], json!("not a key"));
+    // The same tree minus those two keys, built from scratch.
+    assert_eq!(
+        ev["state_root"],
+        json!(canonical_root(&root.join("ref3"), &big[1..]))
+    );
+    let c2 = ok(&sock, json!({ "op": "chain" }));
+    assert_eq!(c2["state_root"], ev["state_root"]);
+    assert_eq!(c2["cube_curve"]["blocks_persisted"], json!(0), "{c2}");
+    let after = ev["state_root"].clone();
+
+    // The tree and the evicted set are on disk: a restart reads back the same root and still refuses z0.
     let out = run_stop(&cfg, &lock);
     assert!(out.status.success(), "{out:?}");
     drop(run);
     let run = start(&cfg, &lock, &sock);
     assert_eq!(ok(&sock, json!({ "op": "chain" }))["state_root"], after);
+    let r = ok(
+        &sock,
+        json!({ "op": "apply_canonical", "anchors": anchors(2, "z") }),
+    );
+    assert_eq!(
+        (r["evicted_skipped"].clone(), r["applied"].clone()),
+        (json!(1), json!(1)),
+        "{r}"
+    );
+    assert_eq!(
+        r["state_root"],
+        json!(canonical_root(&root.join("ref2"), &anchors(2, "z")[1..]))
+    );
     let _ = run_stop(&cfg, &lock);
     drop(run);
+    let mut db = rusty_leveldb::DB::open(
+        root.join("n/ledger"),
+        rusty_leveldb::Options {
+            compressor: 1,
+            ..rusty_leveldb::Options::default()
+        },
+    )
+    .unwrap();
+    let row: Value =
+        serde_json::from_slice(&db.get(b"evicted:task.created:blk1").unwrap()).unwrap();
+    assert_eq!(row["reason"], json!("bad"));
+    assert!(db.get(b"block:b1").is_none());
+    drop(db);
     let _ = std::fs::remove_dir_all(&root);
 }
 
