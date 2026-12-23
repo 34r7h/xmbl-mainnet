@@ -4585,6 +4585,12 @@ fn daemon_runs_consensus_v2_with_no_launcher_env() {
             let _ = tx.send(l);
         }
     });
+    // Reaped as soon as it exits, so `stop` sees it go rather than waiting out its 15 s on a zombie.
+    let pid = child.id();
+    let (done_tx, done) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done_tx.send(child.wait().ok().and_then(|s| s.code()));
+    });
     let until = Instant::now() + Duration::from_secs(60);
     let mut seen = Vec::new();
     while Instant::now() < until && !seen.iter().any(|l: &String| l.contains("consensus v2")) {
@@ -4592,11 +4598,35 @@ fn daemon_runs_consensus_v2_with_no_launcher_env() {
             seen.push(l);
         }
     }
-    let _ = run(&cfg_path, &root.join("d.lock"), "stop");
-    let _ = child.wait();
+    // Boot logs "consensus v2" before the pidfile is written: stop only once the control socket (served after
+    // the pidfile) is up, or `stop` finds no pid and signals nothing.
+    let until = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < until && !root.join("d/node.sock").exists() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let stop = run(&cfg_path, &root.join("d.lock"), "stop");
+    // Never wait on the node unbounded: one that will not exit fails this test, not the whole suite.
+    let exited = done.recv_timeout(Duration::from_secs(20)).is_ok();
+    if !exited {
+        // SAFETY: our own child, still unreaped (its reaper has not answered), so the pid is still ours.
+        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        let _ = done.recv_timeout(Duration::from_secs(5));
+    }
+    seen.extend(rx.try_iter());
+    let _ = std::fs::remove_dir_all(&root);
     assert!(
         seen.iter().any(|l| l.contains("consensus v2 (seal rounds")),
         "a bare node did not run consensus v2: {seen:?}"
     );
-    let _ = std::fs::remove_dir_all(&root);
+    assert!(
+        exited,
+        "the node did not exit within 20 s of stop ({}): {seen:?}",
+        String::from_utf8_lossy(&stop.stderr)
+    );
+    assert_eq!(
+        stop.status.code(),
+        Some(0),
+        "stop: {}",
+        String::from_utf8_lossy(&stop.stderr)
+    );
 }
