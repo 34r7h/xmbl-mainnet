@@ -6,7 +6,7 @@
 //!
 //! The live signing scheme is MAYO (post-quantum, NIST PQC). The cubic-curve seam
 //! (`CurveSource`) derives parameter material from the cube-of-cubes ledger geometry;
-//! it is specified but not yet the production signer — see `packages/identity`.
+//! it is ported (below) but, as in `packages/identity`, not the production signer.
 //! Rust port target of `packages/identity` (JS/WASM MAYO artifact in `mayo-cube/`).
 //!
 //! PORTED against JS-emitted vectors (`tests/vectors/snp.json`) and the JS verifier itself (`tests/js_snp.rs`): SEV-SNP
@@ -24,9 +24,24 @@
 //! actions, `verifyChain` with every refusal reason and tier, the SEV-SNP binding to the coordinator key, single-use
 //! nonces in memory and durable across a restart (`durable-nonce-registry.js`, over LevelDB) — [`delegation`].
 //!
-//! PORTED against the JS opening what Rust seals and the reverse (`tests/js_settlement.rs`, feature `settlement`):
-//! `sealChainKey`, `sealSecret` / `openSecret`, the chain addresses — [`settlement`]. NOT ported: the payee half
-//! (`releaseAndSign`, `verifyRelease`) and Cubic-LWE key generation, encryption and decryption.
+//! PORTED against the JS `settlement.js` and `seal.js` themselves (`tests/js_settlement.rs`, feature `settlement`):
+//! `sealChainKey`, `sealSecret` (byte-identical from a seeded stream, the weak ring included) / `openSecret` (both
+//! KEM encodings, the ring pinned to the receiver's key), the chain addresses, and the payee half — `releaseAndSign`
+//! with the same signature and digest on every chain, `verifyRelease` each way — [`settlement`].
+//!
+//! PORTED against the JS `cubic-lwe.js` itself (`tests/js_cubic_lwe.rs`): PQ-Cubic-LWE key generation, bit
+//! encryption and decryption with its detail, the ciphertext sum, and the KEM, byte-identical from a seeded stream
+//! at N=27, N=729 and a modulus past the JS fast path — [`cubic_lwe`].
+//!
+//! PORTED against the JS `curve-source.js` and `cubic-sig.js` themselves (`tests/js_cubic_sig.rs`): the
+//! `CubicCurveSource` derivation (edges, plane normal, canonical form, seed, `a`, `b`, the discriminant retry), its
+//! parameter block and `describe()` text, `canonicalizeRequest`, `CubicField` and `matrixRankModP` ([`curve_source`]);
+//! cubic-sig key generation and signing byte-identical from a seeded stream, verification and its detail, the
+//! signature and key encodings, and the `Signer` cubic seam (`scheme: 'cubic'`), every refusal and thrown error
+//! with the JS text, over well-formed and bent cube contexts ([`cubic_sig`]).
+//!
+//! The JS `signer.verify` memo is [`mayo::verify_b64`]'s: one MAYO verify per public key, signature and message,
+//! bounded by `XMBL_VERIFY_MEMO_MAX`, its counts in the `chain` op's `perf.verify` ([`mayo::verify_stats`]).
 //!
 //! PORTED against the JS `bfv.js` and `fhew.js` themselves (`tests/js_bfv.rs`, `tests/js_fhew.rs`): BFV key
 //! generation, encryption, decryption, the noise budget and every homomorphic operation ([`bfv`]); FHEW key
@@ -35,7 +50,9 @@
 //! [`entropy::Entropy`] in the JS byte order, so a seeded stream gives byte-identical keys and ciphertexts.
 
 pub mod bfv;
+pub mod cubic_lwe;
 pub mod cubic_sig;
+pub mod curve_source;
 pub mod delegation;
 pub mod entropy;
 pub mod fhew;

@@ -3434,6 +3434,17 @@ fn daemon_v2_two_leads_agree_each_seal() {
     assert!(d("messages") < d("batchedItems"), "{gossip_before} -> {g}");
     // and `chain` reports the same counts where the JS does
     assert_eq!(&ok(&sock_a, json!({ "op": "chain" }))["perf"]["gossip"], g);
+    // and the verify memo: one MAYO verify per signed tx, every later check of it a lookup, as the JS `perf.verify`
+    for sock in [&sock_a, &sock_b] {
+        let v = &ok(sock, json!({ "op": "chain" }))["perf"]["verify"];
+        assert!(v["misses"].as_u64().unwrap() >= 27, "{v}");
+        assert!(v["hits"].as_u64().unwrap() >= 1, "{v}");
+        assert_eq!(v["max"], json!(16384), "{v}");
+        assert!(
+            v["size"].as_u64().unwrap() <= v["misses"].as_u64().unwrap(),
+            "{v}"
+        );
+    }
     for (cfg, lock, n) in [(&cfg_b, "b.lock", b), (&cfg_a, "a.lock", a)] {
         assert_eq!(run(cfg, &root.join(lock), "stop").status.code(), Some(0));
         assert_eq!(n.exit_code(Duration::from_secs(5)), Some(0));

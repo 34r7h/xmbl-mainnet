@@ -115,5 +115,17 @@ mod tests {
         let mut t = signed.clone();
         t["from"] = "xmb0".into();
         assert!(!verify_transaction(&t, &pk, None));
+        // `signtx-invariant.test.mjs`: a node-authored `from` is overwritten to the signer, so verify's
+        // address === from ownership check holds; a content-addressed `from` (an array, a mined body field) is
+        // overwritten too, which is why submit forwards a type-6 unsigned rather than through this signer
+        let me = Value::String(crate::address_of(&pk).unwrap().0);
+        assert_eq!(signed["from"], me);
+        let ca = crate::jsjson::parse(
+            r#"{"type":"tx","xid":"06abc","nonce":1,"chain":"xmbl","from":["xmbPAYER"],"to":["xmbPAYEE"],"asset":"USDC","amount":"1.50","seq":0,"prev":"","unspent":""}"#,
+        )
+        .unwrap();
+        let mangled = sign_transaction(&ca, &pk, &sk).unwrap();
+        assert_eq!(mangled["from"], me);
+        assert!(!mangled["sig"].as_str().unwrap().is_empty());
     }
 }

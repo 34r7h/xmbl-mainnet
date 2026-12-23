@@ -41,7 +41,7 @@ getrandom = "0.2"
 rusty-leveldb.workspace = true
 p384 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
-k256 = { version = "0.13", optional = true, default-features = false, features = ["arithmetic", "std"] }
+k256 = { version = "0.13", optional = true, default-features = false, features = ["arithmetic", "ecdsa", "std"] }
 ed25519-dalek = { version = "2", optional = true }
 sha3 = { version = "0.10", optional = true }
 blake2 = { version = "0.10", optional = true }
