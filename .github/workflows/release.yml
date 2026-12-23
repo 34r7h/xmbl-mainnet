@@ -1,68 +1,25 @@
 name: Release
 
-# Tag-driven, dual-registry release. Push a semver tag to cut a release:
-#   git tag v0.1.17 && git push origin v0.1.17
-# Publishes every @xmbl/* package to npm and every xmbl-* crate to crates.io at the
-# tagged version, then attaches cross-platform build artifacts to a GitHub Release.
+# Tag-driven Rust release. Push a semver tag to cut a release:
+#   git tag v0.1.55 && git push origin v0.1.55
+# Publishes every xmbl-* crate to crates.io only at the tagged version.
 on:
   push:
     tags: ["v*.*.*"]
   # Finish an interrupted release without re-tagging. crates.io rate-limits NEW crates to a burst
   # of 5 then one per hour, so a first release of more than five crates CANNOT complete in one run
-  # and there has to be a way to resume. Dispatch runs the cargo job alone; npm and packaging are
-  # tag-only, and the cargo job skips whatever is already on the registry.
+  # and there has to be a way to resume. Dispatch runs the cargo job alone and skips whatever is
+  # already on crates.io.
   workflow_dispatch:
     inputs:
       version:
-        description: "Version to publish to crates.io (e.g. 0.1.15)"
+        description: "Version to publish to crates.io (e.g. 0.1.55)"
         required: true
 
 permissions:
-  contents: write
-  id-token: write   # npm provenance
+  contents: read
 
 jobs:
-  npm:
-    name: Publish @xmbl/* to npm
-    if: startsWith(github.ref, 'refs/tags/')
-    runs-on: ubuntu-latest
-    steps:
-      # fetch-depth 0 + tags: the version guard below counts against the release tags, and a shallow
-      # checkout has none.
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          fetch-tags: true
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          registry-url: https://registry.npmjs.org
-          cache: npm
-      - run: npm ci
-      # THE TAG AND THE TREE MUST BE THE SAME VERSION, and that version must be a legal next one.
-      # `git tag v0.1.19` on a tree carrying 0.1.17 would otherwise publish 0.1.17 under a name
-      # nobody can find it by, and the whole point of a tag-only release is that the tag is the
-      # decision — so it is the thing that has to be checked before npm sees anything.
-      - name: Version guard (tag matches the tree, and the bump is legal)
-        run: node scripts/version-guard.mjs --tag "${GITHUB_REF_NAME}"
-      # HARD GATE before any publish: the protocol invariants must hold at the tag.
-      - run: npm run test:protocol
-      # Published packages are plain ESM; app builds happen in packaging, not here.
-      - run: npm run build --workspaces --if-present
-        continue-on-error: true
-      # Publish every public workspace at the tag version. --provenance signs the
-      # supply chain; workspaces marked "private" are skipped automatically.
-      - run: npm publish --workspaces --access public --provenance
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-      # A green publish is the publisher's account of itself. v0.1.20 printed `+ @xmbl/networking@0.1.20`
-      # at 09:11:45; the registry listed that version at 09:18:12 and still answered 404 for its tarball
-      # after that. Meanwhile the tombstone ran at 09:12, read `latest` as 0.1.19 and pointed the 0.2.0
-      # deprecation at it, and @xmbl/core@0.1.20 (which needs networking ^0.1.20) could not install. So the
-      # job ends by COUNTING the registry, and nothing that reads or rewrites it runs before that count.
-      - name: COUNT AFTER — every public package and its tarball, read back off the registry
-        run: bash scripts/npm-count-after.sh "${GITHUB_REF_NAME#v}"
-
   cargo:
     name: Publish xmbl-* to crates.io
     runs-on: ubuntu-latest
@@ -113,23 +70,3 @@ jobs:
             exit 1
           fi
           echo "all 8 crates live at $VERSION"
-
-  # 0.2.0 is unremovable and stays semver-max, so its tombstone must keep pointing at the version
-  # that actually shipped. Re-run on every release rather than leaving it stale.
-  tombstone:
-    name: Re-point the 0.2.0 tombstone
-    needs: [npm]
-    if: startsWith(github.ref, 'refs/tags/')
-    uses: ./.github/workflows/tombstone-020.yml
-    secrets: inherit
-
-  artifacts:
-    name: Attach packaged builds
-    # Gated on npm ONLY, and deliberately not on cargo. crates.io had no token from the first tag
-    # until 2026-09-21, so `needs: [npm, cargo]` skipped this job on EVERY release ever cut and the
-    # repo reached v0.1.13 with zero downloadable builds for any platform. A registry the packages
-    # do not depend on must never be able to withhold the binaries.
-    needs: [npm]
-    if: startsWith(github.ref, 'refs/tags/')
-    uses: ./.github/workflows/package.yml
-    secrets: inherit

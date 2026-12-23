@@ -1,7 +1,7 @@
 name: Package
 
 # Builds distributable binaries for every target and uploads them to the GitHub Release
-# for the current tag. Called by release.yml; also runnable on demand.
+# for the current tag. Runnable on demand (not triggered by tag pushes in release.yml).
 on:
   workflow_call:
   workflow_dispatch:
