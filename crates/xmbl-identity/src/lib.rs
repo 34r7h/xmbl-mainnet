@@ -9,9 +9,9 @@
 //! it is specified but not yet the production signer — see `packages/identity`.
 //! Rust port target of `packages/identity` (JS/WASM MAYO artifact in `mayo-cube/`).
 //!
-//! PORTED against JS-emitted vectors (`tests/vectors/snp.json`): the SEV-SNP report parser and report
-//! checks plus the VM side of attested key release — [`snp`]. ⛔ [`snp`] does NOT verify the AMD
-//! certificate chain; it is not an attestation verifier on its own (see its module docs).
+//! PORTED against JS-emitted vectors (`tests/vectors/snp.json`) and the JS verifier itself (`tests/js_snp.rs`): SEV-SNP
+//! attestation — the ARK pin, the ARK → ASK → VCEK chain, the report and its policy, and attested key release on
+//! both sides — [`snp`].
 //!
 //! PORTED against the JS node itself (`tests/js_mayo.rs`): MAYO-1 keygen, signing and verification over bytes
 //! ([`mayo`], feature `mayo`, built from the same C as the JS WASM artifact), the address ([`derive_address`]), and
