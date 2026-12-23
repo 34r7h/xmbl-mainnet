@@ -24,7 +24,7 @@ use crate::placement::{choose_preferring, Candidate};
 use crate::shard_index::{shard_id, PeerBreaker};
 use crate::shard_store::ShardStore;
 use crate::{js, ReedSolomon};
-use futures::{AsyncWriteExt, StreamExt};
+use futures::{AsyncReadExt, AsyncWriteExt, StreamExt};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
@@ -172,13 +172,41 @@ async fn exchange(
     answered: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<(Value, Option<Vec<u8>>), CallError> {
     let net = |e: String| call_err("NET", &peer, format!("peer {peer}: {e}"));
-    let (mut stream, _) = node.open_stream(&peer, protocol).await.map_err(net)?;
-    write_json(&mut stream, &req).await.map_err(net)?;
-    if let Some(p) = payload {
-        write_frame(&mut stream, &p).await.map_err(net)?;
-    }
-    stream.close().await.map_err(|e| net(e.to_string()))?;
-    let reply = read_json(&mut stream).await.map_err(net)?;
+    let (stream, _) = node.open_stream(&peer, protocol).await.map_err(net)?;
+    // The reply is read WHILE the request is written. A holder refuses a writer without reading the shard frame, so
+    // a shard past the stream's flow-control window would otherwise block this write until the call's deadline, and
+    // the refusal it already sent would surface as a timeout (then be retried, per shard, per chunk).
+    let (mut rd, mut wr) = stream.split();
+    let reply = {
+        let send = async {
+            write_json(&mut wr, &req).await?;
+            if let Some(p) = payload {
+                write_frame(&mut wr, &p).await?;
+            }
+            wr.close().await.map_err(|e| e.to_string())
+        };
+        let recv = read_json(&mut rd);
+        futures::pin_mut!(send, recv);
+        match futures::future::select(send, recv).await {
+            // Sent: the reply follows.
+            futures::future::Either::Left((Ok(()), recv)) => recv.await.map_err(net)?,
+            // The write failed, likely because the peer answered and closed without reading it: its answer, if any,
+            // is still readable; with none, the write's error is the cause.
+            futures::future::Either::Left((Err(e), recv)) => match recv.await {
+                Ok(r) => r,
+                Err(_) => return Err(net(e)),
+            },
+            // Answered before the request was all written: a refusal ends the call now; an acceptance cannot come
+            // before the peer read the whole request, but finish the write rather than assume it.
+            futures::future::Either::Right((reply, send)) => {
+                let reply = reply.map_err(net)?;
+                if reply.get("ok") == Some(&Value::Bool(true)) {
+                    send.await.map_err(net)?;
+                }
+                reply
+            }
+        }
+    };
     answered.store(true, std::sync::atomic::Ordering::SeqCst);
     if reply.get("ok") != Some(&Value::Bool(true)) {
         let code = reply
@@ -192,7 +220,7 @@ async fn exchange(
         ));
     }
     let bytes = if want_bytes {
-        Some(read_frame(&mut stream).await.map_err(net)?)
+        Some(read_frame(&mut rd).await.map_err(net)?)
     } else {
         None
     };
