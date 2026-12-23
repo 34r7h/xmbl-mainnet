@@ -9,7 +9,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use xmbl_networking::net::{Keypair, NetNode, NodeOptions};
 use xmbl_storage_compute::cdc::CdcOptions;
 use xmbl_storage_compute::compute_slots::{ComputeSlots, SlotConfig};
@@ -930,6 +930,49 @@ fn writer_grant_admits_a_writer_off_every_holders_allowlist() {
     let e = block_on(c.push_shard(&ids[1], json!(5), bytes(4, 64), Map::new(), None)).unwrap_err();
     assert!(e.to_string().contains("acceptPeerPuts is off"), "{e}");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A holder refuses a writer without reading the shard, so a shard bigger than the stream's flow-control window must
+/// not leave the client blocked writing it: the refusal comes back at once, not at the call's deadline.
+#[test]
+fn a_refused_put_of_a_shard_past_the_stream_window_returns_at_once() {
+    use xmbl_storage_compute::writer_grant::WriterGrant;
+    let cp = Keypair::generate_ed25519();
+    let me = rust_peer(None);
+    let holder = rust_peer(None);
+    {
+        let mut st = holder.store.lock().unwrap();
+        st.index
+            .set_writers(Some(vec!["12D3KooWsomeoneElse".into()]));
+        st.set_writer_authorities(vec![cp.public().to_peer_id().to_string()]);
+    }
+    block_on(me.node.dial(holder.addr().parse().unwrap())).unwrap();
+    let c = ShardClient::new(me.node.clone()).with_timeout(Duration::from_secs(20));
+    let h = holder.id();
+    let big = bytes(5, 3 * 1024 * 1024);
+    for (what, grant) in [
+        ("no grant", None),
+        (
+            "an expired grant",
+            Some(WriterGrant::sign(&cp, &me.id(), now_ms() - 1).unwrap()),
+        ),
+    ] {
+        c.set_grant(grant);
+        let t = Instant::now();
+        let e = block_on(c.push_shard(&h, json!(0), big.clone(), Map::new(), Some("obj-big")))
+            .unwrap_err();
+        assert_eq!(e.code, "PEER_REFUSED", "{what}: {e}");
+        assert!(
+            t.elapsed() < Duration::from_secs(5),
+            "{what}: refused after {:?}: {e}",
+            t.elapsed()
+        );
+    }
+    assert_eq!(holder.count(), 0);
+    // and an admitted writer still puts the same shard whole
+    holder.store.lock().unwrap().index.set_writers(None);
+    block_on(c.push_shard(&h, json!(0), big.clone(), Map::new(), Some("obj-big"))).unwrap();
+    assert_eq!(holder.count(), 1);
 }
 
 #[test]
