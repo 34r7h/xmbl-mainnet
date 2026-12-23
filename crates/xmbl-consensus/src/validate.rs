@@ -5,7 +5,7 @@ use xmbl_identity::jsjson;
 
 use crate::js::number;
 
-/// A failed stage: `can-happen` or `xid`, and why.
+/// A failed stage: `can-happen`, `xid` or `placement`, and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StageFailure {
     pub stage: &'static str,
@@ -67,6 +67,20 @@ pub fn validate_for_consensus(tx: &Value) -> Result<(), StageFailure> {
     })
 }
 
+/// `validatePlacementStage(faceOrCube)`, stage 3, for a sealed face or a cube payload
+/// (`{faces:[{blocks:[{hash, tx, location?}]}]}`): each face's positions are its blocks' hash ranks and, in a cube,
+/// each face's index its root's rank. The faces as placed, or the `placement` failure.
+pub fn validate_placement_stage(
+    face_or_cube: &Value,
+) -> Result<Vec<xmbl_cubic_ledger::deterministic_placement::PlacedFace>, StageFailure> {
+    xmbl_cubic_ledger::deterministic_placement::verify_placement(face_or_cube).map_err(|reason| {
+        StageFailure {
+            stage: "placement",
+            reason,
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -80,5 +94,29 @@ mod tests {
             validate_can_happen(&json!("nope")).unwrap_err().reason,
             "not a transaction object"
         );
+    }
+
+    /// Stage 3 answers with the JS `verifyPlacement` verdict and reason for every recorded payload.
+    #[test]
+    fn placement_stage_gives_the_js_verdict() {
+        let v: Value = serde_json::from_str(include_str!(
+            "../../xmbl-cubic-ledger/tests/vectors/cube_sync.json"
+        ))
+        .unwrap();
+        let cases = v["placement"].as_array().unwrap();
+        assert!(cases.iter().any(|c| c["out"]["ok"] == json!(false)));
+        for c in cases {
+            let payload: Value = serde_json::from_str(c["payload"].as_str().unwrap()).unwrap();
+            match validate_placement_stage(&payload) {
+                Ok(faces) => {
+                    assert_eq!(c["out"]["ok"], json!(true), "{}", c["name"]);
+                    assert_eq!(faces.len(), c["out"]["faces"].as_array().unwrap().len());
+                }
+                Err(f) => {
+                    assert_eq!(f.stage, "placement");
+                    assert_eq!(json!(f.reason), c["out"]["reason"], "{}", c["name"]);
+                }
+            }
+        }
     }
 }

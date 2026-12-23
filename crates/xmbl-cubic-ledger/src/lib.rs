@@ -21,9 +21,11 @@
 //! cubes → higher levels), [`tx_validator`] (shape, xid and state_diff rules for a wire transaction) and
 //! [`cube_geometry`] (coordinates, the in-memory Face / Cube, face sealing, cube extraction) and [`ledger`] (block rows, the canonical
 //! rebuild and append, the boot seal-log replay, eviction, the canon digest; its own module doc lists what it
-//! leaves out). NOT ported: SuperCube, the SQLite store, the anchoring pipeline and cube sync.
+//! leaves out) and [`cube_sync`] (verifying a peer's cube, the digest and list diff, the adoption plan). NOT
+//! ported: SuperCube, the SQLite store and the anchoring pipeline.
 
 pub mod cube_geometry;
+pub mod cube_sync;
 pub mod deterministic_placement;
 pub mod ledger;
 pub mod micromine;

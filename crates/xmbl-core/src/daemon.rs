@@ -3,7 +3,10 @@
 //!
 //! `xmbl-node start --config <path>` reads the JS node config (same schema, same refusals), loads or creates the
 //! libp2p key at `<dir of identity_path>/libp2p-peer.key` (the file the JS node uses, so the peer id is the same),
-//! listens on the config's TCP `listen_addrs`, dials `bootstrap_peers`, and serves:
+//! listens on the config's TCP `listen_addrs`, dials `bootstrap_peers` (the published seed nodes when it names none,
+//! see [`bootstrap_peers`]), and serves. It runs the network's own defaults ([`NETWORK_ENV_DEFAULTS`]: consensus v2,
+//! a 15-minute finalized-tx TTL) unless its environment says otherwise, follows the chain from its peers by cube sync
+//! (`crate::cube_sync_ops`), and needs nothing from whatever launched it:
 //!
 //! - `/xmbl/shard/1.0.0` from a durable shard store in `<data_dir>/xsc-shards` (never the JS LevelDB at
 //!   `<data_dir>/storage`), capacity `resource_caps.disk_mb`, taking peers' shards when `roles.storage` is on, from
@@ -42,15 +45,16 @@
 //! on, the `raw_tx` and `validation_report` gossip, and the `submit_tx`, `submit_batch` and `validations` ops.
 //!
 //! At boot a `<dir>/<agent_id>/xmbl.json` `identity_path` that does not exist is minted, as the JS node's
-//! `ensureIdentityAtPath` does: a MAYO-1 keypair sealed under the machine master key (`HANDOFF_XMBL_MASTER_KEY`, else
-//! `~/.handoff/keys/xmbl-master.key`, else `~/.handoff/xmbl-master.key`, where the JS node looks), the key file
-//! created 0600 on the box's first keygen with one exclusive create. It then opens the record's sealed secret and signs and verifies
+//! `ensureIdentityAtPath` does: a MAYO-1 keypair sealed under the machine master key (`XMBL_MASTER_KEY`, else
+//! the first of `~/.xmbl/keys/xmbl-master.key` and the legacy places a box may already keep it, where the JS node looks;
+//! `xmbl_identity::keystore::master_key_path`), the key file created 0600 on the box's first keygen with one exclusive create. It then opens the record's sealed secret and signs and verifies
 //! `xmbl-signing-self-test:<address>` with MAYO-1, as the JS `Identity.verifySigning` does. `status` and the `signing`
 //! op report the verdict: `can_sign`, `keypair_consistent`, `address_consistent`, `reason`. A node that cannot sign
 //! still serves storage and compute.
 use crate::compute_ops::{self, ComputeJobs};
 use crate::consensus_ops::{self, Consensus};
 use crate::contract_ops::{self, Contracts};
+use crate::cube_sync_ops::{CubeSync, SyncConfig};
 use crate::ledger_ops::{self, LedgerOps, Signer};
 use crate::node_config::{normalize_config, validate_config};
 use crate::repair::{Repairer, DEFAULT_AFTER_MS, DEFAULT_INTERVAL_MS};
@@ -76,6 +80,59 @@ use xmbl_storage_compute::shard_store::{ShardStore, StoreOptions};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MACHINE_LOCK: &str = "/var/tmp/xmbl-node.machine.lock";
+
+/// The environment a node on the xmbl network runs with unless its own environment says otherwise: consensus v2
+/// (validators agree each face and cube before any node seals it; `XPC_CONSENSUS_V2=0` turns it off) and a
+/// finalized-tx TTL of 15 minutes, long enough for nine finalized txs to make a face at low throughput. A node
+/// gets these from xmbl itself, not from whatever launched it.
+pub const NETWORK_ENV_DEFAULTS: [(&str, &str); 2] =
+    [("XPC_CONSENSUS_V2", "1"), ("XPC_TX_TTL_MS", "900000")];
+
+/// The xmbl network's published seed nodes: where a node whose config names no `bootstrap_peers` dials first.
+/// `XMBL_BOOTSTRAP_PEERS` (comma-separated multiaddrs) replaces the list; set empty, it means no seeds.
+pub const PUBLISHED_SEEDS: [&str; 2] = [
+    "/ip4/173.255.233.69/tcp/4001/p2p/12D3KooWNZQ1moobpYd44FBKLqj23JcDqTQa4Yp2J5U1BtthyEbV",
+    "/ip4/3.107.157.5/tcp/4001/p2p/12D3KooWPPKfmdTwdXfGJXH2fNowKUZNeX63c4paggXXSchfVaHx",
+];
+
+/// Set each of [`NETWORK_ENV_DEFAULTS`] that the environment does not already set. Called once at `start`,
+/// before any thread exists.
+pub fn apply_network_env_defaults() {
+    for (k, v) in NETWORK_ENV_DEFAULTS {
+        if std::env::var_os(k).is_none() {
+            std::env::set_var(k, v);
+        }
+    }
+}
+
+/// The peers a node dials at boot: the config's `bootstrap_peers` when it names any, else `env` (the value of
+/// `XMBL_BOOTSTRAP_PEERS`, comma-separated) when that is set, else [`PUBLISHED_SEEDS`]. Only multiaddrs that name
+/// a peer (`/…/p2p/<id>`) are kept, so a typo never becomes a dial target.
+pub fn bootstrap_peers(cfg: &Value, env: Option<&str>) -> Vec<String> {
+    let usable = |m: &str| m.starts_with('/') && m.contains("/p2p/");
+    let named: Vec<String> = cfg["bootstrap_peers"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .filter(|m| usable(m))
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    if !named.is_empty() {
+        return named;
+    }
+    match env {
+        Some(e) => e
+            .split(',')
+            .map(str::trim)
+            .filter(|m| usable(m))
+            .map(String::from)
+            .collect(),
+        None => PUBLISHED_SEEDS.iter().map(|s| s.to_string()).collect(),
+    }
+}
 
 /// `loadConfig`: read, normalize, validate. The error is the JS one.
 pub fn load_config(path: &Path) -> Result<Value, String> {
@@ -233,6 +290,9 @@ pub struct Daemon {
     pub contracts: Option<Arc<Contracts>>,
     /// The compute role's job runner (see [`crate::compute_ops`]), when `roles.compute` is on.
     pub compute: Option<Arc<ComputeJobs>>,
+    /// Cube sync with peers (see [`crate::cube_sync_ops`]): how this node gets the cubes it missed. Set once the
+    /// network is up; `None` until then and when `XCS_SYNC=0`.
+    pub cube_sync: Option<Arc<CubeSync>>,
     /// Whether this node runs the circuit-relay server (forced, `roles.relay`, or self-elected; JS `xn.relayServer`).
     pub relay_server: bool,
 }
@@ -694,7 +754,7 @@ impl Daemon {
             registry.clone(),
             interval,
         )?;
-        let d = Daemon {
+        let mut d = Daemon {
             repairer,
             shards: ShardClient::new(node.clone()),
             cfg,
@@ -713,13 +773,36 @@ impl Daemon {
             consensus,
             contracts,
             compute,
+            cube_sync: None,
             relay_server: relay.is_some(),
         };
         d.gossip()?;
+        d.start_cube_sync()?;
         d.serve_compute_jobs()?;
         d.bootstrap();
         d.repairer.start()?;
         Ok(d)
+    }
+
+    /// Follow the chain from peers: advertise this node's cube set and fetch, verify and adopt the cubes it lacks
+    /// (JS: `CubeSyncManager`, with `nodeId` this node's xmbl address, `'node'` without one).
+    fn start_cube_sync(&mut self) -> Result<(), String> {
+        let id = self
+            .presence
+            .as_ref()
+            .map(|p| p.address.clone())
+            .filter(|a| !a.is_empty())
+            .unwrap_or_else(|| "node".into());
+        let sync = CubeSync::new(
+            self.node.clone(),
+            self.ledger.clone(),
+            id,
+            SyncConfig::from_env(),
+        );
+        if sync.start()? {
+            self.cube_sync = Some(sync);
+        }
+        Ok(())
     }
 
     /// `ComputeNode`'s pubsub half: each job heard on `compute:job_request` (one with a `jobId`) is run and its reply
@@ -1660,7 +1743,12 @@ pub fn control_request(sock: &Path, req: &Value, timeout: Duration) -> Result<Va
 
 /// `xmbl-node start`: boot, write the pid and status files, serve until SIGTERM or SIGINT, then clean up.
 pub fn cmd_start(cfg_path: &Path, ppid: Option<i32>) -> Result<(), String> {
-    let cfg = load_config(cfg_path)?;
+    apply_network_env_defaults();
+    let mut cfg = load_config(cfg_path)?;
+    cfg["bootstrap_peers"] = json!(bootstrap_peers(
+        &cfg,
+        std::env::var("XMBL_BOOTSTRAP_PEERS").ok().as_deref()
+    ));
     let dir = data_dir(&cfg);
     if let Some(pid) = read_pid(&dir) {
         if is_alive(pid) {
@@ -1796,6 +1884,41 @@ pub fn cmd_status(cfg_path: &Path) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_node_finds_the_network_without_its_launcher() {
+        let seeds: Vec<String> = PUBLISHED_SEEDS.iter().map(|s| s.to_string()).collect();
+        let none = json!({ "bootstrap_peers": [] });
+        assert_eq!(
+            bootstrap_peers(&none, None),
+            seeds,
+            "no peers named: the published seeds"
+        );
+        assert_eq!(bootstrap_peers(&json!({}), None), seeds);
+        assert!(
+            bootstrap_peers(&none, Some("")).is_empty(),
+            "XMBL_BOOTSTRAP_PEERS empty: no seeds"
+        );
+        let one = "/ip4/10.0.0.1/tcp/4001/p2p/12D3KooWNZQ1moobpYd44FBKLqj23JcDqTQa4Yp2J5U1BtthyEbV";
+        assert_eq!(
+            bootstrap_peers(&none, Some(&format!(" {one} ,junk,/ip4/1.2.3.4/tcp/1"))),
+            [one]
+        );
+        let named = json!({ "bootstrap_peers": [one, "not-an-addr"] });
+        assert_eq!(
+            bootstrap_peers(&named, Some("")),
+            [one],
+            "the config's own peers win"
+        );
+        assert_eq!(bootstrap_peers(&named, None), [one]);
+        for s in PUBLISHED_SEEDS {
+            assert!(parse_addr(s).is_ok(), "{s}");
+        }
+        assert_eq!(
+            NETWORK_ENV_DEFAULTS,
+            [("XPC_CONSENSUS_V2", "1"), ("XPC_TX_TTL_MS", "900000")]
+        );
+    }
 
     #[test]
     fn iso_now_is_iso() {

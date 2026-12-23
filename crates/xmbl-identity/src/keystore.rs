@@ -6,8 +6,11 @@
 //! under `HKDF-SHA256(ikm = machine master key, salt, info = "xmbl/agent-secret/<agent_id>")`, with `agent_id` as the
 //! associated data, so a record moved to another agent id does not open.
 //!
-//! The master key is 32 bytes, from `HANDOFF_XMBL_MASTER_KEY` (64 hex digits, else base64), else the file
-//! `~/.handoff/keys/xmbl-master.key`, else the legacy `~/.handoff/xmbl-master.key`. [`load_master_key`] only reads it;
+//! The master key is 32 bytes, from `XMBL_MASTER_KEY` (64 hex digits, else base64), else the legacy
+//! `HANDOFF_XMBL_MASTER_KEY`, else the first file of `~/.xmbl/keys/xmbl-master.key`, the legacy
+//! `~/.handoff/keys/xmbl-master.key` and the legacy `~/.handoff/xmbl-master.key` that exists; a box with none of them
+//! gets its key at `~/.xmbl/keys/xmbl-master.key`. A box keeps the key it has: a legacy file is read where it is and
+//! never moved or shadowed by a fresh one. [`load_master_key`] only reads it;
 //! [`ensure_master_key`] creates it on a box's first keygen exactly as the JS keystore does: one exclusive create of
 //! the final path, so two first keygens racing (JS or Rust) agree on one key, the loser adopting the winner's. A
 //! creator that wrote a temp file and renamed would leave every identity the other sealed under a key nothing has.
@@ -66,24 +69,52 @@ pub fn decode_master_key(s: &str) -> Result<[u8; MASTER_KEY_BYTES], String> {
     })
 }
 
-/// Where the master key file is under `home`: `keys/` first, then the legacy root, as the JS keystore looks.
+/// The master key files under `home`, in the order they are looked for: xmbl's own, then the two legacy places a
+/// box set up before xmbl kept its own directory has it.
+pub fn master_key_candidates(home: &Path) -> [PathBuf; 3] {
+    [
+        home.join(".xmbl").join("keys").join("xmbl-master.key"),
+        home.join(".handoff").join("keys").join("xmbl-master.key"),
+        home.join(".handoff").join("xmbl-master.key"),
+    ]
+}
+
+/// Where the master key file is under `home`: the first of [`master_key_candidates`] that exists, else xmbl's own
+/// place, where a first keygen creates it. The JS keystore looks the same way.
 pub fn master_key_path(home: &Path) -> PathBuf {
-    let moved = home.join(".handoff").join("keys").join("xmbl-master.key");
-    if moved.exists() {
+    let [own, moved, root] = master_key_candidates(home);
+    if own.exists() {
+        own
+    } else if moved.exists() {
         moved
+    } else if root.exists() {
+        root
     } else {
-        home.join(".handoff").join("xmbl-master.key")
+        own
     }
 }
 
-/// The machine master key, in the JS keystore's order: `HANDOFF_XMBL_MASTER_KEY`, then the file `path` when one is
+/// The master key from the environment: `XMBL_MASTER_KEY`, else the legacy `HANDOFF_XMBL_MASTER_KEY`. `None` when
+/// neither is set to anything.
+fn env_master_key() -> Option<Result<[u8; MASTER_KEY_BYTES], String>> {
+    ["XMBL_MASTER_KEY", "HANDOFF_XMBL_MASTER_KEY"]
+        .into_iter()
+        .find_map(|name| {
+            let s = std::env::var(name).ok()?;
+            if s.trim().is_empty() {
+                return None;
+            }
+            Some(decode_master_key(&s).map_err(|e| format!("{name}: {e}")))
+        })
+}
+
+/// The machine master key, in the JS keystore's order: `XMBL_MASTER_KEY` (else the legacy `HANDOFF_XMBL_MASTER_KEY`),
+/// then the file `path` when one is
 /// given (a node whose keystore sits under its own master key), then the master key file under the home directory.
 /// Never creates one ([`ensure_master_key`] does).
 pub fn load_master_key(path: Option<&Path>) -> Result<[u8; MASTER_KEY_BYTES], String> {
-    if let Ok(s) = std::env::var("HANDOFF_XMBL_MASTER_KEY") {
-        if !s.trim().is_empty() {
-            return decode_master_key(&s).map_err(|e| format!("HANDOFF_XMBL_MASTER_KEY: {e}"));
-        }
+    if let Some(k) = env_master_key() {
+        return k;
     }
     let p = match path {
         Some(p) => p.to_path_buf(),
@@ -253,15 +284,14 @@ fn create_600(p: &Path) -> std::io::Result<std::fs::File> {
 }
 
 /// The machine master key as the JS keystore's `loadMasterKey` resolves it, creating it on first use:
-/// `HANDOFF_XMBL_MASTER_KEY`, else the file at `path` (or the default under the home directory), else a fresh key
+/// `XMBL_MASTER_KEY` (else the legacy `HANDOFF_XMBL_MASTER_KEY`), else the file at `path` (or [`master_key_path`]
+/// under the home directory), else a fresh key
 /// written there with one exclusive create (0600, base64 and a newline). A create that loses the race to another
 /// first keygen adopts the key the winner wrote.
 pub fn ensure_master_key(path: Option<&Path>) -> Result<[u8; MASTER_KEY_BYTES], String> {
     use std::io::Write as _;
-    if let Ok(s) = std::env::var("HANDOFF_XMBL_MASTER_KEY") {
-        if !s.trim().is_empty() {
-            return decode_master_key(&s).map_err(|e| format!("HANDOFF_XMBL_MASTER_KEY: {e}"));
-        }
+    if let Some(k) = env_master_key() {
+        return k;
     }
     let p = match path {
         Some(p) => p.to_path_buf(),

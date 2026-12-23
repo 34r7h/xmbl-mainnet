@@ -28,6 +28,9 @@ pub mod compute_ops;
 pub mod consensus_ops;
 #[cfg(all(feature = "net", unix))]
 pub mod contract_ops;
+/// Cube sync between peers: a node catches up on the cubes it missed from the nodes that sealed them.
+#[cfg(all(feature = "net", unix))]
+pub mod cube_sync_ops;
 #[cfg(all(feature = "net", unix))]
 pub mod daemon;
 #[cfg(all(feature = "net", unix))]

@@ -1244,6 +1244,143 @@ impl<K: Kv> Ledger<K> {
         self.kv.batch(vec![KvOp::Del(CANON_CURSOR_KEY.into())])
     }
 
+    // ── cube sync (cube-sync.js, ledger.adoptCube) ──
+
+    /// The `hash` of every block in the membership pool (`planAdoption`'s `membershipPool`).
+    pub fn pool_hashes(&self) -> HashSet<String> {
+        self.pool
+            .iter()
+            .filter_map(|&i| self.arena[i].hash.as_ref().and_then(Value::as_str))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// The `cube:` rows' `(id, merkleRoot)`, sorted by id (`CubeSyncManager.localCubes`): a row whose JSON does
+    /// not parse, or whose id or root is missing or falsy, is skipped.
+    pub fn local_cubes(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        for (_, v) in self.kv.scan("cube:", "cube;").unwrap_or_default() {
+            let Ok(c) = jsjson::parse(&v) else { continue };
+            let (Some(id), Some(root)) = (c.get("id"), c.get("merkleRoot")) else {
+                continue;
+            };
+            if truthy(id) && truthy(root) {
+                out.push((js_string(id), js_string(root)));
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// `CubeSyncManager.buildPayload(cubeId)`: the cube's 27 members from their rows, `{faces: [{blocks: [{hash,
+    /// tx}]}]}` in face-index order, or `None` when its members cannot all be named. A member belongs by its
+    /// row's `location.cubeIndex`: the cube's content id, or — beyond the JS, which serves only those — the
+    /// `cube#k` key of a cube this ledger sealed itself whose id it is, since the receiver re-derives the id from
+    /// the payload either way.
+    pub fn build_payload(&self, cube_id: &str) -> Option<Value> {
+        let mut keys: HashSet<String> = HashSet::from([cube_id.to_string()]);
+        for (k, c) in self.cubes.iter().enumerate() {
+            if c.id.as_deref() == Some(cube_id) {
+                keys.insert(format!("cube#{k}"));
+            }
+        }
+        // faceIndex (as JSON, for identity) -> (String(faceIndex), members)
+        let mut by_face: Vec<(Value, Vec<Value>)> = Vec::new();
+        for (_, v) in self.kv.scan("block:", "block;").ok()? {
+            let Ok(b) = jsjson::parse(&v) else { continue };
+            let Some(loc) = b.get("location").filter(|l| l.is_object()) else {
+                continue;
+            };
+            if !matches!(loc.get("cubeIndex"), Some(Value::String(c)) if keys.contains(c)) {
+                continue;
+            }
+            let fi = loc.get("faceIndex").cloned().unwrap_or(Value::Null);
+            let mut m = Map::new();
+            if let Some(h) = b.get("hash") {
+                m.insert("hash".into(), h.clone());
+            }
+            if let Some(t) = b.get("tx") {
+                m.insert("tx".into(), t.clone());
+            }
+            match by_face.iter_mut().find(|(k, _)| *k == fi) {
+                Some((_, v)) => v.push(Value::Object(m)),
+                None => by_face.push((fi, vec![Value::Object(m)])),
+            }
+        }
+        if by_face.len() != 3 {
+            return None;
+        }
+        by_face.sort_by_key(|a| js_string(&a.0));
+        let mut faces = Vec::with_capacity(3);
+        for (_, blocks) in by_face {
+            if blocks.len() != 9 {
+                return None;
+            }
+            faces.push(json!({ "blocks": blocks }));
+        }
+        Some(json!({ "faces": faces }))
+    }
+
+    /// `adoptCube`: write a peer's verified cube — the cube row and its member rows in one batch, a member this
+    /// ledger already holds outside the pool keeping its own row — then take the written members into the block
+    /// map and the anchor keys, and the adopted members out of the pool, durably. The plan must come from
+    /// [`crate::cube_sync::plan_adoption`] against this ledger; run both on the ledger thread. Returns the rows
+    /// written; nothing is applied when the batch fails.
+    pub fn adopt_cube(&mut self, plan: &crate::cube_sync::AdoptionPlan) -> Result<usize, String> {
+        let pool_ids: HashSet<String> =
+            self.pool.iter().map(|&i| self.arena[i].id_text()).collect();
+        let id = plan.cube_record["id"].as_str().unwrap_or_default();
+        let mut ops = vec![KvOp::Put(
+            format!("cube:{id}"),
+            jsjson::stringify(&plan.cube_record),
+        )];
+        let mut written: Vec<String> = Vec::new();
+        for b in &plan.blocks {
+            let bid = utf16_prefix(&b.hash, 16);
+            if self.blocks.contains_key(&bid) && !pool_ids.contains(&bid) {
+                continue;
+            }
+            let value = jsjson::stringify(&json!({
+                "id": bid, "hash": b.hash, "tx": b.tx, "location": b.location, "level": 1, "adopted": true,
+            }));
+            ops.push(KvOp::Put(format!("block:{bid}"), value.clone()));
+            written.push(value);
+        }
+        self.kv.batch(ops)?;
+        let now = self.now_ms();
+        for value in &written {
+            let blk = Block::deserialize(value, now)?;
+            if let Some(tx) = blk.tx.as_ref() {
+                if tx.get("type").and_then(Value::as_str) == Some("anchor")
+                    && truthy_opt(tx.get("event"))
+                    && truthy_opt(tx.get("hash"))
+                {
+                    self.anchor_keys.insert(format!(
+                        "{}:{}",
+                        str_opt(tx.get("event")),
+                        str_opt(tx.get("hash"))
+                    ));
+                }
+            }
+            let k = blk.key();
+            let i = self.push_block(blk);
+            self.blocks.insert(k, i);
+        }
+        if !plan.evict_from_pool.is_empty() {
+            let drop: HashSet<&str> = plan.evict_from_pool.iter().map(String::as_str).collect();
+            let arena = &self.arena;
+            self.pool.retain(|&i| {
+                !arena[i]
+                    .hash
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .is_some_and(|h| drop.contains(h))
+            });
+            self.persist_pool(false);
+        }
+        Ok(written.len())
+    }
+
     // ── internals ──
 
     fn now_ms(&self) -> f64 {
