@@ -26,11 +26,19 @@
 //!
 //! PORTED against the JS opening what Rust seals and the reverse (`tests/js_settlement.rs`, feature `settlement`):
 //! `sealChainKey`, `sealSecret` / `openSecret`, the chain addresses — [`settlement`]. NOT ported: the payee half
-//! (`releaseAndSign`, `verifyRelease`) and Cubic-LWE / BFV key generation, encryption and decryption.
+//! (`releaseAndSign`, `verifyRelease`) and Cubic-LWE key generation, encryption and decryption.
+//!
+//! PORTED against the JS `bfv.js` and `fhew.js` themselves (`tests/js_bfv.rs`, `tests/js_fhew.rs`): BFV key
+//! generation, encryption, decryption, the noise budget and every homomorphic operation ([`bfv`]); FHEW key
+//! generation (the bootstrapping and key-switching keys), bit encryption and decryption, the noise margin,
+//! bootstrapping and the NAND / AND / OR / XOR / NOT gates ([`fhew`]). Both draw their randomness from an
+//! [`entropy::Entropy`] in the JS byte order, so a seeded stream gives byte-identical keys and ciphertexts.
 
 pub mod bfv;
 pub mod cubic_sig;
 pub mod delegation;
+pub mod entropy;
+pub mod fhew;
 pub mod jsjson;
 pub mod keystore;
 #[cfg(feature = "mayo")]
