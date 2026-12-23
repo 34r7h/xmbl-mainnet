@@ -1388,7 +1388,17 @@ impl Daemon {
             }),
             "roles" => json!({ "ok": true, "roles": self.cfg["roles"] }),
             "detach" => self.detach(),
-            op if ledger_ops::OPS.contains(&op) => self.ledger.handle(req),
+            op if ledger_ops::OPS.contains(&op) => {
+                let mut r = self.ledger.handle(req);
+                // the JS `chain` reports the gossip sender's counts under perf.gossip (null with no consensus)
+                if op == "chain" && r["perf"].is_object() {
+                    r["perf"]["gossip"] = self
+                        .consensus
+                        .as_ref()
+                        .map_or(Value::Null, |c| c.gossip_stats());
+                }
+                r
+            }
             op if consensus_ops::OPS.contains(&op) => match &self.consensus {
                 Some(c) => c.handle(req),
                 None => json!({ "ok": false, "error": "Identity not initialized" }),
@@ -1413,6 +1423,7 @@ impl Daemon {
                     "address_conflict": conflict.map(|(at, peer)| json!({ "peer": peer, "last_heard": at })),
                     "live": reg.live(PRESENCE_TTL_MS, now).count(),
                     "batch_ok": reg.every_live_peer_has("batch", PRESENCE_TTL_MS, now),
+                    "gossip": self.consensus.as_ref().map(|c| c.gossip_stats()),
                     "peers": reg.to_json(PRESENCE_TTL_MS, now) })
             }
             "peers" => {
