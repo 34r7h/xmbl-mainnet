@@ -7,8 +7,10 @@
 //! state until the cascade finished and the UTXO value it moved is conserved. Then spend markers, created UTXOs and
 //! state writes are applied in the JS order, as one batch.
 //!
-//! Not carried: the delegation authorizer, so a `gated` contract's calls fail closed exactly as a JS node with no
-//! authorizer configured fails them. Every capability host is carried (crypto, zk, he, fhe, air).
+//! A `gated` contract runs only for a call whose delegation presentation (`opts.auth`) the host's authorizer
+//! ([`xmbl_identity::delegation::Authorize`], e.g. `Authorizer`) accepts with the contract's function as the action;
+//! with no authorizer set, its calls fail closed, as in JS. Every capability host is carried (crypto, zk, he, fhe,
+//! air).
 mod fhe;
 pub mod js;
 mod run;
@@ -212,7 +214,8 @@ pub struct CallOpts {
     pub air: Value,
     /// The staged FHE ciphertexts and relinearization key `{ inputs, rlk }` (`opts.fhe`), BigInts tagged.
     pub fhe: Value,
-    /// A delegation presentation (`opts.auth`): a Rust node has no authorizer, so a gated call fails closed.
+    /// A delegation presentation (`opts.auth`: `{ grant, token, actionSig, nonce }`) for a gated contract; the host
+    /// adds the call's function and arguments as the action.
     pub auth: Option<Value>,
     pub fee: BigInt,
     /// `opts.maxFrames || 64`.
@@ -280,12 +283,69 @@ struct Tx {
     frames: usize,
 }
 
+/// `opts.auth ? { ...opts.auth, action: fnName, args } : null`. An argument JSON cannot carry (a BigInt revived from
+/// `__bigint__`) is refused here: the JS authorizer throws on it when it signs the action over, so a gated call with
+/// one never runs on either side.
+fn presentation(
+    auth: Option<&Value>,
+    fn_name: &str,
+    args: &[JsVal],
+) -> Result<Option<Value>, String> {
+    let truthy = match auth {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(_) => true,
+    };
+    if !truthy {
+        return Ok(None);
+    }
+    // object spread: an object's own fields, an array's or a string's indices, nothing of a number or boolean
+    let mut pres = serde_json::Map::new();
+    match auth {
+        Some(Value::Object(o)) => pres.extend(o.iter().map(|(k, v)| (k.clone(), v.clone()))),
+        Some(Value::Array(a)) => pres.extend(
+            a.iter()
+                .enumerate()
+                .map(|(i, v)| (i.to_string(), v.clone())),
+        ),
+        Some(Value::String(s)) => pres.extend(
+            s.encode_utf16()
+                .enumerate()
+                .map(|(i, u)| (i.to_string(), Value::String(String::from_utf16_lossy(&[u])))),
+        ),
+        _ => {}
+    }
+    let mut list = Vec::with_capacity(args.len());
+    for a in args {
+        list.push(match a {
+            JsVal::Null => Value::Null,
+            JsVal::Bool(b) => Value::Bool(*b),
+            JsVal::Num(n) => serde_json::Number::from_f64(*n)
+                .map(Value::Number)
+                .ok_or("ContractHost.call: a gated call's argument is not finite")?,
+            JsVal::Str(s) => Value::String(s.clone()),
+            JsVal::Json(v) => v.clone(),
+            JsVal::Big(_) => return Err("Do not know how to serialize a BigInt".into()),
+            JsVal::Undefined => {
+                return Err("ContractHost.call: a gated call's argument is undefined".into())
+            }
+        });
+    }
+    pres.insert("action".into(), Value::String(fn_name.into()));
+    pres.insert("args".into(), Value::Array(list));
+    Ok(Some(Value::Object(pres)))
+}
+
 /// The contract host: deploy, link, call (`ContractHost`).
 pub struct ContractHost {
     engine: wasmi::Engine,
     pub limits: Limits,
     order: Vec<String>,
     contracts: HashMap<String, Contract>,
+    /// The delegation authorizer a gated contract's calls must pass (`deps.authorizer`); `None` fails them closed.
+    pub authorizer: Option<std::sync::Arc<dyn xmbl_identity::delegation::Authorize>>,
 }
 
 impl ContractHost {
@@ -295,6 +355,7 @@ impl ContractHost {
             limits,
             order: Vec::new(),
             contracts: HashMap::new(),
+            authorizer: None,
         }
     }
 
@@ -459,9 +520,29 @@ impl ContractHost {
             return Err(format!("ContractHost.call: unknown contract {id}"));
         };
         if entry.opts.gated {
-            return Err(format!(
-                "ContractHost.call: contract {id} is gated but no authorizer is configured (fail-closed)"
-            ));
+            let Some(authorizer) = &self.authorizer else {
+                return Err(format!(
+                    "ContractHost.call: contract {id} is gated but no authorizer is configured (fail-closed)"
+                ));
+            };
+            let decision = match presentation(opts.auth.as_ref(), fn_name, args)? {
+                Some(pres) => authorizer.authorize(&pres)?,
+                None => xmbl_identity::delegation::Decision {
+                    ok: false,
+                    reason: Some("no-authorization-presented".into()),
+                    tier: None,
+                    attested: None,
+                    verifier: None,
+                    token_hash: None,
+                    nonce: None,
+                },
+            };
+            if !decision.ok {
+                return Err(format!(
+                    "ContractHost.call: unauthorized ({}) for {fn_name} on {id}",
+                    decision.reason.as_deref().unwrap_or("undefined")
+                ));
+            }
         }
         let started = Instant::now();
         let mut tx = Tx::default();

@@ -11,8 +11,9 @@
 //!
 //! The sandbox limits are the JS node's: `resource_caps.compute_mem_mb` MiB of guest memory and
 //! `resource_caps.compute_cpu_ms` of CPU, metered as fuel. Every capability host is carried (crypto,
-//! zk, he, fhe, air). Not carried: an authorizer, which the JS node does not configure either: a gated contract is
-//! refused fail-closed on both.
+//! zk, he, fhe, air). The node sets no delegation authorizer, as the JS node sets none, so a gated contract is
+//! refused fail-closed on both; a host built with `ContractHost::authorizer` set runs one for a presentation
+//! `xmbl_identity::delegation` accepts.
 use crate::ledger_ops::LedgerOps;
 use serde_json::{json, Map, Value};
 use std::sync::{Arc, Mutex};

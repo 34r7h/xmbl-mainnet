@@ -17,11 +17,20 @@
 //! ([`mayo`], feature `mayo`, built from the same C as the JS WASM artifact), the address ([`derive_address`]), and
 //! reading the keystore record with its sealed secret ([`keystore`]), and the transaction signing message with
 //! `signTransaction` / `verifyTransaction` ([`tx`] over [`jsjson`], byte-exact `JSON.stringify`; checked against
-//! JS-emitted vectors in `tests/vectors/signing_message.json` and the JS signer in `tests/js_mayo.rs`). NOT ported:
-//! delegation chains, keystore creation.
+//! JS-emitted vectors in `tests/vectors/signing_message.json` and the JS signer in `tests/js_mayo.rs`), and keystore
+//! creation.
+//!
+//! PORTED against the JS `delegation.js` itself (`tests/js_delegation.rs`): minting grants and ZSP tokens, signing
+//! actions, `verifyChain` with every refusal reason and tier, the SEV-SNP binding to the coordinator key, single-use
+//! nonces in memory and durable across a restart (`durable-nonce-registry.js`, over LevelDB) — [`delegation`].
+//!
+//! PORTED against the JS opening what Rust seals and the reverse (`tests/js_settlement.rs`, feature `settlement`):
+//! `sealChainKey`, `sealSecret` / `openSecret`, the chain addresses — [`settlement`]. NOT ported: the payee half
+//! (`releaseAndSign`, `verifyRelease`) and Cubic-LWE / BFV key generation, encryption and decryption.
 
 pub mod bfv;
 pub mod cubic_sig;
+pub mod delegation;
 pub mod jsjson;
 pub mod keystore;
 #[cfg(feature = "mayo")]
