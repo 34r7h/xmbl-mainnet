@@ -32,6 +32,7 @@ import { listModules, enableModule, disableModule, checkModules, XMBL_MODULES } 
 import { candidatePrefix, setHash, decideRound } from '../packages/consensus/src/seal-agreement.js';
 import { SealRoundManager } from '../packages/consensus/src/seal-round.js';
 import { LeaderElection } from '../packages/consensus/src/leader-election.js';
+import { ConsensusGossip } from '../packages/consensus/src/gossip.js';
 import { VerkleStateTree } from '../packages/state-machine/src/verkle-tree.js';
 import { StateMachine } from '../packages/state-machine/src/state-machine.js';
 import { positionToLocalCoords, faceIndexToZ, calculateBlockCoords, calculateCubeCoords, calculateAbsoluteCoords, calculateVector, calculateFractalAddress } from '../packages/cubic-ledger/src/geometry.js';
@@ -2035,6 +2036,41 @@ const put = (crate, name, obj) => {
   } finally { Date.now = realNow; }
 }
 
+// ── consensus: the gossip batch sender (ConsensusGossip._enqueue / flush) — what goes on the wire for a run of
+// messages published while every live peer reads batches. Small runs are pinned whole; the 1000-tx run (over the
+// 1 MiB split) is pinned by each wire message's item count and sha256.
+{
+  const realNow = Date.now;
+  const TS = 1767225600000;
+  Date.now = () => TS;
+  try {
+    const KA = 'A'.repeat(1896), KB = 'B'.repeat(1896);
+    const tx = (j, from, pad = 0) => ({ type: 'state_diff', function: 'put', args: { j, pad: 'x'.repeat(pad) }, sig: `s${j}`, ...(from ? { from } : {}) });
+    const raw = (j, from, key, pad = 0) => ({ type: 'raw_tx', leaderId: 'L', tx: tx(j, from, pad), leaders: j % 2 ? ['L', 'M'] : null, timestamp: 1000 + j, ...(key ? { signerKey: key } : {}) });
+    const rep = (j) => ({ type: 'validation_report', rawTxId: `r${j}`, taskId: `t${j}`, validatorId: 'v', timestamp: 2000 + j, ts: 3000 + j });
+    const run = (msgs) => {
+      const wire = [];
+      const g = new ConsensusGossip({ xn: { started: true, subscribe: async () => {}, on() {}, publish: async (_t, m) => { wire.push(JSON.stringify(m)); } }, canBatch: () => true });
+      for (const m of msgs) g._publish(m);
+      g.flush();
+      return { wire, stats: { ...g.stats } };
+    };
+    const scenarios = [];
+    const whole = (name, msgs) => { const r = run(msgs); scenarios.push({ name, ts: TS, msgs, wire: r.wire, stats: r.stats }); };
+    whole('mixed signers, a repeated key, an unkeyed tx and reports', [raw(1, 'xmbA', KA), rep(1), raw(2, 'xmbB', KB), raw(3, 'xmbA', KA), raw(4, 'xmbA'), rep(2), raw(5, null, KA), raw(6, 'xmbB', KB)]);
+    whole('one keyed raw tx goes out plain with its key', [raw(7, 'xmbB', KB)]);
+    whole('one report goes out plain', [rep(9)]);
+    whole('a signer whose key changes keeps the last one', [raw(10, 'xmbA', KA), raw(11, 'xmbA', KB)]);
+    whole('presence is never held', [raw(12, 'xmbA', KA), { type: 'presence', address: 'xmbA', publicKey: 'pk', roles: {}, caps: ['batch'], ts: 5 }, rep(12)]);
+    const big = [];
+    for (let j = 0; j < 1000; j++) big.push(raw(j, j % 3 ? 'xmbA' : 'xmbB', j % 3 ? KA : KB, 3000));
+    const r = run(big);
+    const split = { n: 1000, pad: 3000, ts: TS, stats: r.stats,
+      wire: r.wire.map((w) => { const m = JSON.parse(w); return { type: m.type, items: m.items ? m.items.length : 1, bytes: w.length, sha256: createHash('sha256').update(w).digest('hex') }; }) };
+    put('xmbl-consensus', 'gossip_batch', { maxBytes: 1 << 20, scenarios, split });
+  } finally { Date.now = realNow; }
+}
+
 // ── identity: signingMessage (the bytes a tx signature covers) over wire text, so key order and number form
 //    are exactly what a node receives ──
 {
@@ -3360,3 +3396,6 @@ if (!CHECK && (SNP || !existsSync(snpFile))) {
 }
 
 if (CHECK && drift) { console.log(`\n${drift} vector file(s) drifted from the JS reference — run node scripts/gen-rust-vectors.mjs`); process.exit(1); }
+
+// A ConsensusGossip (the gossip_batch block) may hold a WebTorrent client open; every vector is written by now.
+process.exit(0);

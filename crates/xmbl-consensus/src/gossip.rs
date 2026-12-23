@@ -391,6 +391,156 @@ pub fn every_live_peer_has(r: &PeerRegistry, cap: &str, ttl_ms: u64, now_ms: u64
     live > 0
 }
 
+/// The message types a sender may hold back and send together in a `batch`. Presence and seal proposals never wait.
+pub const BATCHABLE: [&str; 2] = ["raw_tx", "validation_report"];
+/// The most a flush carries before it is split: libp2p reads a frame of at most 4 MiB, and a MAYO-signed tx is about
+/// 3 KB of JSON, so 1 MiB is some 300 txs a message with room to spare.
+pub const BATCH_MAX_BYTES: usize = 1 << 20;
+
+/// Whether `m` may wait in an [`Outbox`].
+pub fn batchable(m: &Value) -> bool {
+    m.get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| BATCHABLE.contains(&t))
+}
+
+/// How long a batchable message waits for others (`XPC_GOSSIP_FLUSH_MS`: `max(1, Number(v) || 10)`), as Node's
+/// `setTimeout` takes it: a delay past 2^31-1 ms runs after 1 ms, and a fraction is cut to whole ms.
+pub fn flush_ms_from(v: Option<&str>) -> u64 {
+    let n = v.map_or(f64::NAN, crate::js::string_to_number);
+    let n = if n == 0.0 || n.is_nan() {
+        10.0
+    } else {
+        n.max(1.0)
+    };
+    if n > 2_147_483_647.0 {
+        1
+    } else {
+        n as u64
+    }
+}
+
+/// What a sender has sent: every message on the wire, the batches among them, and the items those carried.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BatchStats {
+    pub messages: u64,
+    pub batches: u64,
+    pub batched_items: u64,
+}
+
+impl BatchStats {
+    pub fn to_json(&self) -> Value {
+        json!({ "messages": self.messages, "batches": self.batches, "batchedItems": self.batched_items })
+    }
+}
+
+/// The sender's side of a `batch` — port of `ConsensusGossip._enqueue` and `flush`. It owns no timer and no
+/// transport: [`Outbox::enqueue`] says when the next flush is due ([`Outbox::due`]), and each method hands back the
+/// message to put on the wire.
+///
+/// A raw tx's `signerKey` is taken off it and kept once per signer address in `keys`; a flush of one item goes out
+/// plain with its key put back, a flush of more as `{type:'batch', items, keys?, ts}`. A flush is split before it
+/// passes [`BATCH_MAX_BYTES`] (counted in JSON bytes, which is what the frame limit counts).
+#[derive(Debug, Default)]
+pub struct Outbox {
+    items: Vec<Value>,
+    bytes: usize,
+    keys: Option<Map<String, Value>>,
+    due: Option<u64>,
+    pub stats: BatchStats,
+}
+
+impl Outbox {
+    pub fn new() -> Outbox {
+        Outbox::default()
+    }
+
+    /// Items waiting.
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// When the waiting items must go out (`now + flush_ms` of the first one queued since the last flush).
+    pub fn due(&self) -> Option<u64> {
+        self.due
+    }
+
+    /// Hold `message` (a [`batchable`] one) for the next flush. When it would push the waiting items past
+    /// [`BATCH_MAX_BYTES`], the items already waiting are flushed first and that message is returned, to be sent now.
+    pub fn enqueue(&mut self, message: Value, now: u64, flush_ms: u64) -> Option<Value> {
+        let mut item = message;
+        let mut signer: Option<(String, Value)> = None;
+        if item["type"] == "raw_tx" && crate::js::truthy(item.get("signerKey")) {
+            if let Some(from) = item["tx"]["from"].as_str().map(String::from) {
+                if let Some(k) = item
+                    .as_object_mut()
+                    .and_then(|o| o.shift_remove("signerKey"))
+                {
+                    signer = Some((from, k));
+                }
+            }
+        }
+        let key_cost = |from: &str, k: &Value| k.as_str().map_or(0, str::len) + from.len() + 6;
+        let size = serde_json::to_string(&item).map_or(0, |s| s.len())
+            + signer.as_ref().map_or(0, |(f, k)| key_cost(f, k));
+        let mut out = None;
+        if !self.items.is_empty() && self.bytes + size > BATCH_MAX_BYTES {
+            out = self.flush(now);
+        }
+        self.items.push(item);
+        self.bytes += size;
+        if let Some((from, k)) = signer {
+            let keys = self.keys.get_or_insert_with(Map::new);
+            if keys.get(&from) == Some(&k) {
+                self.bytes -= key_cost(&from, &k);
+            } else {
+                keys.insert(from, k);
+            }
+        }
+        if self.due.is_none() {
+            self.due = Some(now + flush_ms);
+        }
+        out
+    }
+
+    /// Take everything waiting as the one message to send, `None` when nothing waits. `now` is the batch's `ts`.
+    pub fn flush(&mut self, now: u64) -> Option<Value> {
+        self.due = None;
+        if self.items.is_empty() {
+            return None;
+        }
+        let mut items = std::mem::take(&mut self.items);
+        let keys = self.keys.take();
+        self.bytes = 0;
+        if items.len() > 1 {
+            self.stats.batches += 1;
+            self.stats.batched_items += items.len() as u64;
+            let mut b = Map::new();
+            b.insert("type".into(), json!("batch"));
+            b.insert("items".into(), Value::Array(items));
+            if let Some(k) = keys {
+                b.insert("keys".into(), Value::Object(k));
+            }
+            b.insert("ts".into(), json!(now));
+            return Some(Value::Object(b));
+        }
+        let mut one = items.pop()?;
+        if one["type"] == "raw_tx" {
+            let key = one["tx"]["from"]
+                .as_str()
+                .and_then(|f| keys.as_ref()?.get(f).cloned());
+            if let (Some(k), Some(o)) = (key, one.as_object_mut()) {
+                o.insert("signerKey".into(), k);
+            }
+        }
+        Some(one)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

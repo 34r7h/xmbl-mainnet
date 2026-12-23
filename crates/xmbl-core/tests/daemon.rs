@@ -1844,7 +1844,12 @@ fn start_under_shell(cfg: &Path, lock: &Path, sock: &Path) -> Running {
         &cfg.display().to_string(),
     ])
     .env("XMBL_MACHINE_LOCK", lock)
-    .env_remove("XMBL_ALLOW_COLOCATED_NODES");
+    .env_remove("XMBL_ALLOW_COLOCATED_NODES")
+    .env_remove("XMBL_RELAY_SERVER")
+    // as node_cmd: a test node never dials the published seeds
+    .env("XMBL_BOOTSTRAP_PEERS", "")
+    .env("XPC_CONSENSUS_V2", "0")
+    .env("XPC_TX_TTL_MS", "60000");
     start_cmd(c, sock)
 }
 
@@ -3391,6 +3396,17 @@ fn daemon_v2_two_leads_agree_each_seal() {
         std::thread::sleep(Duration::from_millis(100));
     }
     std::thread::sleep(Duration::from_secs(3));
+    // b announces caps ["batch"], so a may batch its raw txs to it
+    let until = Instant::now() + Duration::from_secs(20);
+    let mut pr = ok(&sock_a, json!({ "op": "presence" }));
+    while Instant::now() < until
+        && !(pr["live"].as_u64() >= Some(1) && pr["batch_ok"] == json!(true))
+    {
+        std::thread::sleep(Duration::from_millis(200));
+        pr = ok(&sock_a, json!({ "op": "presence" }));
+    }
+    assert_eq!(pr["batch_ok"], json!(true), "{pr}");
+    let gossip_before = pr["gossip"].clone();
     let txs: Vec<Value> = (0..27).map(anchor).collect();
     let r = ok(
         &sock_a,
@@ -3410,6 +3426,14 @@ fn daemon_v2_two_leads_agree_each_seal() {
         assert_eq!(c["cube_curve"]["faces_sealed_since_boot"], json!(0), "{c}");
     }
     assert_eq!(ca["state_root"], cb["state_root"]);
+    // the 27 raw txs left a in batch messages, not one message each
+    let g = &ok(&sock_a, json!({ "op": "presence" }))["gossip"];
+    let d = |k: &str| g[k].as_u64().unwrap() - gossip_before[k].as_u64().unwrap();
+    assert!(d("batches") >= 1, "{gossip_before} -> {g}");
+    assert!(d("batchedItems") >= 27, "{gossip_before} -> {g}");
+    assert!(d("messages") < d("batchedItems"), "{gossip_before} -> {g}");
+    // and `chain` reports the same counts where the JS does
+    assert_eq!(&ok(&sock_a, json!({ "op": "chain" }))["perf"]["gossip"], g);
     for (cfg, lock, n) in [(&cfg_b, "b.lock", b), (&cfg_a, "a.lock", a)] {
         assert_eq!(run(cfg, &root.join(lock), "stop").status.code(), Some(0));
         assert_eq!(n.exit_code(Duration::from_secs(5)), Some(0));

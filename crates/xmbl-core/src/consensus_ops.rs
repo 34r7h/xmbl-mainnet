@@ -31,7 +31,9 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use xmbl_consensus::gossip::{Gossip, PeerRegistry, TOPIC};
+use xmbl_consensus::gossip::{
+    batchable, flush_ms_from, Gossip, Outbox, PeerRegistry, PRESENCE_TTL_MS, TOPIC,
+};
 use xmbl_consensus::mempool::{env_num, Clock, MempoolConfig};
 use xmbl_consensus::node::{Node, Sealer};
 use xmbl_consensus::seal_agreement::{set_hash, Proposal};
@@ -431,6 +433,7 @@ pub struct Consensus {
     secret_key: Option<String>,
     recent: Arc<Mutex<VecDeque<Value>>>,
     leads: bool,
+    out: Arc<Mutex<Outbox>>,
 }
 
 /// What [`Consensus::start`] needs.
@@ -459,6 +462,7 @@ impl Consensus {
         };
         let (queue, rx) = mpsc::sync_channel::<Msg>(QUEUE);
         let recent = Arc::new(Mutex::new(VecDeque::new()));
+        let out = Arc::new(Mutex::new(Outbox::new()));
         let (otx, orx) = mpsc::channel::<Result<(), String>>();
         let t = Thread {
             dir: cfg.dir.join("xpc").join("mempool"),
@@ -471,6 +475,8 @@ impl Consensus {
             ledger,
             net,
             recent: recent.clone(),
+            out: out.clone(),
+            flush_ms: flush_ms_from(std::env::var("XPC_GOSSIP_FLUSH_MS").ok().as_deref()),
         };
         std::thread::Builder::new()
             .name("xmbl-consensus".into())
@@ -486,7 +492,17 @@ impl Consensus {
             secret_key: cfg.secret_key,
             recent,
             leads: cfg.leads,
+            out,
         })
+    }
+
+    /// What this node's consensus thread has put on the wire: `{messages, batches, batchedItems}`.
+    pub fn gossip_stats(&self) -> Value {
+        self.out
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .stats
+            .to_json()
     }
 
     /// `getLiveLeaders()`: the live lead set a validation task is handed to (see [`live_leads`]).
@@ -712,6 +728,9 @@ struct Thread {
     ledger: Arc<LedgerOps>,
     net: NetNode,
     recent: Arc<Mutex<VecDeque<Value>>>,
+    /// Raw txs and reports held up to `flush_ms` to go out together as one `batch` (gossip.js `_enqueue`).
+    out: Arc<Mutex<Outbox>>,
+    flush_ms: u64,
 }
 
 /// One timer: when it next fires (ms since boot), `None` when off.
@@ -823,6 +842,7 @@ impl Thread {
                 t.reap,
                 t.bound,
                 t.finalized,
+                self.flush_due().map_or(f64::MAX, |d| d as f64 - start),
             ]
             .into_iter()
             .fold(f64::MAX, f64::min);
@@ -904,8 +924,42 @@ impl Thread {
             }
             self.after(&mut node, &mut completed, v2.as_mut());
         }
+        // gossip.js `destroy()`: what is waiting goes out before the thread ends.
+        let last = self.lock_out().flush(now_ms());
+        self.send(last.into_iter().collect());
         let kv = node.wf.into_kv();
         let _ = kv.0.borrow_mut().flush();
+    }
+
+    fn lock_out(&self) -> std::sync::MutexGuard<'_, Outbox> {
+        self.out.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// When the held raw txs and reports must go out (ms since the epoch).
+    fn flush_due(&self) -> Option<u64> {
+        self.lock_out().due()
+    }
+
+    /// `canBatch`: every peer heard from inside the presence TTL reads batches (a node on an older release drops a
+    /// type it does not know, and would lose every tx and report inside one).
+    fn can_batch(&self, now: u64) -> bool {
+        self.registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .every_live_peer_has("batch", PRESENCE_TTL_MS, now)
+    }
+
+    /// Put each message on the wire, in order.
+    fn send(&self, msgs: Vec<Value>) {
+        if msgs.is_empty() {
+            return;
+        }
+        self.lock_out().stats.messages += msgs.len() as u64;
+        for m in msgs {
+            if let Ok(bytes) = serde_json::to_vec(&m) {
+                let _ = futures::executor::block_on(self.net.publish(TOPIC, bytes));
+            }
+        }
     }
 
     /// Send the queued gossip, record the worker's completed validations, and refresh the `chain` reading.
@@ -913,11 +967,23 @@ impl Thread {
         if let Some(v) = v2 {
             v.note(&self.address, &node.outbox);
         }
-        for m in node.outbox.drain(..) {
-            if let Ok(bytes) = serde_json::to_vec(&m) {
-                let _ = futures::executor::block_on(self.net.publish(TOPIC, bytes));
+        let now = now_ms();
+        let batch = node.outbox.iter().any(batchable) && self.can_batch(now);
+        let mut send = Vec::new();
+        {
+            let mut out = self.lock_out();
+            if out.due().is_some_and(|d| d <= now) {
+                send.extend(out.flush(now));
+            }
+            for m in node.outbox.drain(..) {
+                if batch && batchable(&m) {
+                    send.extend(out.enqueue(m, now, self.flush_ms));
+                } else {
+                    send.push(m);
+                }
             }
         }
+        self.send(send);
         node.events.clear();
         if !node.validations.is_empty() {
             let mut r = self.recent.lock().unwrap_or_else(|p| p.into_inner());

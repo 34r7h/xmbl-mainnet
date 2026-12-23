@@ -3,13 +3,6 @@
 use serde_json::Value;
 use xmbl_identity::snp::*;
 
-const CHAIN_REASONS: &[&str] = &[
-    "ark-not-pinned",
-    "ask-not-issued-by-ark",
-    "vcek-not-issued-by-ask",
-    "ark-self-signature",
-];
-
 fn vectors() -> Value {
     serde_json::from_str(include_str!("vectors/snp.json")).expect("vector json")
 }
@@ -110,38 +103,104 @@ fn parser_matches_js_on_every_report() {
         .contains("need 1184"));
 }
 
-/// Every non-chain verdict is identical to JS, reason for reason. The chain-only refusals pass here — which
-/// is exactly the documented gap: nothing in this crate checks the VCEK was issued by AMD.
+/// The envelope the JS `snpVerifier` reads: the report base64, the chain as PEM.
+fn envelope(c: &Value) -> Value {
+    use base64::Engine as _;
+    serde_json::json!({
+        "type": "sev-snp",
+        "report": base64::engine::general_purpose::STANDARD.encode(hex::decode(c["report"].as_str().unwrap()).unwrap()),
+        "vcek": c["vcek"], "ask": c["ask"], "ark": c["ark"],
+    })
+}
+
+/// A clock inside every case's chain window: the latest notBefore (the vectors do not record the JS `now`).
+fn inside_window(v: &Value) -> i64 {
+    v["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|c| {
+            ["ark", "ask", "vcek"]
+                .map(|k| cert_validity(c[k].as_str().unwrap().as_bytes()).unwrap().0)
+        })
+        .max()
+        .unwrap()
+        + 1000
+}
+
+/// Every verdict, the chain included, is the JS verdict reason for reason.
 #[test]
-fn report_checks_match_js_verdicts_except_the_unported_chain_check() {
+fn verifier_matches_js_verdicts_on_every_case() {
     let v = vectors();
-    let pol = policy(&v);
-    let (mut same, mut chain_only) = (0, 0);
+    let now = inside_window(&v);
+    let ver = SnpVerifier::new(&[v["trustedArk"].as_str().unwrap()], policy(&v))
+        .unwrap()
+        .with_now(move || now);
+    let mut n = 0;
     for c in v["cases"].as_array().unwrap() {
         let name = c["name"].as_str().unwrap();
-        let got = check_report_with_vcek(
-            &hex::decode(c["report"].as_str().unwrap()).unwrap(),
-            c["vcek"].as_str().unwrap().as_bytes(),
-            &pol,
-            c["bind"].as_str(),
-        );
-        let js_reason = c["reason"].as_str();
-        if js_reason.is_some_and(|r| CHAIN_REASONS.contains(&r)) {
-            chain_only += 1;
-            if name == "evil-chain" || name == "evil-vcek-under-amd" {
-                assert!(got.attested, "{name}: a self-consistent forged VCEK passes the report checks — the chain check is what refuses it");
-            }
-            continue;
-        }
+        let got = ver.verify(&envelope(c), c["bind"].as_str());
         assert_eq!(
             got.attested,
             c["attested"].as_bool().unwrap(),
             "{name}: {got:?}"
         );
-        assert_eq!(got.reason.as_deref(), js_reason, "{name}");
-        same += 1;
+        assert_eq!(got.reason.as_deref(), c["reason"].as_str(), "{name}");
+        if got.attested {
+            let cl = got.claims.as_ref().unwrap();
+            assert_eq!(cl["measurement"], c["parsed"]["measurement"], "{name}");
+            assert_eq!(cl["reportedTcb"], c["parsed"]["reportedTcb"], "{name}");
+            assert_eq!(cl["chipId"], c["parsed"]["chipId"], "{name}");
+        }
+        n += 1;
     }
-    assert_eq!((same, chain_only), (9, 3));
+    assert_eq!(n, 12);
+    let genuine = &v["cases"][0];
+    let (nb, na) = cert_validity(genuine["ark"].as_str().unwrap().as_bytes()).unwrap();
+    let (vnb, _) = cert_validity(genuine["vcek"].as_str().unwrap().as_bytes()).unwrap();
+    // the ARK was minted a second before the ASK and VCEK: inside the ARK's window first, the VCEK refuses
+    assert!(vnb > nb);
+    for (t, want) in [
+        (nb - 1, Some("ark-expired")),
+        (na + 1, Some("ark-expired")),
+        (nb, Some("ask-expired")),
+    ] {
+        let late = SnpVerifier::new(&[v["trustedArk"].as_str().unwrap()], policy(&v))
+            .unwrap()
+            .with_now(move || t);
+        assert_eq!(
+            late.verify(&envelope(genuine), Some("coordinator-pub-AAAA"))
+                .reason
+                .as_deref(),
+            want
+        );
+    }
+    let none: [&str; 0] = [];
+    let unpinned = SnpVerifier::new(&none, policy(&v)).unwrap();
+    assert_eq!(
+        unpinned.verify(&envelope(genuine), None).reason.as_deref(),
+        Some("no-trust-anchor")
+    );
+}
+
+/// Rust releases only to an envelope the verifier attests, bound to the VM key and nonce, and the sealed key
+/// opens with the VM's private key.
+#[test]
+fn releases_only_to_the_attested_binding() {
+    let v = vectors();
+    let now = inside_window(&v);
+    let ver = SnpVerifier::new(&[v["trustedArk"].as_str().unwrap()], policy(&v))
+        .unwrap()
+        .with_now(move || now);
+    let genuine = envelope(&v["cases"][0]);
+    let (pubk, _sk) = attested_key_pair().unwrap();
+    // the genuine report binds 'coordinator-pub-AAAA', not this key|nonce
+    let e = release_key_to_attested(b"box", &genuine, &ver, &pubk, "n1").unwrap_err();
+    assert_eq!(e, "not attested: report-data-binding");
+    assert_eq!(
+        release_key_to_attested(b"box", &genuine, &ver, "", "n1").unwrap_err(),
+        "releaseKeyToAttested needs recipientPub and a fresh nonce"
+    );
 }
 
 #[test]
