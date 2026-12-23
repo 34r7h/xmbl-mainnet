@@ -604,6 +604,49 @@ impl LedgerOps {
         Ok(cubes)
     }
 
+    /// Cube sync's inventory (`CubeSyncManager.localCubes`): `(id, merkleRoot)` of every `cube:` row with both,
+    /// sorted by id.
+    pub fn local_cubes(&self) -> Result<Vec<(String, String)>, String> {
+        self.run(|s| s.ledger.local_cubes())
+    }
+
+    /// Cube sync's `buildPayload`: the cube's 27 members as `{faces:[{blocks:[{hash, tx}]}]}`, or `None` when
+    /// this node cannot name all of them.
+    pub fn cube_payload(&self, cube_id: String) -> Result<Option<Value>, String> {
+        self.run(move |s| s.ledger.build_payload(&cube_id))
+    }
+
+    /// Cube sync's `adopt`: plan against the ledger as it stands and write the plan, both on the ledger thread
+    /// (JS: under the seal lock), so no seal lands between them. `None` when this node already holds the cube;
+    /// otherwise the number of blocks planned and of pooled members evicted.
+    pub fn adopt_cube(
+        &self,
+        verified: xmbl_cubic_ledger::cube_sync::Verified,
+        payload: Value,
+    ) -> Result<Option<(usize, usize)>, String> {
+        use xmbl_cubic_ledger::cube_sync::{plan_adoption, AdoptCtx};
+        self.run(move |s| {
+            let have: HashSet<String> = s
+                .ledger
+                .local_cubes()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+            let ctx = AdoptCtx {
+                next_seq: Some(json!(have.len())),
+                have_cube_ids: have,
+                pool_hashes: s.ledger.pool_hashes(),
+                known_block_hashes: HashSet::new(),
+            };
+            let Some(plan) = plan_adoption(&verified, &payload, &ctx) else {
+                return Ok(None);
+            };
+            s.ledger.adopt_cube(&plan)?;
+            s.counts = None;
+            Ok(Some((plan.blocks.len(), plan.evict_from_pool.len())))
+        })?
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, WriteState> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }

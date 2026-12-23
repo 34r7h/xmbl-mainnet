@@ -45,7 +45,12 @@ fn node_cmd(cfg: &Path, lock: &Path, cmd: &str) -> Command {
     c.args([cmd, "--config", &cfg.display().to_string()])
         .env("XMBL_MACHINE_LOCK", lock)
         .env_remove("XMBL_ALLOW_COLOCATED_NODES")
-        .env_remove("XMBL_RELAY_SERVER");
+        .env_remove("XMBL_RELAY_SERVER")
+        // A test node dials only what its test names, never the published seeds, and runs the consensus and tx TTL
+        // its test asks for (each test that wants v2 or another TTL sets it after this).
+        .env("XMBL_BOOTSTRAP_PEERS", "")
+        .env("XPC_CONSENSUS_V2", "0")
+        .env("XPC_TX_TTL_MS", "60000");
     c
 }
 
@@ -954,10 +959,13 @@ fn daemon_mints_its_identity_as_the_js_keystore_would() {
     let sock = root.join("m/node.sock");
     let cmd = || {
         let mut c = node_cmd(&cfg_path, &root.join("m.lock"), "start");
-        c.env("HOME", &root).env_remove("HANDOFF_XMBL_MASTER_KEY");
+        c.env("HOME", &root)
+            .env_remove("HANDOFF_XMBL_MASTER_KEY")
+            .env_remove("XMBL_MASTER_KEY");
         c
     };
-    let kf = root.join(".handoff/xmbl-master.key");
+    // A box with no master key gets one under ~/.xmbl, never under ~/.handoff.
+    let kf = root.join(".xmbl/keys/xmbl-master.key");
     assert!(!kf.exists() && !id.exists());
 
     let run = start_cmd(cmd(), &sock);
@@ -1075,7 +1083,9 @@ fn daemon_signs_as_the_identity_the_js_keystore_made() {
     // The daemon never sees this machine's real master key: HOME is the scratch dir.
     let cmd = |cfg: &Path, lock: &str, key: Option<&str>| {
         let mut c = node_cmd(cfg, &root.join(lock), "start");
-        c.env("HOME", &root).env_remove("HANDOFF_XMBL_MASTER_KEY");
+        c.env("HOME", &root)
+            .env_remove("HANDOFF_XMBL_MASTER_KEY")
+            .env_remove("XMBL_MASTER_KEY");
         if let Some(k) = key {
             c.env("HANDOFF_XMBL_MASTER_KEY", k);
         }
@@ -1138,6 +1148,29 @@ fn daemon_signs_as_the_identity_the_js_keystore_made() {
     drop(run);
     std::fs::remove_file(&kf).unwrap();
 
+    // From xmbl's own place under HOME, and from XMBL_MASTER_KEY with no file at all.
+    let kf = root.join(".xmbl/keys/xmbl-master.key");
+    std::fs::create_dir_all(kf.parent().unwrap()).unwrap();
+    std::fs::write(&kf, format!("{master}\n")).unwrap();
+    let (cfg, _, sock, _) = node("agent-x", json!({}));
+    let run = start_cmd(cmd(&cfg, "x.lock", None), &sock);
+    assert_eq!(
+        ok(&sock, json!({ "op": "signing" }))["can_sign"],
+        json!(true)
+    );
+    drop(run);
+    std::fs::remove_file(&kf).unwrap();
+    let (cfg, _, sock, _) = node("agent-e", json!({}));
+    let mut c = cmd(&cfg, "e.lock", Some(&"11".repeat(32)));
+    c.env("XMBL_MASTER_KEY", &master);
+    let run = start_cmd(c, &sock);
+    assert_eq!(
+        ok(&sock, json!({ "op": "signing" }))["can_sign"],
+        json!(true),
+        "XMBL_MASTER_KEY outranks the legacy HANDOFF_XMBL_MASTER_KEY"
+    );
+    drop(run);
+
     // Under another master key it cannot open the secret, and says so; it still serves.
     let (cfg, _, sock, _) = node("agent-w", json!({}));
     let run = start_cmd(cmd(&cfg, "w.lock", Some(&"11".repeat(32))), &sock);
@@ -1163,6 +1196,7 @@ fn daemon_signs_as_the_identity_the_js_keystore_made() {
     );
     assert!(!root.join(".handoff/xmbl-master.key").exists());
     assert!(!root.join(".handoff/keys/xmbl-master.key").exists());
+    assert!(!root.join(".xmbl/keys/xmbl-master.key").exists());
     drop(run);
 
     // A record whose public_key is another keypair's: the secret opens, the probe does not verify.
@@ -3751,7 +3785,8 @@ fn daemon_answers_every_js_control_op() {
     c.args(["--ppid", &std::process::id().to_string()])
         .env("HOME", &root)
         .env("XMBL_MDNS", "0")
-        .env_remove("HANDOFF_XMBL_MASTER_KEY");
+        .env_remove("HANDOFF_XMBL_MASTER_KEY")
+        .env_remove("XMBL_MASTER_KEY");
     let b = start_cmd(c, &sock_b);
     let r = ask(&sock_b, json!({ "op": "wallet" })).unwrap();
     assert_eq!(
@@ -3820,7 +3855,8 @@ fn daemon_pubsub_and_compute_jobs_with_a_js_node() {
     c.args(["--ppid", &std::process::id().to_string()])
         .env("HOME", &root)
         .env("XMBL_MDNS", "0")
-        .env_remove("HANDOFF_XMBL_MASTER_KEY");
+        .env_remove("HANDOFF_XMBL_MASTER_KEY")
+        .env_remove("XMBL_MASTER_KEY");
     let a = start_cmd(c, &sock);
     // no roles.relay and only a loopback address: no relay server, and the relay row says so
     let m = ok(&sock, json!({ "op": "modules" }));
@@ -4371,5 +4407,161 @@ fn presence_drops_stale_addresses_after_peer_restart() {
         assert_eq!(run(cfg, lock, "stop").status.code(), Some(0));
         assert_eq!(n.exit_code(Duration::from_secs(5)), Some(0));
     }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Following the chain from peers, with no coordinator: a lead seals a whole cube alone, then a node that was not
+/// there for any of it starts, bootstrapped to the lead, and gets that cube over cube sync (`sync:digest`,
+/// `sync:list`, `sync:cube`): verified, adopted, and its 27 members persisted, until both list the same cube set.
+#[test]
+fn daemon_follows_the_chain_from_peers() {
+    let Some(mut js) = js_identity() else { return };
+    let root = scratch("sync");
+    let master = "5a".repeat(32);
+    let mut node = |name: &str, roles: Value, extra: Value| -> (PathBuf, PathBuf) {
+        let id = root.join(format!("keys/{name}/xmbl.json"));
+        js.call(json!({ "op": "ensure_at_path", "path": id, "master": master }));
+        let mut cfg: Value = serde_json::from_str(
+            &std::fs::read_to_string(write_config(&root, name, roles)).unwrap(),
+        )
+        .unwrap();
+        cfg["identity_path"] = json!(id.display().to_string());
+        for (k, v) in extra.as_object().unwrap() {
+            cfg[k] = v.clone();
+        }
+        let p = root.join(format!("{name}.json"));
+        std::fs::write(&p, cfg.to_string()).unwrap();
+        (p, root.join(format!("{name}/node.sock")))
+    };
+    let cmd = |cfg: &Path, lock: &str| {
+        let mut c = node_cmd(cfg, &root.join(lock), "start");
+        c.env("HOME", &root)
+            .env("HANDOFF_XMBL_MASTER_KEY", &master)
+            .env("XMBL_MDNS", "0")
+            .env("XPC_CONSENSUS_V2", "1")
+            .env("XCS_SYNC_DIGEST_MS", "500");
+        c
+    };
+    let lead = json!({ "storage": false, "compute": false, "validate": true, "lead": true, "contracts": false });
+    let (cfg_a, sock_a) = node("sync-a", lead, json!({}));
+    let a = start_cmd(cmd(&cfg_a, "a.lock"), &sock_a);
+    let anchor = |i: usize| {
+        use sha2::Digest;
+        let hash: String = sha2::Sha256::digest(format!("sync-{i}").as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        json!({ "type": "anchor", "event": "task.created", "hash": hash, "ts": i })
+    };
+    // faces land in cube slots by their geometry, so a cube completes after some number of faces: seal a face
+    // at a time until one has
+    let mut cubes_a = ok(&sock_a, json!({ "op": "list_cube_keys" }));
+    let mut sent = 0;
+    while cubes_a["count"].as_u64() < Some(1) && sent < 270 {
+        let txs: Vec<Value> = (sent..sent + 9).map(anchor).collect();
+        let r = ok(
+            &sock_a,
+            json!({ "op": "submit_batch", "params": { "txs": txs } }),
+        );
+        assert_eq!(r["accepted"], json!(9), "{r}");
+        sent += 9;
+        let faces = (sent / 9) as u64;
+        chain_until(&sock_a, 60, |c| {
+            c["cube_curve"]["faces_sealed_since_boot"].as_u64() >= Some(faces)
+        });
+        cubes_a = ok(&sock_a, json!({ "op": "list_cube_keys" }));
+    }
+    eprintln!("a sealed {} faces before its first cube", sent / 9);
+    assert!(
+        cubes_a["count"].as_u64() >= Some(1),
+        "the lead sealed no cube: {cubes_a} {}",
+        ok(&sock_a, json!({ "op": "chain" }))
+    );
+
+    // b validates nothing and leads nothing: the only way it can hold a's cube is to fetch it
+    let addr_a = ok(&sock_a, json!({ "op": "addrs" }))["addrs"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let follower = json!({ "storage": false, "compute": false, "validate": false, "lead": false, "contracts": false });
+    let (cfg_b, sock_b) = node("sync-b", follower, json!({ "bootstrap_peers": [addr_a] }));
+    let b = start_cmd(cmd(&cfg_b, "b.lock"), &sock_b);
+    let until = Instant::now() + Duration::from_secs(60);
+    let mut cubes_b = ok(&sock_b, json!({ "op": "list_cube_keys" }));
+    while Instant::now() < until && cubes_b["set_digest"] != cubes_a["set_digest"] {
+        std::thread::sleep(Duration::from_millis(250));
+        cubes_b = ok(&sock_b, json!({ "op": "list_cube_keys" }));
+    }
+    assert_eq!(
+        cubes_b["cubes"], cubes_a["cubes"],
+        "b did not converge on a's cubes"
+    );
+    let ch = ok(&sock_b, json!({ "op": "chain" }));
+    let want = 27 * cubes_a["count"].as_u64().unwrap();
+    assert!(
+        ch["cube_curve"]["blocks_persisted"].as_u64() >= Some(want),
+        "{ch}"
+    );
+
+    for (cfg, lock, n) in [(&cfg_b, "b.lock", b), (&cfg_a, "a.lock", a)] {
+        assert_eq!(run(cfg, &root.join(lock), "stop").status.code(), Some(0));
+        assert_eq!(n.exit_code(Duration::from_secs(5)), Some(0));
+    }
+    // b's adopted cube survives its restart
+    let b = start_cmd(cmd(&cfg_b, "b.lock"), &sock_b);
+    assert_eq!(
+        ok(&sock_b, json!({ "op": "list_cube_keys" }))["cubes"],
+        cubes_a["cubes"]
+    );
+    assert_eq!(
+        run(&cfg_b, &root.join("b.lock"), "stop").status.code(),
+        Some(0)
+    );
+    assert_eq!(b.exit_code(Duration::from_secs(5)), Some(0));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A node started with nothing in its environment from a launcher still runs the network's consensus: v2, from
+/// xmbl's own defaults, not from what handoff's coordinator used to inject.
+#[test]
+fn daemon_runs_consensus_v2_with_no_launcher_env() {
+    let root = scratch("netdef");
+    let roles = json!({ "storage": false, "compute": false, "validate": true, "lead": true, "contracts": false });
+    let mut cfg: Value =
+        serde_json::from_str(&std::fs::read_to_string(write_config(&root, "d", roles)).unwrap())
+            .unwrap();
+    cfg["identity_path"] = json!(root.join("agents/d/xmbl.json").display().to_string());
+    let cfg_path = root.join("d.json");
+    std::fs::write(&cfg_path, cfg.to_string()).unwrap();
+    let mut c = node_cmd(&cfg_path, &root.join("d.lock"), "start");
+    c.env("HOME", &root)
+        .env("XMBL_MDNS", "0")
+        .env_remove("XMBL_MASTER_KEY")
+        .env_remove("HANDOFF_XMBL_MASTER_KEY")
+        .env_remove("XPC_CONSENSUS_V2")
+        .env_remove("XPC_TX_TTL_MS")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = c.spawn().unwrap();
+    let err = child.stderr.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for l in BufReader::new(err).lines().map_while(Result::ok) {
+            let _ = tx.send(l);
+        }
+    });
+    let until = Instant::now() + Duration::from_secs(60);
+    let mut seen = Vec::new();
+    while Instant::now() < until && !seen.iter().any(|l: &String| l.contains("consensus v2")) {
+        if let Ok(l) = rx.recv_timeout(Duration::from_millis(200)) {
+            seen.push(l);
+        }
+    }
+    let _ = run(&cfg_path, &root.join("d.lock"), "stop");
+    let _ = child.wait();
+    assert!(
+        seen.iter().any(|l| l.contains("consensus v2 (seal rounds")),
+        "a bare node did not run consensus v2: {seen:?}"
+    );
     let _ = std::fs::remove_dir_all(&root);
 }

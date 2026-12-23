@@ -806,6 +806,189 @@ const put = (crate, name, obj) => {
     face: [nine, faceRootOf(nine)], cube: [three, cubeIdOf(three), cubeRootOf(three)] });
 }
 
+// ── cubic-ledger: cube sync (verifyPlacement, verifyCube, planAdoption, diffWanted, setDigest, Ledger.adoptCube) ──
+// 27 micromined txs make one self-certifying cube; every refusal reason verifyCube and verifyPlacement can give is
+// pinned word for word, and a real Ledger on a temp LevelDB adopts the cube so the Rust rows are checked byte for
+// byte (Date.now is fixed while it runs, so every row is deterministic).
+{
+  const { verifyCube, planAdoption, diffWanted, setDigest, faceRootOf: syncFaceRoot, cubeIdOf: syncCubeId, cubeRootOf: syncCubeRoot } =
+    await import('../packages/cubic-ledger/src/cube-sync.js');
+  const { verifyPlacement } = await import('../packages/cubic-ledger/src/deterministic-placement.js');
+  const { Ledger } = await import('../packages/cubic-ledger/src/ledger.js');
+  const { consensusBody } = await import('../packages/cubic-ledger/src/block.js');
+  const D = (s) => createHash('sha256').update(s).digest('hex');
+  const txs = Array.from({ length: 27 }, (_, i) => (i % 9 === 4
+    ? micromineTx({ type: 'utxo', from: `xa${i}`, to: ['xb'], amount: String(i + 1), fee: 0.001, timestamp: 1789000000000 + i })
+    : micromineTx({ type: 'anchor', event: ['message', 'task', 'file'][i % 3], hash: D(`cs|${i}`), ts: 1789000000000 + i })));
+  const members = txs.map((tx) => ({ hash: D(consensusBody(tx)), tx }));
+  const byHash = [...members].sort((a, b) => (a.hash < b.hash ? -1 : 1));
+  // faces are hash chunks, listed in the payload out of root order, their blocks out of hash order
+  const chunks = [0, 1, 2].map((k) => byHash.slice(k * 9, k * 9 + 9));
+  const roots = chunks.map((c) => syncFaceRoot(c.map((b) => b.hash)));
+  const good = { faces: [chunks[2], chunks[0], chunks[1]].map((c) => ({ blocks: [...c].reverse() })) };
+  const goodId = syncCubeId(roots), goodRoot = syncCubeRoot(roots);
+  const clone = (o) => JSON.parse(JSON.stringify(o));
+  const edit = (f) => { const p = clone(good); f(p); return p; };
+  const rankOf = (fi, bi) => { const hs = good.faces[fi].blocks.map((b) => b.hash).sort(); return hs.indexOf(good.faces[fi].blocks[bi].hash); };
+  const faceRank = (fi) => [...roots].sort().indexOf(syncFaceRoot(good.faces[fi].blocks.map((b) => b.hash)));
+  const verify = [];
+  const V = (name, payload, expected) => verify.push({ name, payload: JSON.stringify(payload) ?? 'null', expected: expected ?? null,
+    out: (() => { const r = verifyCube(payload, expected); return r.ok ? { ok: true, id: r.id, merkleRoot: r.merkleRoot, faceRoots: r.faceRoots } : { ok: false, reason: r.reason }; })() });
+  V('good, asked for its id', good, goodId);
+  V('good, no id asked', good, undefined);
+  V('good, empty id asked', good, '');
+  V('good, wrong id asked', good, '0123456789abcdef');
+  V('null', null, goodId);
+  V('number', 5, goodId);
+  V('string', 'x', goodId);
+  V('array', [good.faces], goodId);
+  V('no faces', {}, goodId);
+  V('two faces', { faces: good.faces.slice(0, 2) }, goodId);
+  V('faces not an array', { faces: { 0: good.faces[0] } }, goodId);
+  V('a null face', edit((p) => { p.faces[1] = null; }), goodId);
+  V('a face of 8', edit((p) => { p.faces[0].blocks.pop(); }), goodId);
+  V('a null block', edit((p) => { p.faces[0].blocks[3] = null; }), goodId);
+  V('an uppercase hash', edit((p) => { p.faces[0].blocks[3].hash = p.faces[0].blocks[3].hash.toUpperCase(); }), goodId);
+  V('a short hash', edit((p) => { p.faces[2].blocks[8].hash = p.faces[2].blocks[8].hash.slice(1); }), goodId);
+  V('a block with no tx', edit((p) => { delete p.faces[1].blocks[0].tx; }), goodId);
+  V('a block whose tx is true', edit((p) => { p.faces[1].blocks[0].tx = true; }), goodId);
+  V('a block whose tx is an array', edit((p) => { p.faces[1].blocks[0].tx = []; }), goodId);
+  V('a tampered tx', edit((p) => { const b = p.faces[0].blocks.find((x) => x.tx.type === 'anchor'); b.tx.hash = D('evil'); }), goodId);
+  V('a tx with no xid', edit((p) => { delete p.faces[0].blocks[2].tx.xid; }), goodId);
+  V('a tx whose nonce is wrong', edit((p) => { const b = p.faces[0].blocks.find((x) => x.tx.type === 'anchor'); b.tx.nonce = (Number(b.tx.nonce) || 0) + 1; }), goodId);
+  V('a utxo whose amount was changed', edit((p) => { for (const f of p.faces) for (const b of f.blocks) if (b.tx.type === 'utxo') { b.tx.amount = '999'; return; } }), goodId);
+  V('face merkleRoot right', edit((p) => { p.faces[0].merkleRoot = syncFaceRoot(p.faces[0].blocks.map((b) => b.hash)); }), goodId);
+  V('face merkleRoot wrong', edit((p) => { p.faces[0].merkleRoot = D('x'); }), goodId);
+  V('face merkleRoot a number', edit((p) => { p.faces[0].merkleRoot = 7; }), goodId);
+  V('a block claims its rank', edit((p) => { p.faces[0].blocks[0].position = rankOf(0, 0); }), goodId);
+  V('a block claims its rank as text', edit((p) => { p.faces[0].blocks[0].position = ` ${rankOf(0, 0)} `; }), goodId);
+  V('a block claims a wrong position', edit((p) => { p.faces[0].blocks[0].position = (rankOf(0, 0) + 1) % 9; }), goodId);
+  V('a block claims position null', edit((p) => { p.faces[0].blocks[rankOf(0, 0) === 0 ? 1 : 0].position = null; }), goodId);
+  V('a block claims position via location', edit((p) => { p.faces[1].blocks[2].location = { position: '0x1f' }; }), goodId);
+  V('a block claims its faceIndex', edit((p) => { p.faces[2].blocks[5].location = { faceIndex: faceRank(2) }; }), goodId);
+  V('a block claims a wrong faceIndex', edit((p) => { p.faces[2].blocks[5].location = { faceIndex: [(faceRank(2) + 1) % 3] }; }), goodId);
+  V('a face claims its index', edit((p) => { p.faces[1].faceIndex = faceRank(1); }), goodId);
+  V('a face claims a wrong index', edit((p) => { p.faces[1].faceIndex = String((faceRank(1) + 2) % 3); }), goodId);
+  V('a face claims a wrong index by index', edit((p) => { p.faces[1].index = true; }), goodId);
+  V('a duplicate block', edit((p) => { p.faces[0].blocks[1] = clone(p.faces[0].blocks[0]); }), goodId);
+  V('a duplicate face', edit((p) => { p.faces[2] = clone(p.faces[0]); }), goodId);
+  V('cube merkleRoot right', { ...good, merkleRoot: goodRoot }, goodId);
+  V('cube merkleRoot wrong', { ...good, merkleRoot: D('y') }, goodId);
+  V('cube merkleRoot 0', { ...good, merkleRoot: 0 }, goodId);
+  V('cube merkleRoot 5', { ...good, merkleRoot: 5 }, goodId);
+  V('cube merkleRoot empty', { ...good, merkleRoot: '' }, goodId);
+  // verifyPlacement on its own: the face, members and cube shapes, every reason
+  const nine = Array.from({ length: 9 }, (_, i) => D(`vp|${i}`));
+  const nineIds = nine.map((h) => h.slice(0, 16));
+  const ranked = [...nine].sort();
+  const placement = [];
+  const P = (name, payload) => placement.push({ name, payload: JSON.stringify(payload) ?? 'null',
+    out: (() => { const r = verifyPlacement(payload); return r.ok ? { ok: true, faces: r.faces.map((f) => ({ root: f.root, faceIndex: f.faceIndex ?? null, positions: f.positions })) } : { ok: false, reason: r.reason }; })() });
+  P('null', null);
+  P('a string', 'face');
+  P('empty', {});
+  P('no faces', { faces: [] });
+  P('two faces', { faces: [{ blocks: [] }, { blocks: [] }] });
+  P('a face', { blocks: nine.map((hash) => ({ hash })) });
+  P('a face by id', { blocks: nineIds.map((id, i) => ({ id, position: [...nineIds].sort().indexOf(id) })) });
+  P('a face, hash over id', { blocks: nine.map((hash, i) => ({ hash, id: 5 })) });
+  P('a face of 8', { blocks: nine.slice(1).map((hash) => ({ hash })) });
+  P('a face, a block without a key', { blocks: nine.map((hash, i) => (i === 4 ? { hash: 4 } : { hash })) });
+  P('a face, a null block', { blocks: nine.map((hash, i) => (i === 4 ? null : { hash })) });
+  P('a face, a duplicate', { blocks: nine.map((hash, i) => ({ hash: i === 4 ? nine[3] : hash })) });
+  P('a face, positions right', { blocks: nine.map((hash) => ({ hash, position: ranked.indexOf(hash) })) });
+  P('a face, a position wrong', { blocks: nine.map((hash, i) => ({ hash, position: i === 6 ? 'x' : ranked.indexOf(hash) })) });
+  P('a face, a position empty', { blocks: nine.map((hash) => ({ hash, position: '' })) });
+  P('a face, a position an object', { blocks: nine.map((hash) => ({ hash, position: {} })) });
+  P('a face, a position 1.0e0', { blocks: [{ hash: ranked[1], position: 1.0 }, ...ranked.filter((h) => h !== ranked[1]).map((hash) => ({ hash }))] });
+  P('a face, location wins only when position is absent', { blocks: nine.map((hash) => ({ hash, position: ranked.indexOf(hash), location: { position: 99 } })) });
+  P('a face, a lone face ignores faceIndex claims', { faceIndex: 2, index: 1, blocks: nine.map((hash) => ({ hash, location: { faceIndex: 7 } })) });
+  P('members', { members: nine.map((hash) => ({ member: { hash }, position: ranked.indexOf(hash) })) });
+  P('members, a position wrong', { members: nine.map((hash) => ({ member: { hash }, position: ranked.indexOf(hash) === 0 ? 3 : ranked.indexOf(hash) })) });
+  P('members, position from the member location', { members: nine.map((hash) => ({ member: { hash, location: { position: 8 } } })) });
+  P('members, member not an object', { members: nine.map((hash) => ({ member: hash })) });
+  const cubeFaces = [0, 1, 2].map((k) => Array.from({ length: 9 }, (_, i) => D(`vpc|${k}|${i}`)));
+  const cubeRoots = cubeFaces.map((f) => syncFaceRoot(f));
+  const cr = (k) => [...cubeRoots].sort().indexOf(cubeRoots[k]);
+  P('a cube', { faces: cubeFaces.map((f) => ({ blocks: f.map((hash) => ({ hash })) })) });
+  P('a cube, face claims right', { faces: cubeFaces.map((f, k) => ({ faceIndex: cr(k), blocks: f.map((hash) => ({ hash, location: { faceIndex: cr(k), position: [...f].sort().indexOf(hash) } })) })) });
+  P('a cube, a face claims wrong', { faces: cubeFaces.map((f, k) => ({ faceIndex: k === 2 ? (cr(k) + 1) % 3 : cr(k), blocks: f.map((hash) => ({ hash })) })) });
+  P('a cube, index counts in a cube', { faces: cubeFaces.map((f, k) => ({ index: (cr(k) + 1) % 3, blocks: f.map((hash) => ({ hash })) })) });
+  P('a cube, a block faceIndex wrong', { faces: cubeFaces.map((f, k) => ({ blocks: f.map((hash, i) => ({ hash, location: i === 8 && k === 1 ? { faceIndex: null } : undefined })) })) });
+  P('a cube, a duplicate face', { faces: [cubeFaces[0], cubeFaces[1], cubeFaces[0]].map((f) => ({ blocks: f.map((hash) => ({ hash })) })) });
+  P('a cube, members faces', { faces: cubeFaces.map((f) => ({ members: f.map((hash) => ({ member: { hash } })) })) });
+  P('a cube, a face of 10', { faces: cubeFaces.map((f, k) => ({ blocks: (k === 1 ? [...f, D('extra')] : f).map((hash) => ({ hash })) })) });
+  P('four faces', { faces: [...cubeFaces, cubeFaces[0]].map((f) => ({ blocks: f.map((hash) => ({ hash })) })) });
+
+  const verified = verifyCube(good, goodId);
+  const planOut = (p) => (p.skip ? { skip: true, reason: p.reason } : { cubeRecord: JSON.stringify(p.cubeRecord),
+    blocks: p.blocks.map((b) => ({ hash: b.hash, location: JSON.stringify(b.location), neverSeen: b.neverSeen })), evictFromPool: p.evictFromPool,
+    countTowardRecursion: p.countTowardRecursion, admitToMempool: p.admitToMempool });
+  const poolHashes = [byHash[3].hash, byHash[20].hash, D('not in the cube')];
+  const known = [byHash[0].hash, byHash[26].hash];
+  const plans = [
+    { name: 'fresh', ctx: { haveCubeIds: [], poolHashes, knownBlockHashes: known, nextSeq: 3 } },
+    { name: 'no nextSeq', ctx: { haveCubeIds: ['aaaa'], poolHashes: [], knownBlockHashes: [] } },
+    { name: 'nextSeq null', ctx: { haveCubeIds: [], poolHashes: [], knownBlockHashes: [], nextSeq: null } },
+    { name: 'already held', ctx: { haveCubeIds: [goodId], poolHashes, knownBlockHashes: known, nextSeq: 1 } },
+  ].map(({ name, ctx }) => ({ name, ctx, out: planOut(planAdoption(verified, good, { haveCubeIds: ctx.haveCubeIds,
+    membershipPool: ctx.poolHashes.map((hash) => ({ hash })), knownBlockHashes: ctx.knownBlockHashes, nextSeq: ctx.nextSeq })) }));
+  const peer = [{ id: 'c3' }, { id: 'a1' }, null, { id: 5 }, { id: 'b2', merkleRoot: 'r' }, { id: 'a1' }, { root: 'x' }, { id: 'd4' }, { id: '' }];
+  const diffs = [[[], 4], [['a1'], 2], [['a1', 'b2', 'c3', 'd4'], 4], [[], 0], [['c3'], 1], [[], 100]]
+    .map(([mine, max]) => ({ mine, max, out: diffWanted(new Set(mine), peer, max) }));
+  const digests = [[], [{ id: 'b', merkleRoot: '2' }, { id: 'a', merkleRoot: '1' }], [{ id: goodId, merkleRoot: goodRoot }]]
+    .map((cubes) => ({ cubes: cubes.map((c) => [c.id, c.merkleRoot]), out: setDigest(cubes) }));
+
+  // a real ledger adopts the cube: two of its members (and one other tx) sit in the pool, a third is already held
+  // as a row outside the pool, so the batch skips it and the pool loses the two
+  const realNow = Date.now, realHr = process.hrtime.bigint;
+  Date.now = () => 1789000000000;
+  process.hrtime.bigint = () => BigInt(Date.now()) * 1000000n;
+  const dir = mkdtempSync(join(tmpdir(), 'xmbl-sync-vec-'));
+  const other = micromineTx({ type: 'anchor', event: 'message', hash: D('cs|other'), ts: 1789000000999 });
+  const pooled = [byHash[3].tx, byHash[20].tx, other];
+  const heldOutside = byHash[11];
+  const open = async () => { const l = new Ledger({ dbPath: join(dir, 'ledger'), bootCompact: false }); await l.ready(); return l; };
+  const dump = async (l) => { const out = []; for await (const [k, v] of l.db.iterator()) out.push([k.toString(), v.toString()]); return out; };
+  const mem = (l) => ({ block_ids: [...l.blocks.keys()].sort(), pool: l._membershipPool.map((b) => b.id), persisted_pool: [...l._persistedPool].sort(), anchor_keys: [...l._anchorKeys].sort() });
+  let led = await open();
+  const { Block } = await import('../packages/cubic-ledger/src/block.js');
+  const heldRow = Block.fromTransaction(heldOutside.tx).serialize();
+  await led.db.put(`block:${heldOutside.hash.slice(0, 16)}`, heldRow);
+  await led.close();
+  led = await open();
+  await led.addSealedBatch(pooled);
+  const before = { mem: mem(led), rows: await dump(led) };
+  const localCubes = async () => { const out = []; for await (const [, v] of led.db.iterator({ gte: 'cube:', lt: 'cube;' })) { const c = JSON.parse(v); out.push({ id: c.id, merkleRoot: c.merkleRoot }); } return out; };
+  const makePlan = async () => { const have = new Set((await localCubes()).map((c) => c.id));
+    return planAdoption(verified, good, { haveCubeIds: have, membershipPool: led.getMembershipPool(), nextSeq: have.size }); };
+  const first = await led.adoptCube(makePlan);
+  const after = { rowsWritten: first.rowsWritten, mem: mem(led), rows: await dump(led) };
+  const second = await led.adoptCube(makePlan);
+  // a second cube sharing one member with the first: that member is held now, outside the pool, so it keeps its row
+  const txs2 = Array.from({ length: 26 }, (_, i) => micromineTx({ type: 'anchor', event: 'task', hash: D(`cs2|${i}`), ts: 1789000001000 + i }));
+  const by2 = [...txs2.map((tx) => ({ hash: D(consensusBody(tx)), tx })), byHash[5]].sort((a, b) => (a.hash < b.hash ? -1 : 1));
+  const good2 = { faces: [0, 1, 2].map((k) => ({ blocks: by2.slice(k * 9, k * 9 + 9) })) };
+  const v2 = verifyCube(good2);
+  const third = await led.adoptCube(async () => { const have = new Set((await localCubes()).map((c) => c.id));
+    return planAdoption(v2, good2, { haveCubeIds: have, membershipPool: led.getMembershipPool(), nextSeq: have.size }); });
+  const shared = { good2, id: v2.id, rowsWritten: third.rowsWritten, mem: mem(led), rows: await dump(led) };
+  // what this node then serves of each id: the shared member's row still names the first cube, so the second is short
+  const { CubeSyncManager } = await import('../packages/cubic-ledger/src/cube-sync-manager.js');
+  const serve = (id) => CubeSyncManager.prototype.buildPayload.call({ ledger: led }, id);
+  const served = [goodId, v2.id, '0123456789abcdef'].map(async (id) => ({ id, payload: await serve(id) }));
+  const servedOut = await Promise.all(served);
+  await led.close();
+  led = await open();
+  const reboot = { mem: mem(led), rows: await dump(led) };
+  await led.close();
+  rmSync(dir, { recursive: true, force: true });
+  Date.now = realNow; process.hrtime.bigint = realHr;
+  const ledger = { now: 1789000000000, heldRow: [`block:${heldOutside.hash.slice(0, 16)}`, heldRow], pooled, before, after, second: second === null ? null : 'adopted', shared, served: servedOut, reboot };
+
+  put('xmbl-cubic-ledger', 'cube_sync', { members, good, goodId, goodRoot, roots, verify, placement, plans, peer, diffs, digests, ledger });
+}
+
 // ── state-machine: verkle tree (in memory: insert, delete, clear, rebuild, root, proofs, keyPath, tree shape) ──
 // Each scenario is a script of ops on one VerkleStateTree; every op carries what the JS answered. Values and
 // proofs travel as wire text (JSON.parse here, jsjson::parse in Rust) so key order and number form are the JS's.

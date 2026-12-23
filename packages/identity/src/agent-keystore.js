@@ -21,8 +21,9 @@ import { Identity } from './identity.js';
  *                        info = "xmbl/agent-secret/<agent_id>").
  *   Master : a single 32-byte machine master key. Source, in order:
  *            (1) opts.masterKey (Buffer/hex — for tests/CI injection),
- *            (2) env HANDOFF_XMBL_MASTER_KEY (base64 or hex, 32 bytes),
- *            (3) file ~/.handoff/xmbl-master.key (auto-created 0600 on first use).
+ *            (2) env XMBL_MASTER_KEY, else the legacy HANDOFF_XMBL_MASTER_KEY (base64 or hex, 32 bytes),
+ *            (3) the first file of ~/.xmbl/keys/xmbl-master.key, ~/.handoff/keys/xmbl-master.key and
+ *                ~/.handoff/xmbl-master.key that exists, else ~/.xmbl/keys/xmbl-master.key (auto-created 0600).
  *   HKDF `info` binds each envelope to its agent_id, so a secret file cannot be
  *   swapped between agents; the GCM AAD enforces the same at decrypt time.
  *
@@ -42,15 +43,23 @@ const MASTER_KEY_BYTES = 32;
 function defaultAgentsDir() {
   return path.join(os.homedir(), '.handoff', 'agents');
 }
-// keys/ first, legacy root as fallback — the master key derives every node identity, so losing it is
-// unrecoverable and a migration must never make it unfindable. Mirrors xmbl-node-setup.mjs: a reader
-// that only knows the legacy root mints a FRESH key there when the real one has moved to keys/,
-// silently forking the box onto two master keys.
-function defaultMasterKeyPath() {
-  const h = path.join(os.homedir(), '.handoff');
-  const moved = path.join(h, 'keys', 'xmbl-master.key');
-  try { if (fs.existsSync(moved)) return moved; } catch { /* fall through */ }
-  return path.join(h, 'xmbl-master.key');
+// xmbl's own place first, then the two legacy places a box set up before xmbl kept its own directory has the key —
+// the master key derives every node identity, so losing it is unrecoverable and a migration must never make it
+// unfindable: a box keeps the key it has, read where it is, never moved or shadowed by a fresh one. Only a box with
+// none of them gets a new key, at ~/.xmbl/keys. The Rust keystore (xmbl-identity master_key_path) looks the same way.
+export function masterKeyCandidates(home = os.homedir()) {
+  return [
+    path.join(home, '.xmbl', 'keys', 'xmbl-master.key'),
+    path.join(home, '.handoff', 'keys', 'xmbl-master.key'),
+    path.join(home, '.handoff', 'xmbl-master.key'),
+  ];
+}
+export function defaultMasterKeyPath(home = os.homedir()) {
+  const c = masterKeyCandidates(home);
+  for (const p of c) {
+    try { if (fs.existsSync(p)) return p; } catch { /* next */ }
+  }
+  return c[0];
 }
 
 // agent_id becomes a path segment — reject anything that could traverse or escape.
@@ -93,8 +102,11 @@ export function loadMasterKey(opts = {}) {
   if (opts.masterKey) {
     return Buffer.isBuffer(opts.masterKey) ? opts.masterKey : decodeMasterKeyString(opts.masterKey);
   }
-  if (process.env.HANDOFF_XMBL_MASTER_KEY) {
-    return decodeMasterKeyString(process.env.HANDOFF_XMBL_MASTER_KEY);
+  for (const name of ['XMBL_MASTER_KEY', 'HANDOFF_XMBL_MASTER_KEY']) {
+    const v = process.env[name];
+    if (v && v.trim()) {
+      try { return decodeMasterKeyString(v); } catch (e) { throw new Error(`${name}: ${e.message}`); }
+    }
   }
   const keyPath = opts.masterKeyPath || defaultMasterKeyPath();
   if (fs.existsSync(keyPath)) {

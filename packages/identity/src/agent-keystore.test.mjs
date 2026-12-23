@@ -19,7 +19,7 @@ import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
 import {
-  loadMasterKey, encryptSecret, decryptSecret, ensureAgentIdentity,
+  loadMasterKey, masterKeyCandidates, defaultMasterKeyPath, encryptSecret, decryptSecret, ensureAgentIdentity,
   ensureIdentityAtPath, loadIdentityAtPath, loadAgentIdentity, getPublicRecord,
 } from './agent-keystore.js';
 
@@ -72,6 +72,40 @@ ok('THE SANDBOX IS NOT THE OPERATOR’S ~/.handoff',
     if (prev === undefined) delete process.env.HANDOFF_XMBL_MASTER_KEY;
     else process.env.HANDOFF_XMBL_MASTER_KEY = prev;
   }
+
+  // XMBL_MASTER_KEY outranks the legacy HANDOFF_XMBL_MASTER_KEY; either alone is used.
+  const own = crypto.randomBytes(32), legacy = crypto.randomBytes(32);
+  const saved = { x: process.env.XMBL_MASTER_KEY, h: process.env.HANDOFF_XMBL_MASTER_KEY };
+  try {
+    process.env.XMBL_MASTER_KEY = own.toString('hex');
+    process.env.HANDOFF_XMBL_MASTER_KEY = legacy.toString('base64');
+    ok('XMBL_MASTER_KEY OUTRANKS THE LEGACY HANDOFF_XMBL_MASTER_KEY', loadMasterKey({ masterKeyPath }).equals(own));
+    delete process.env.XMBL_MASTER_KEY;
+    ok('the legacy HANDOFF_XMBL_MASTER_KEY alone still opens the box', loadMasterKey({ masterKeyPath }).equals(legacy));
+    process.env.XMBL_MASTER_KEY = '00';
+    ok('a bad XMBL_MASTER_KEY is named in the error', await threw(() => loadMasterKey({ masterKeyPath }), /^XMBL_MASTER_KEY: .*got 1/));
+    ok('...and creates no file', !fs.existsSync(masterKeyPath));
+  } finally {
+    for (const [k, v] of [['XMBL_MASTER_KEY', saved.x], ['HANDOFF_XMBL_MASTER_KEY', saved.h]]) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+  }
+
+  // The default file: ~/.xmbl/keys first, then the two legacy ~/.handoff places, under an injected home.
+  const home = path.join(SANDBOX, 'home');
+  const [kx, kh, kr] = masterKeyCandidates(home);
+  ok('the candidates are ~/.xmbl/keys, ~/.handoff/keys, ~/.handoff',
+     kx === path.join(home, '.xmbl/keys/xmbl-master.key') && kh === path.join(home, '.handoff/keys/xmbl-master.key')
+     && kr === path.join(home, '.handoff/xmbl-master.key'));
+  ok('A BOX WITH NO KEY GETS ITS KEY UNDER ~/.xmbl, NOT ~/.handoff', defaultMasterKeyPath(home) === kx);
+  fs.mkdirSync(path.dirname(kh), { recursive: true });
+  fs.writeFileSync(kr, 'r');
+  ok('a legacy root key is read where it is', defaultMasterKeyPath(home) === kr);
+  fs.writeFileSync(kh, 'h');
+  ok('the legacy keys/ key outranks the legacy root', defaultMasterKeyPath(home) === kh);
+  fs.mkdirSync(path.dirname(kx), { recursive: true });
+  fs.writeFileSync(kx, 'x');
+  ok('~/.xmbl/keys OUTRANKS BOTH LEGACY PLACES', defaultMasterKeyPath(home) === kx);
 
   // First use with neither: the file is minted, 0600, and is stable across calls.
   const fileKeyPath = path.join(SANDBOX, 'minted', 'xmbl-master.key');

@@ -235,3 +235,274 @@ pub fn place_level(cube_ids: &[String], opts: &PlaceOpts) -> Placement {
     p.unplaceable = bad.into_iter().map(|(i, _)| i).collect();
     p
 }
+
+// ── stage 3 of consensus validation: the geometric placement (`verifyPlacement`) ──
+
+use serde_json::Value;
+
+/// One face as [`verify_placement`] re-derived it: its root, its index among the cube's three (none for a lone
+/// face) and every block's position (its hash rank), in payload order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlacedFace {
+    pub root: String,
+    pub face_index: Option<usize>,
+    pub positions: Vec<usize>,
+}
+
+/// JS `Number(s)` for a string.
+fn js_number_str(s: &str) -> f64 {
+    let t = s.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    if t.is_empty() {
+        return 0.0;
+    }
+    for (p, radix) in [
+        ("0x", 16),
+        ("0X", 16),
+        ("0o", 8),
+        ("0O", 8),
+        ("0b", 2),
+        ("0B", 2),
+    ] {
+        if let Some(d) = t.strip_prefix(p) {
+            return u64::from_str_radix(d, radix)
+                .map(|n| n as f64)
+                .unwrap_or(f64::NAN);
+        }
+    }
+    match t {
+        "Infinity" | "+Infinity" => return f64::INFINITY,
+        "-Infinity" => return f64::NEG_INFINITY,
+        _ => {}
+    }
+    if t.bytes()
+        .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-'))
+    {
+        t.parse::<f64>().unwrap_or(f64::NAN)
+    } else {
+        f64::NAN
+    }
+}
+
+/// JS `Number(v)` for a JSON value.
+pub(crate) fn js_number(v: &Value) -> f64 {
+    match v {
+        Value::Null => 0.0,
+        Value::Bool(b) => f64::from(u8::from(*b)),
+        Value::Number(n) => n.as_f64().unwrap_or(f64::NAN),
+        Value::String(s) => js_number_str(s),
+        Value::Array(a) => match a.len() {
+            0 => 0.0,
+            1 => match &a[0] {
+                Value::Null => 0.0,
+                Value::Object(_) | Value::Bool(_) => f64::NAN,
+                e => js_number(e),
+            },
+            _ => f64::NAN,
+        },
+        Value::Object(_) => f64::NAN,
+    }
+}
+
+fn claims(claimed: &Value, rank: usize) -> bool {
+    js_number(claimed) != rank as f64
+}
+
+/// A JS string's first `n` UTF-16 units (`s.slice(0, n)`), whole characters only.
+pub(crate) fn js_slice(s: &str, n: usize) -> String {
+    let mut units = 0;
+    let mut out = String::new();
+    for c in s.chars() {
+        units += c.len_utf16();
+        if units > n {
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// A face or a cube payload's faces as `verifyPlacement` reads them: `payload.faces`, or the payload itself when
+/// it carries `blocks` or `members`.
+fn faces_of(payload: &Value) -> Option<Vec<&Value>> {
+    let m = payload.as_object()?;
+    if let Some(Value::Array(f)) = m.get("faces") {
+        return Some(f.iter().collect());
+    }
+    if matches!(m.get("blocks"), Some(Value::Array(_)))
+        || matches!(m.get("members"), Some(Value::Array(_)))
+    {
+        return Some(vec![payload]);
+    }
+    None
+}
+
+/// A face's block as `verifyPlacement` reads it: the block object (when it is one) and its `hash`.
+type BlockView<'a> = (
+    Option<&'a serde_json::Map<String, Value>>,
+    Option<&'a Value>,
+);
+
+/// `verifyPlacement(payload)`: a face's positions are the hash ranks of its nine and a cube's face indices the
+/// ranks of its three roots — re-derived from content and compared with any claim the payload carries (`position`
+/// or `location.position` on a block, `location.faceIndex` on a block, `faceIndex` — or `index` in a cube — on a
+/// face). Err is the JS reason, word for word. A face or member that is JSON null, which the JS would throw on,
+/// is refused as a malformed face.
+pub fn verify_placement(payload: &Value) -> Result<Vec<PlacedFace>, String> {
+    if !payload.is_object() {
+        return Err("no payload".into());
+    }
+    let faces = match faces_of(payload) {
+        Some(f) if !f.is_empty() => f,
+        _ => return Err("no faces".into()),
+    };
+    verify_faces(&faces)
+}
+
+pub(crate) fn verify_faces(faces: &[&Value]) -> Result<Vec<PlacedFace>, String> {
+    if faces.len() != 1 && faces.len() != CUBE_SLOTS {
+        return Err(format!(
+            "a cube has {CUBE_SLOTS} faces, got {}",
+            faces.len()
+        ));
+    }
+    struct Derived {
+        root: String,
+        positions: Vec<usize>,
+        claimed_index: Option<Value>,
+        block_face_claims: Vec<Value>,
+    }
+    let mut derived: Vec<Derived> = Vec::with_capacity(faces.len());
+    for (fi, face) in faces.iter().enumerate() {
+        let not9 = || format!("face {fi} is not {FACE_SIZE} blocks");
+        let Some(fm) = face.as_object() else {
+            return Err(not9());
+        };
+        // (block object, claimed position) — a `members` entry is `{...member, position: m.position}`.
+        let empty = serde_json::Map::new();
+        let blocks: Vec<BlockView> = match (fm.get("blocks"), fm.get("members")) {
+            (Some(Value::Array(b)), _) => b
+                .iter()
+                .map(|b| {
+                    let o = b.as_object();
+                    let claimed = o.and_then(|o| {
+                        o.get("position").or_else(|| {
+                            o.get("location")
+                                .and_then(Value::as_object)
+                                .and_then(|l| l.get("position"))
+                        })
+                    });
+                    (o, claimed)
+                })
+                .collect(),
+            (_, Some(Value::Array(ms))) => {
+                let mut out = Vec::with_capacity(ms.len());
+                for m in ms {
+                    let Some(mo) = m.as_object() else {
+                        return Err(not9());
+                    };
+                    let member = mo
+                        .get("member")
+                        .and_then(Value::as_object)
+                        .unwrap_or(&empty);
+                    let claimed = mo.get("position").or_else(|| {
+                        member
+                            .get("location")
+                            .and_then(Value::as_object)
+                            .and_then(|l| l.get("position"))
+                    });
+                    out.push((Some(member), claimed));
+                }
+                out
+            }
+            _ => return Err(not9()),
+        };
+        if blocks.len() != FACE_SIZE {
+            return Err(not9());
+        }
+        let mut keys: Vec<String> = Vec::with_capacity(FACE_SIZE);
+        for (o, _) in &blocks {
+            let k = o.and_then(|o| match o.get("hash") {
+                Some(Value::String(h)) => Some(h.clone()),
+                _ => o.get("id").and_then(Value::as_str).map(str::to_string),
+            });
+            match k {
+                Some(k) => keys.push(k),
+                None => return Err(format!("face {fi}: a block has no hash")),
+            }
+        }
+        let order = sorted(&keys);
+        if order.windows(2).any(|w| w[0] == w[1]) {
+            return Err(format!("face {fi}: duplicate block"));
+        }
+        let mut positions = Vec::with_capacity(FACE_SIZE);
+        for (bi, (_, claimed)) in blocks.iter().enumerate() {
+            let rank = order.iter().position(|k| *k == keys[bi]).unwrap_or(0);
+            if let Some(c) = claimed {
+                if claims(c, rank) {
+                    return Err(format!(
+                        "face {fi}: block {} claims position {}, its hash ranks {rank}",
+                        js_slice(&keys[bi], 12),
+                        crate::tx_validator::js_string(c)
+                    ));
+                }
+            }
+            positions.push(rank);
+        }
+        let claimed_index = fm.get("faceIndex").cloned().or_else(|| {
+            (faces.len() == CUBE_SLOTS)
+                .then(|| fm.get("index").cloned())
+                .flatten()
+        });
+        let block_face_claims = blocks
+            .iter()
+            .filter_map(|(o, _)| {
+                o.and_then(|o| o.get("location"))
+                    .and_then(Value::as_object)
+                    .and_then(|l| l.get("faceIndex"))
+                    .cloned()
+            })
+            .collect();
+        derived.push(Derived {
+            root: merkle_root(&order)?,
+            positions,
+            claimed_index,
+            block_face_claims,
+        });
+    }
+    let mut out: Vec<PlacedFace> = derived
+        .iter()
+        .map(|d| PlacedFace {
+            root: d.root.clone(),
+            face_index: None,
+            positions: d.positions.clone(),
+        })
+        .collect();
+    if faces.len() == CUBE_SLOTS {
+        let roots: Vec<String> = derived.iter().map(|d| d.root.clone()).collect();
+        let order = sorted(&roots);
+        if order.windows(2).any(|w| w[0] == w[1]) {
+            return Err("duplicate face in cube".into());
+        }
+        for (fi, d) in derived.iter().enumerate() {
+            let r = order.iter().position(|x| *x == d.root).unwrap_or(0);
+            out[fi].face_index = Some(r);
+            if let Some(c) = &d.claimed_index {
+                if claims(c, r) {
+                    return Err(format!(
+                        "face {fi} claims index {}, its root ranks {r}",
+                        crate::tx_validator::js_string(c)
+                    ));
+                }
+            }
+            for c in &d.block_face_claims {
+                if claims(c, r) {
+                    return Err(format!(
+                        "face {fi}: a block claims faceIndex {}, the face ranks {r}",
+                        crate::tx_validator::js_string(c)
+                    ));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
