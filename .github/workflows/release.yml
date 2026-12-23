@@ -26,6 +26,56 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      # Guard before any publish: all 8 workspace crates must match the tag/input version,
+      # and that version must be strictly greater than crates.io's xmbl-core max_version
+      # on tag pushes (>= on workflow_dispatch resumes).
+      - name: Version guard (crates match tag and advance past crates.io)
+        run: |
+          set -euo pipefail
+          VERSION="${{ inputs.version || '' }}"
+          [ -n "$VERSION" ] || VERSION="${GITHUB_REF_NAME#v}"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::invalid release version: '$VERSION' (expected X.Y.Z)"
+            exit 1
+          fi
+          order=(xmbl-identity xmbl-networking xmbl-cubic-ledger xmbl-state-machine \
+                 xmbl-consensus xmbl-storage-compute xmbl-zero-knowledge xmbl-core)
+          meta="$(cargo metadata --no-deps --format-version 1)"
+          for c in "${order[@]}"; do
+            got="$(printf '%s' "$meta" | jq -r --arg name "$c" '.packages[] | select(.name == $name) | .version')"
+            if [ "$got" != "$VERSION" ]; then
+              echo "::error::crate $c version is '${got:-<missing>}', expected '$VERSION'"
+              exit 1
+            fi
+          done
+          max_ver="$(curl -sf -m 20 -H 'User-Agent: xmbl-release' \
+            "https://crates.io/api/v1/crates/xmbl-core" | jq -r '.crate.max_version // empty')"
+          if [[ ! "$max_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::could not read valid max_version for xmbl-core from crates.io (got '${max_ver:-<empty>}')"
+            exit 1
+          fi
+          IFS=. read -r v1 v2 v3 <<< "$VERSION"
+          IFS=. read -r m1 m2 m3 <<< "$max_ver"
+          cmp=0
+          if   (( 10#$v1 > 10#$m1 )); then cmp=1
+          elif (( 10#$v1 < 10#$m1 )); then cmp=-1
+          elif (( 10#$v2 > 10#$m2 )); then cmp=1
+          elif (( 10#$v2 < 10#$m2 )); then cmp=-1
+          elif (( 10#$v3 > 10#$m3 )); then cmp=1
+          elif (( 10#$v3 < 10#$m3 )); then cmp=-1
+          fi
+          if [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ]; then
+            if (( cmp < 0 )); then
+              echo "::error::dispatch version $VERSION is below crates.io xmbl-core max_version $max_ver"
+              exit 1
+            fi
+          else
+            if (( cmp <= 0 )); then
+              echo "::error::tag version $VERSION is not strictly greater than crates.io xmbl-core max_version $max_ver"
+              exit 1
+            fi
+          fi
+          echo "version guard ok: all 8 crates at $VERSION (crates.io xmbl-core max_version=$max_ver, event=${GITHUB_EVENT_NAME:-push})"
       # Publish in dependency order so path deps resolve to already-published versions.
       - name: cargo publish (ordered)
         env:
