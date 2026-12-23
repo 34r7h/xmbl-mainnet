@@ -41,6 +41,7 @@ net = ["dep:xmbl-networking", "xmbl-networking/net", "dep:futures", "dep:tokio"]
 contracts = ["dep:wasmi", "dep:num-bigint", "dep:num-traits", "dep:getrandom", "xmbl-identity/mayo"]
 
 [dev-dependencies]
+base64 = "0.22"
 xmbl-state-machine = { path = "../xmbl-state-machine" }
 
 [package.metadata.docs.rs]

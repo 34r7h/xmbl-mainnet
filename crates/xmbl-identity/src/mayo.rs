@@ -102,10 +102,99 @@ pub fn sign_b64(message: &[u8], secret_key: &str) -> Result<String, String> {
 
 /// [`verify`] with the signature and the public key in base64, as `signer.verify` takes them. Undecodable input
 /// does not verify.
+///
+/// One MAYO verify per (public key, signature, message) per process, as the JS `signer.verify` memo: a node checks
+/// the same signed tx at the door, when it validates, when it finalizes and when the ledger seals it, and a verify
+/// is a pure function of those inputs, so every check after the first is a lookup. Bounded by
+/// `XMBL_VERIFY_MEMO_MAX` (default 16384), oldest first out; a refusal is remembered as well as an acceptance.
 pub fn verify_b64(message: &[u8], signature: &str, public_key: &str) -> bool {
-    match (b64(signature, "signature"), b64(public_key, "public key")) {
+    let key = memo::key("mayo", public_key, signature, message);
+    if let Some(known) = memo::get(&key) {
+        return known;
+    }
+    let ok = match (b64(signature, "signature"), b64(public_key, "public key")) {
         (Ok(s), Ok(k)) => verify(message, &s, &k),
         _ => false,
+    };
+    memo::put(key, ok);
+    ok
+}
+
+/// `{hits, misses, size, max}` of the verify memo, as the JS `verifyStats()` (the `chain` op reports it under
+/// `perf.verify`).
+pub fn verify_stats() -> serde_json::Value {
+    memo::stats()
+}
+
+mod memo {
+    use sha2::{Digest, Sha256};
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::{Mutex, OnceLock};
+
+    #[derive(Default)]
+    struct Memo {
+        known: HashMap<[u8; 32], bool>,
+        order: VecDeque<[u8; 32]>,
+        hits: u64,
+        misses: u64,
+    }
+
+    fn max() -> usize {
+        static MAX: OnceLock<usize> = OnceLock::new();
+        // `Number(env) || 16384`: unset, empty, zero or not a number all mean the default.
+        *MAX.get_or_init(|| {
+            std::env::var("XMBL_VERIFY_MEMO_MAX")
+                .ok()
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v >= 1.0)
+                .map_or(16384, |v| v as usize)
+        })
+    }
+
+    fn memo() -> &'static Mutex<Memo> {
+        static M: OnceLock<Mutex<Memo>> = OnceLock::new();
+        M.get_or_init(Mutex::default)
+    }
+
+    /// The JS key: SHA-256 of scheme, public key and signature (NUL-separated, none holds a NUL) then the message.
+    pub(super) fn key(scheme: &str, public_key: &str, signature: &str, message: &[u8]) -> [u8; 32] {
+        let mut h = Sha256::new();
+        for part in [scheme, public_key, signature] {
+            h.update(part.as_bytes());
+            h.update([0u8]);
+        }
+        h.update(message);
+        h.finalize().into()
+    }
+
+    pub(super) fn get(key: &[u8; 32]) -> Option<bool> {
+        let mut m = memo().lock().unwrap_or_else(|e| e.into_inner());
+        let known = m.known.get(key).copied();
+        match known {
+            Some(_) => m.hits += 1,
+            None => m.misses += 1,
+        }
+        known
+    }
+
+    pub(super) fn put(key: [u8; 32], ok: bool) {
+        let mut m = memo().lock().unwrap_or_else(|e| e.into_inner());
+        if m.known.insert(key, ok).is_none() {
+            m.order.push_back(key);
+        }
+        while m.known.len() > max() {
+            match m.order.pop_front() {
+                Some(old) => {
+                    m.known.remove(&old);
+                }
+                None => break,
+            }
+        }
+    }
+
+    pub(super) fn stats() -> serde_json::Value {
+        let m = memo().lock().unwrap_or_else(|e| e.into_inner());
+        serde_json::json!({ "hits": m.hits, "misses": m.misses, "size": m.known.len(), "max": max() })
     }
 }
 
@@ -132,6 +221,36 @@ mod tests {
         let (other_pk, _) = keypair().unwrap();
         assert!(!verify(m, &sig, &other_pk));
         assert!(sign(m, &sk[..23]).is_err());
+    }
+
+    #[test]
+    fn a_repeated_verify_is_a_lookup_with_the_same_answer() {
+        use base64::Engine as _;
+        let e = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        let (pk, sk) = keypair().unwrap();
+        let m = b"memo";
+        let sig = e(&sign(m, &sk).unwrap());
+        let pk = e(&pk);
+        let k = memo::key("mayo", &pk, &sig, m);
+        assert_eq!(memo::get(&k), None);
+        assert!(verify_b64(m, &sig, &pk));
+        assert_eq!(memo::get(&k), Some(true));
+        assert!(verify_b64(m, &sig, &pk));
+        // a refusal is remembered as well
+        let k = memo::key("mayo", &pk, &sig, b"other");
+        assert!(!verify_b64(b"other", &sig, &pk));
+        assert_eq!(memo::get(&k), Some(false));
+        assert!(!verify_b64(b"other", &sig, &pk));
+        // the parts are NUL-separated: moving a byte from one to the next is another key
+        assert_ne!(
+            memo::key("mayo", "ab", "c", b""),
+            memo::key("mayo", "a", "bc", b"")
+        );
+        let s = verify_stats();
+        assert!(
+            s["hits"].as_u64().unwrap() >= 4 && s["misses"].as_u64().unwrap() >= 2,
+            "{s}"
+        );
     }
 
     #[test]

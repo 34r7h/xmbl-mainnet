@@ -1459,7 +1459,7 @@ impl LedgerOps {
             "build": build_digest(),
             "suspended": Value::Null,
             "canon_cursor": cursor_view(cursor.as_ref()),
-            "perf": { "cpu_ms": cpu_ms() },
+            "perf": { "cpu_ms": cpu_ms(), "verify": mayo::verify_stats() },
             "implementation": "rust",
         });
         if let (Some(_), Some(pk), Some(sk)) = (

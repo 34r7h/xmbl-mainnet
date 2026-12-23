@@ -1,10 +1,12 @@
-//! The key-free half of `packages/identity/src/bfv.js`: the BFV ring (N = 4096, a 109-bit Q, plaintext modulus
-//! 65537), its negacyclic NTT, ciphertext addition, the integer-lifted tensor product with its T/Q scaling, the
+//! `packages/identity/src/bfv.js`: the BFV ring (N = 4096, a 109-bit Q, plaintext modulus 65537), its negacyclic
+//! NTT, key generation, encryption and decryption (single values and 4096-slot batches), the noise budget,
+//! ciphertext and plaintext addition and multiplication, the integer-lifted tensor product with its T/Q scaling, the
 //! base-2^32 relinearization, and the serialization a contract host digests.
 //!
-//! Key generation, encryption and decryption are absent on purpose: they draw randomness or need the secret key,
-//! and the contract host that calls this module (`xmbl_fhe_add` / `_mul` / `_digest`) does neither. Every
-//! operation here is deterministic, so the same inputs give the same coefficients on a JS node and a Rust node.
+//! The samplers draw from an [`Entropy`] exactly as the JS draws from `randomBytes` (one call per sampler, the same
+//! byte layout), so a seeded stream gives byte-identical keys and ciphertexts on both sides; [`OsEntropy`] is the
+//! production source. The key-free operations are deterministic, so the same inputs give the same coefficients on a
+//! JS node and a Rust node.
 //!
 //! The arithmetic is the JS's step for step, on BigInts with its truncating `%`: a coefficient is never reduced
 //! where the JS does not reduce it, so a staged input outside `[0, Q)` (or a negative relinearization key) gives
@@ -12,6 +14,8 @@
 use num_bigint::BigInt;
 use num_traits::{One, Signed, Zero};
 use std::sync::OnceLock;
+
+pub use crate::entropy::{Entropy, OsEntropy};
 
 /// Ring degree.
 pub const N: usize = 4096;
@@ -144,6 +148,11 @@ fn ntt_tables(m: BigInt, psi: BigInt) -> Tables {
 fn tb_q() -> &'static Tables {
     static T: OnceLock<Tables> = OnceLock::new();
     T.get_or_init(|| ntt_tables(k().q.clone(), num("181145884629300350837539773330249")))
+}
+
+fn tb_t() -> &'static Tables {
+    static T: OnceLock<Tables> = OnceLock::new();
+    T.get_or_init(|| ntt_tables(k().t.clone(), BigInt::from(6561)))
 }
 
 fn tb_p() -> &'static Tables {
@@ -308,6 +317,313 @@ pub fn digest(ct: &[Vec<BigInt>]) -> [u8; 32] {
         }
     }
     h.finalize().into()
+}
+
+/// `rSub`: `mod(a[i] - b[i], m)`.
+fn r_sub(a: &[BigInt], b: &[BigInt], m: &BigInt) -> Vec<BigInt> {
+    (0..N).map(|i| md(&(&a[i] - &b[i]), m)).collect()
+}
+
+/// `rNeg`: `mod(-x, m)` over every coefficient.
+fn r_neg(a: &[BigInt], m: &BigInt) -> Vec<BigInt> {
+    a.iter().map(|x| md(&-x, m)).collect()
+}
+
+/// `DELTA = Q / T`, the plaintext scaling.
+pub fn delta() -> BigInt {
+    q() / t()
+}
+
+/// Plaintext slots one ciphertext carries.
+pub const SLOTS: usize = N;
+/// The centered-binomial error parameter.
+pub const ETA: usize = 21;
+
+/// `sampleUniform`: 16 bytes per coefficient, big-endian, `% Q`.
+fn sample_uniform(rng: &mut dyn Entropy) -> Vec<BigInt> {
+    let rb = rng.bytes(16 * N);
+    rb.chunks_exact(16)
+        .map(|c| BigInt::from_bytes_be(num_bigint::Sign::Plus, c) % q())
+        .collect()
+}
+
+/// `sampleTernary`: `(byte % 3) - 1`, reduced into `[0, Q)`.
+fn sample_ternary(rng: &mut dyn Entropy) -> Vec<BigInt> {
+    let rb = rng.bytes(N);
+    rb.iter()
+        .map(|b| md(&BigInt::from(i32::from(b % 3) - 1), q()))
+        .collect()
+}
+
+/// `sampleError`: the centered binomial with `ETA` bit pairs, from `ceil(2·ETA/8)` bytes per coefficient.
+fn sample_error(rng: &mut dyn Entropy) -> Vec<BigInt> {
+    let need = (2 * ETA).div_ceil(8);
+    let rb = rng.bytes(need * N);
+    (0..N)
+        .map(|i| {
+            let mut s = 0i32;
+            for kk in 0..ETA {
+                let bit_a = (rb[i * need + ((2 * kk) >> 3)] >> ((2 * kk) & 7)) & 1;
+                let bit_b = (rb[i * need + ((2 * kk + 1) >> 3)] >> ((2 * kk + 1) & 7)) & 1;
+                s += i32::from(bit_a) - i32::from(bit_b);
+            }
+            md(&BigInt::from(s), q())
+        })
+        .collect()
+}
+
+/// The secret key `{ s }`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SecretKey {
+    pub s: Vec<BigInt>,
+}
+
+/// The public key `{ b, a }`, `b = -(a·s + e)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublicKey {
+    pub b: Vec<BigInt>,
+    pub a: Vec<BigInt>,
+}
+
+/// One public relinearization key digit `{ b, a }`, `b = -(a·s + e) + W^i·s²`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RlkKey {
+    pub b: Vec<BigInt>,
+    pub a: Vec<BigInt>,
+}
+
+/// `keyGen()`'s `{ sk, pk, rlk }`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeySet {
+    pub sk: SecretKey,
+    pub pk: PublicKey,
+    pub rlk: Vec<RlkKey>,
+}
+
+impl KeySet {
+    /// The relinearization key as [`mul`] takes it.
+    pub fn rlk_digits(&self) -> Vec<RlkDigit<'_>> {
+        self.rlk
+            .iter()
+            .map(|r| RlkDigit { b: &r.b, a: &r.a })
+            .collect()
+    }
+}
+
+/// `keyGen`: a ternary secret, its public key and the `L` relinearization digits, drawn in the JS order
+/// (`s`, `a`, `e`, then `a_i`, `e_i` per digit).
+pub fn key_gen(rng: &mut dyn Entropy) -> KeySet {
+    let (qm, tq) = (q(), tb_q());
+    let s = sample_ternary(rng);
+    let a = sample_uniform(rng);
+    let e = sample_error(rng);
+    let b = r_neg(&r_add(&ring_mul(&a, &s, tq), &e, qm), qm);
+    let s2 = ring_mul(&s, &s, tq);
+    let mut rlk = Vec::with_capacity(L);
+    let mut wi = BigInt::one();
+    for _ in 0..L {
+        let ai = sample_uniform(rng);
+        let ei = sample_error(rng);
+        let sw: Vec<BigInt> = s2.iter().map(|x| x * &wi % qm).collect();
+        let bi = r_add(&r_neg(&r_add(&ring_mul(&ai, &s, tq), &ei, qm), qm), &sw, qm);
+        rlk.push(RlkKey { b: bi, a: ai });
+        wi = wi * &k().w % qm;
+    }
+    KeySet {
+        sk: SecretKey { s },
+        pk: PublicKey { b, a },
+        rlk,
+    }
+}
+
+/// `encode(v)`: `v mod T` as the constant coefficient.
+pub fn encode(v: &BigInt) -> Vec<BigInt> {
+    let mut m = zero();
+    m[0] = md(v, t());
+    m
+}
+
+/// `decode(m)`: the constant coefficient.
+pub fn decode(m: &[BigInt]) -> BigInt {
+    m[0].clone()
+}
+
+/// `encodeBatch(values)`: up to N values, one per slot (the inverse plaintext NTT).
+pub fn encode_batch(values: &[BigInt]) -> Vec<BigInt> {
+    let tb = tb_t();
+    let m = &tb.m;
+    let mut a = zero();
+    for (i, v) in values.iter().take(N).enumerate() {
+        a[i] = md(v, t());
+    }
+    transform(&mut a, m, &tb.iroots);
+    for (i, x) in a.iter_mut().enumerate() {
+        *x = (&*x * &tb.n_inv % m) * &tb.psi_inv_pow[i] % m;
+    }
+    a
+}
+
+/// `decodeBatch(poly)`: the N slot values.
+pub fn decode_batch(poly: &[BigInt]) -> Vec<BigInt> {
+    let tb = tb_t();
+    let m = &tb.m;
+    let mut a: Vec<BigInt> = (0..N)
+        .map(|i| md(&poly[i], m) * &tb.psi_pow[i] % m)
+        .collect();
+    transform(&mut a, m, &tb.roots);
+    a
+}
+
+/// `encrypt(pk, m)`: `(b·u + e1 + DELTA·m, a·u + e2)`, drawing `u`, `e1`, `e2` in that order.
+pub fn encrypt(pk: &PublicKey, m: &[BigInt], rng: &mut dyn Entropy) -> Vec<Vec<BigInt>> {
+    let (qm, tq, d) = (q(), tb_q(), delta());
+    let u = sample_ternary(rng);
+    let e1 = sample_error(rng);
+    let e2 = sample_error(rng);
+    let scaled: Vec<BigInt> = m.iter().map(|x| x * &d % qm).collect();
+    vec![
+        r_add(&r_add(&ring_mul(&pk.b, &u, tq), &e1, qm), &scaled, qm),
+        r_add(&ring_mul(&pk.a, &u, tq), &e2, qm),
+    ]
+}
+
+/// `encryptInt(pk, v)`.
+pub fn encrypt_int(pk: &PublicKey, v: &BigInt, rng: &mut dyn Entropy) -> Vec<Vec<BigInt>> {
+    encrypt(pk, &encode(v), rng)
+}
+
+/// `encryptVec(pk, values)`: up to N values in one ciphertext.
+pub fn encrypt_vec(pk: &PublicKey, values: &[BigInt], rng: &mut dyn Entropy) -> Vec<Vec<BigInt>> {
+    encrypt(pk, &encode_batch(values), rng)
+}
+
+/// `c0 + c1·s (+ c2·s²)`, the phase both decryption and the noise budget read.
+fn phase(sk: &SecretKey, ct: &[Vec<BigInt>]) -> Vec<BigInt> {
+    let (qm, tq) = (q(), tb_q());
+    let mut acc = ct[0].clone();
+    if ct.len() > 1 {
+        acc = r_add(&acc, &ring_mul(&ct[1], &sk.s, tq), qm);
+    }
+    if ct.len() > 2 {
+        acc = r_add(&acc, &ring_mul(&ct[2], &ring_mul(&sk.s, &sk.s, tq), tq), qm);
+    }
+    acc
+}
+
+/// `decrypt(sk, ct)`: `round(T·(c0 + c1·s [+ c2·s²]) / Q) mod T`, for two or three components.
+pub fn decrypt(sk: &SecretKey, ct: &[Vec<BigInt>]) -> Vec<BigInt> {
+    let (qm, tm, kc) = (q(), t(), k());
+    phase(sk, ct)
+        .iter()
+        .map(|x| md(&div_round(&(center(x, &kc.half_q, qm) * tm), qm), tm))
+        .collect()
+}
+
+/// `decryptInt(sk, ct)`.
+pub fn decrypt_int(sk: &SecretKey, ct: &[Vec<BigInt>]) -> BigInt {
+    decode(&decrypt(sk, ct))
+}
+
+/// `decryptVec(sk, ct)`: the N slot values.
+pub fn decrypt_vec(sk: &SecretKey, ct: &[Vec<BigInt>]) -> Vec<BigInt> {
+    decode_batch(&decrypt(sk, ct))
+}
+
+/// `noiseBudget(sk, ct)`: bits of noise headroom left (0 when decryption is about to fail).
+pub fn noise_budget(sk: &SecretKey, ct: &[Vec<BigInt>]) -> u64 {
+    let (qm, tm, kc, d) = (q(), t(), k(), delta());
+    let mut max_err = BigInt::zero();
+    for x in phase(sk, ct) {
+        let x = center(&x, &kc.half_q, qm);
+        let m = div_round(&(&x * tm), qm);
+        let err = (&x - m * &d).abs();
+        if err > max_err {
+            max_err = err;
+        }
+    }
+    let denom = if max_err.is_zero() {
+        BigInt::one()
+    } else {
+        max_err
+    };
+    let budget = qm / (BigInt::from(2) * tm) / denom;
+    if budget <= BigInt::one() {
+        0
+    } else {
+        budget.bits() - 1
+    }
+}
+
+fn comp(x: &[Vec<BigInt>], i: usize) -> Vec<BigInt> {
+    x.get(i).cloned().unwrap_or_else(zero)
+}
+
+/// `addCipher(x, y)`: componentwise, the missing components of the shorter one zero.
+pub fn add_cipher(x: &[Vec<BigInt>], y: &[Vec<BigInt>]) -> Vec<Vec<BigInt>> {
+    (0..x.len().max(y.len()))
+        .map(|i| r_add(&comp(x, i), &comp(y, i), q()))
+        .collect()
+}
+
+/// `subCipher(x, y)`.
+pub fn sub_cipher(x: &[Vec<BigInt>], y: &[Vec<BigInt>]) -> Vec<Vec<BigInt>> {
+    (0..x.len().max(y.len()))
+        .map(|i| r_sub(&comp(x, i), &comp(y, i), q()))
+        .collect()
+}
+
+/// `addPlain(x, m)`: adds `DELTA·m` to the first component.
+pub fn add_plain(x: &[Vec<BigInt>], m: &[BigInt]) -> Vec<Vec<BigInt>> {
+    let (qm, d) = (q(), delta());
+    let mut c = x.to_vec();
+    let scaled: Vec<BigInt> = m.iter().map(|v| v * &d % qm).collect();
+    c[0] = r_add(&c[0], &scaled, qm);
+    c
+}
+
+/// `mulPlain(x, m)`: every component times the plaintext polynomial.
+pub fn mul_plain(x: &[Vec<BigInt>], m: &[BigInt]) -> Vec<Vec<BigInt>> {
+    let mm: Vec<BigInt> = m.iter().map(|v| md(v, q())).collect();
+    x.iter().map(|ci| ring_mul(ci, &mm, tb_q())).collect()
+}
+
+/// `mulCipher(x, y, rlk)` on two-component ciphertexts.
+pub fn mul_cipher(
+    x: &[Vec<BigInt>],
+    y: &[Vec<BigInt>],
+    rlk: Option<&[RlkDigit]>,
+) -> Vec<Vec<BigInt>> {
+    mul(&x[0], &x[1], &y[0], &y[1], rlk)
+}
+
+/// `recompose(digits)`: the inverse of [`decompose`], mod Q.
+pub fn recompose(digits: &[Vec<BigInt>]) -> Vec<BigInt> {
+    let qm = q();
+    let mut out = zero();
+    let mut wi = BigInt::one();
+    for d in digits.iter().take(L) {
+        for (o, x) in out.iter_mut().zip(d) {
+            *o = (&*o + x * &wi) % qm;
+        }
+        wi = wi * &k().w % qm;
+    }
+    out
+}
+
+/// `serialize(ct)`: `{ parts, data }`, the components concatenated.
+pub fn serialize(ct: &[Vec<BigInt>]) -> (usize, Vec<BigInt>) {
+    (ct.len(), ct.concat())
+}
+
+/// `deserialize({ parts, data })`.
+pub fn deserialize(parts: usize, data: &[BigInt]) -> Vec<Vec<BigInt>> {
+    (0..parts)
+        .map(|i| {
+            data.get(i * N..((i + 1) * N).min(data.len()))
+                .unwrap_or(&[])
+                .to_vec()
+        })
+        .collect()
 }
 
 #[cfg(test)]
