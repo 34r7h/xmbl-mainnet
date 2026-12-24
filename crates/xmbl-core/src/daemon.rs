@@ -545,9 +545,46 @@ pub fn split_listen(addrs: &[String]) -> (Vec<Multiaddr>, Vec<String>) {
     (ok, skipped)
 }
 
+/// Configure glibc malloc on Linux to avoid unbounded multi-arena fragmentation and start a
+/// time-based `malloc_trim(0)` loop (default every 60 s, `XMBL_MALLOC_TRIM_MS=0` disables).
+fn init_allocator_hygiene() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        use std::sync::Once;
+        static STARTED: Once = Once::new();
+        STARTED.call_once(|| {
+            extern "C" {
+                fn mallopt(param: libc::c_int, value: libc::c_int) -> libc::c_int;
+                fn malloc_trim(pad: libc::size_t) -> libc::c_int;
+            }
+            // M_ARENA_MAX = -8 on glibc: cap per-thread arenas unless the operator explicitly set MALLOC_ARENA_MAX.
+            if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
+                unsafe {
+                    mallopt(-8, 2);
+                }
+            }
+            let interval_ms: u64 = std::env::var("XMBL_MALLOC_TRIM_MS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(60_000);
+            if interval_ms > 0 {
+                let _ = std::thread::Builder::new()
+                    .name("xmbl-mem-trim".into())
+                    .spawn(move || loop {
+                        std::thread::sleep(Duration::from_millis(interval_ms));
+                        unsafe {
+                            malloc_trim(0);
+                        }
+                    });
+            }
+        });
+    }
+}
+
 impl Daemon {
     /// Boot from a normalized config. Refuses roles it does not run.
     pub fn boot(mut cfg: Value) -> Result<Daemon, String> {
+        init_allocator_hygiene();
         let lite_mode = is_lite(&cfg);
         if lite_mode {
             if let Some(roles) = cfg.get_mut("roles").and_then(Value::as_object_mut) {

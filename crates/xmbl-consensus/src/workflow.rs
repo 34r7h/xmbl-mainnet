@@ -8,7 +8,7 @@
 //! same.
 use indexmap::{IndexMap, IndexSet};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use xmbl_cubic_ledger::ledger::Kv;
 use xmbl_cubic_ledger::micromine::verify_micromine;
 use xmbl_cubic_ledger::tx_validator::{authority_of, micromine_body, validate_xid};
@@ -117,6 +117,10 @@ fn is_placeholder(id: &str) -> bool {
         .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Caps on workflow history maps so long-running nodes stay bounded in RAM.
+const MAX_PROCESSED_IDS: usize = 20_000;
+const MAX_RAW_TX_LEADERS: usize = 20_000;
+
 /// The consensus workflow.
 pub struct Workflow<K: Kv> {
     pub mempool: Mempool<K>,
@@ -127,6 +131,7 @@ pub struct Workflow<K: Kv> {
     pub raw_tx_leaders: IndexMap<String, Vec<String>>,
     /// Raw txs moved to processing.
     pub processed: BTreeSet<String>,
+    processed_order: VecDeque<String>,
     /// Emitted, not yet handled.
     pub events: Vec<Event>,
     pub opts: Options,
@@ -147,6 +152,7 @@ impl<K: Kv> Workflow<K> {
             raw_tx_to_id: IndexMap::new(),
             raw_tx_leaders: IndexMap::new(),
             processed: BTreeSet::new(),
+            processed_order: VecDeque::new(),
             events: Vec::new(),
             opts,
             hooks,
@@ -407,6 +413,9 @@ impl<K: Kv> Workflow<K> {
             return;
         }
         self.raw_tx_leaders.insert(id.to_string(), leaders.to_vec());
+        while self.raw_tx_leaders.len() > MAX_RAW_TX_LEADERS {
+            self.raw_tx_leaders.shift_remove_index(0);
+        }
         let Some(leader) = self.raw_tx_to_id.get(id).filter(|l| !l.is_empty()).cloned() else {
             return;
         };
@@ -784,7 +793,16 @@ impl<K: Kv> Workflow<K> {
             return Ok(());
         };
         let tx = entry.get("txData").cloned().unwrap_or(Value::Null);
-        self.processed.insert(id.to_string());
+        if self.processed.insert(id.to_string()) {
+            self.processed_order.push_back(id.to_string());
+            while self.processed.len() > MAX_PROCESSED_IDS {
+                if let Some(old) = self.processed_order.pop_front() {
+                    self.processed.remove(&old);
+                } else {
+                    break;
+                }
+            }
+        }
         let tx_id = tx
             .get("id")
             .filter(|v| truthy(Some(v)))

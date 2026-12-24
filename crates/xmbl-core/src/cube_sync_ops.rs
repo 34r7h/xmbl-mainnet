@@ -15,6 +15,7 @@
 //! unservable cube cannot hold the in-flight slots; past `XCS_SYNC_MAX_ATTEMPTS` (3) it is no longer asked for
 //! while anything fresh is missing. `XCS_SYNC=0` turns sync off.
 use crate::ledger_ops::LedgerOps;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -26,6 +27,35 @@ use xmbl_identity::jsjson;
 use xmbl_networking::net::NetNode;
 use xmbl_storage_compute::net::now_ms;
 
+/// Typed `sync:list` payload avoiding a 2,500+ element `serde_json::Value` tree allocation per message.
+#[derive(Deserialize)]
+struct ListCubeIn {
+    id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ListMsgIn {
+    #[serde(rename = "nodeId")]
+    node_id: Option<String>,
+    req: Option<Value>,
+    to: Option<String>,
+    cubes: Option<Vec<ListCubeIn>>,
+}
+
+#[derive(Serialize)]
+struct ListCubeOut<'a> {
+    id: &'a str,
+    #[serde(rename = "merkleRoot")]
+    merkle_root: &'a str,
+}
+
+#[derive(Serialize)]
+struct ListMsgOut<'a> {
+    #[serde(rename = "nodeId")]
+    node_id: &'a str,
+    cubes: Vec<ListCubeOut<'a>>,
+}
+
 /// The manager's settings, read from the environment as the JS reads them (`Number(v) || default`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SyncConfig {
@@ -34,6 +64,8 @@ pub struct SyncConfig {
     pub max_in_flight: f64,
     pub pending_ttl_ms: f64,
     pub max_attempts: f64,
+    pub serve_cooldown_ms: f64,
+    pub req_cooldown_ms: f64,
 }
 
 /// `Number(v) || dflt`: an unset, empty, non-numeric or zero value is the default.
@@ -52,15 +84,27 @@ fn js_number_or(v: Option<String>, dflt: f64) -> f64 {
     }
 }
 
+fn nonneg_number_or(v: Option<String>, dflt: f64) -> f64 {
+    match v.and_then(|s| s.trim().parse::<f64>().ok()) {
+        Some(n) if n >= 0.0 && !n.is_nan() => n,
+        _ => dflt,
+    }
+}
+
 impl SyncConfig {
     pub fn from_env() -> SyncConfig {
         let e = |k: &str| std::env::var(k).ok();
+        let interval_ms = js_number_or(e("XCS_SYNC_DIGEST_MS"), 30000.0);
+        let default_serve_cd = (interval_ms / 2.0).clamp(100.0, 5000.0);
+        let default_req_cd = interval_ms.clamp(200.0, 15000.0);
         SyncConfig {
             enabled: e("XCS_SYNC").as_deref() != Some("0"),
-            interval_ms: js_number_or(e("XCS_SYNC_DIGEST_MS"), 30000.0),
+            interval_ms,
             max_in_flight: js_number_or(e("XCS_SYNC_MAX_INFLIGHT"), 4.0),
             pending_ttl_ms: js_number_or(e("XCS_SYNC_PENDING_TTL_MS"), 90000.0),
             max_attempts: js_number_or(e("XCS_SYNC_MAX_ATTEMPTS"), 3.0),
+            serve_cooldown_ms: nonneg_number_or(e("XCS_SYNC_SERVE_COOLDOWN_MS"), default_serve_cd),
+            req_cooldown_ms: nonneg_number_or(e("XCS_SYNC_REQ_COOLDOWN_MS"), default_req_cd),
         }
     }
 }
@@ -95,6 +139,10 @@ struct State {
     pending: HashMap<String, u64>,
     /// id → requests that went unanswered
     unservable: HashMap<String, u64>,
+    /// (digest, timestamp_ms) of the last `sync:list` broadcast we served, for burst coalescing.
+    last_list_served: Option<(String, u64)>,
+    /// peer_id → (peer_digest, timestamp_ms) of our last `sync:list {req}` to that peer.
+    last_list_req: HashMap<String, (String, u64)>,
     stats: SyncStats,
 }
 
@@ -149,13 +197,18 @@ impl CubeSync {
                 use tokio::sync::broadcast::error::RecvError;
                 match futures::executor::block_on(rx.recv()) {
                     Ok(m) if [TOPIC_DIGEST, TOPIC_LIST, TOPIC_CUBE].contains(&m.topic.as_str()) => {
-                        let Ok(msg) = serde_json::from_slice::<Value>(&m.data) else {
-                            continue;
-                        };
                         match m.topic.as_str() {
-                            TOPIC_DIGEST => me.on_digest(&msg),
-                            TOPIC_LIST => me.on_list(&msg),
-                            _ => me.on_cube(&msg),
+                            TOPIC_LIST => me.on_list_bytes(&m.data),
+                            TOPIC_DIGEST => {
+                                if let Ok(msg) = serde_json::from_slice::<Value>(&m.data) {
+                                    me.on_digest(&msg);
+                                }
+                            }
+                            _ => {
+                                if let Ok(msg) = serde_json::from_slice::<Value>(&m.data) {
+                                    me.on_cube_owned(msg);
+                                }
+                            }
                         }
                     }
                     Ok(_) | Err(RecvError::Lagged(_)) => {}
@@ -180,12 +233,13 @@ impl CubeSync {
         Ok(true)
     }
 
+    fn publish_bytes(&self, topic: &str, bytes: Vec<u8>) {
+        let _ = futures::executor::block_on(self.node.publish(topic, bytes));
+    }
+
     fn publish(&self, topic: &str, msg: Value) {
         // no subscribed peer yet is transient, as the JS `_pub` treats it
-        let _ = futures::executor::block_on(
-            self.node
-                .publish(topic, jsjson::stringify(&msg).into_bytes()),
-        );
+        self.publish_bytes(topic, jsjson::stringify(&msg).into_bytes());
     }
 
     fn local_cubes(&self) -> Vec<(String, String)> {
@@ -249,12 +303,40 @@ impl CubeSync {
             return;
         }
         let (_, digest) = self.cube_digest();
-        if m.get("digest").and_then(Value::as_str) == Some(digest.as_str()) {
+        let peer_digest = m.get("digest").and_then(Value::as_str).unwrap_or("");
+        if peer_digest == digest.as_str() {
             return;
         }
         self.expire_pending();
-        if (self.st().pending.len() as f64) >= self.cfg.max_in_flight {
-            return;
+        const MAX_LIST_REQ_PEERS: usize = 512;
+        {
+            let mut st = self.st();
+            if (st.pending.len() as f64) >= self.cfg.max_in_flight {
+                return;
+            }
+            if self.cfg.req_cooldown_ms > 0.0 {
+                let now = now_ms();
+                let key = m
+                    .get("nodeId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("_")
+                    .to_string();
+                if let Some((last_dig, at)) = st.last_list_req.get(&key) {
+                    if last_dig == peer_digest
+                        && (now.saturating_sub(*at) as f64) < self.cfg.req_cooldown_ms
+                    {
+                        return;
+                    }
+                }
+                if st.last_list_req.len() >= MAX_LIST_REQ_PEERS
+                    && !st.last_list_req.contains_key(&key)
+                {
+                    if let Some(evict_k) = st.last_list_req.keys().next().cloned() {
+                        st.last_list_req.remove(&evict_k);
+                    }
+                }
+                st.last_list_req.insert(key, (peer_digest.to_string(), now));
+            }
         }
         let mut req = json!({ "req": self.node_id });
         if let Some(to) = m.get("nodeId") {
@@ -263,35 +345,40 @@ impl CubeSync {
         self.publish(TOPIC_LIST, req);
     }
 
-    pub fn on_list(&self, m: &Value) {
-        if self.mine(m) {
-            return;
-        }
-        if self.asked_by_other(m) {
-            if let Some(to) = m
-                .get("to")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                if to != self.node_id {
-                    return;
+    fn serve_list_if_allowed(&self) {
+        let (_, digest) = self.cube_digest();
+        let now = now_ms();
+        {
+            let mut st = self.st();
+            if self.cfg.serve_cooldown_ms > 0.0 {
+                if let Some((ref last_dig, at)) = st.last_list_served {
+                    if last_dig == &digest
+                        && (now.saturating_sub(at) as f64) < self.cfg.serve_cooldown_ms
+                    {
+                        return;
+                    }
                 }
             }
-            self.st().stats.lists_served += 1;
-            let cubes: Vec<Value> = self
-                .local_cubes()
-                .into_iter()
-                .map(|(id, root)| json!({ "id": id, "merkleRoot": root }))
-                .collect();
-            self.publish(
-                TOPIC_LIST,
-                json!({ "nodeId": self.node_id, "cubes": cubes }),
-            );
-            return;
+            st.last_list_served = Some((digest, now));
+            st.stats.lists_served += 1;
         }
-        let Some(cubes) = m.get("cubes").and_then(Value::as_array) else {
-            return;
+        let local = self.local_cubes();
+        let out = ListMsgOut {
+            node_id: &self.node_id,
+            cubes: local
+                .iter()
+                .map(|(id, root)| ListCubeOut {
+                    id: id.as_str(),
+                    merkle_root: root.as_str(),
+                })
+                .collect(),
         };
+        if let Ok(bytes) = serde_json::to_vec(&out) {
+            self.publish_bytes(TOPIC_LIST, bytes);
+        }
+    }
+
+    fn request_wanted_ids<'a>(&self, ids: impl Iterator<Item = &'a str>) {
         self.expire_pending();
         let slots = (self.cfg.max_in_flight - self.st().pending.len() as f64).max(0.0) as usize;
         if slots == 0 {
@@ -302,10 +389,7 @@ impl CubeSync {
             let st = self.st();
             let mut fresh: Vec<&str> = Vec::new();
             let mut retryable: Vec<&str> = Vec::new();
-            for c in cubes {
-                let Some(id) = c.get("id").and_then(Value::as_str) else {
-                    continue;
-                };
+            for id in ids {
                 if mine.contains(id) || st.pending.contains_key(id) {
                     continue;
                 }
@@ -339,11 +423,70 @@ impl CubeSync {
         }
     }
 
-    pub fn on_cube(&self, m: &Value) {
+    /// Fast typed path for `sync:list` arriving over pubsub (avoids constructing a `serde_json::Value`
+    /// tree of thousands of objects per message).
+    pub fn on_list_bytes(&self, data: &[u8]) {
+        let Ok(m) = serde_json::from_slice::<ListMsgIn>(data) else {
+            return;
+        };
+        if m.node_id.as_deref() == Some(self.node_id.as_str()) {
+            return;
+        }
+        let asked_by_other = m
+            .req
+            .as_ref()
+            .is_some_and(|r| truthy(Some(r)) && r.as_str() != Some(self.node_id.as_str()));
+        if asked_by_other {
+            if let Some(to) = m.to.as_deref().filter(|s| !s.is_empty()) {
+                if to != self.node_id {
+                    return;
+                }
+            }
+            self.serve_list_if_allowed();
+            return;
+        }
+        let Some(cubes) = m.cubes else {
+            return;
+        };
+        self.request_wanted_ids(cubes.iter().filter_map(|c| c.id.as_deref()));
+    }
+
+    pub fn on_list(&self, m: &Value) {
         if self.mine(m) {
             return;
         }
-        if self.asked_by_other(m) && truthy(m.get("id")) {
+        if self.asked_by_other(m) {
+            if let Some(to) = m
+                .get("to")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                if to != self.node_id {
+                    return;
+                }
+            }
+            self.serve_list_if_allowed();
+            return;
+        }
+        let Some(cubes) = m.get("cubes").and_then(Value::as_array) else {
+            return;
+        };
+        self.request_wanted_ids(
+            cubes
+                .iter()
+                .filter_map(|c| c.get("id").and_then(Value::as_str)),
+        );
+    }
+
+    pub fn on_cube(&self, m: &Value) {
+        self.on_cube_owned(m.clone());
+    }
+
+    fn on_cube_owned(&self, m: Value) {
+        if self.mine(&m) {
+            return;
+        }
+        if self.asked_by_other(&m) && truthy(m.get("id")) {
             // only a string id can match a member's `location.cubeIndex`
             let Some(id) = m["id"].as_str() else {
                 return;
@@ -376,9 +519,9 @@ impl CubeSync {
         }
         let label = js_string(&m["id"]);
         let verified = match m["id"].as_str() {
-            Some(id) => verify_cube(m, Some(id)),
+            Some(id) => verify_cube(&m, Some(id)),
             // JS compares the computed id to whatever was sent, so a non-string id never matches
-            None => verify_cube(m, None).and_then(|v| {
+            None => verify_cube(&m, None).and_then(|v| {
                 Err(format!(
                     "cube id mismatch: computed {}, asked for {label}",
                     v.id
@@ -394,7 +537,7 @@ impl CubeSync {
             }
         };
         let id = verified.id.clone();
-        match self.ledger.adopt_cube(verified, m.clone()) {
+        match self.ledger.adopt_cube(verified, m) {
             Ok(Some((blocks, evicted))) => {
                 self.st().stats.adopted += 1;
                 eprintln!(

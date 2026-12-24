@@ -254,8 +254,6 @@ pub struct Stores {
     head_height: u64,
     last_root: String,
     signer: Signer,
-    /// Adopted cubes since the last glibc `malloc_trim(0)` on Linux.
-    adopted_since_trim: u64,
 }
 
 impl Stores {
@@ -317,7 +315,6 @@ impl Stores {
                 head_height: init_height,
                 last_root: initial_root,
                 signer,
-                adopted_since_trim: 0,
             },
             boot,
         ))
@@ -763,18 +760,6 @@ impl LedgerOps {
             };
             s.ledger.adopt_cube(&plan)?;
             s.counts = None;
-            s.adopted_since_trim += 1;
-            if s.adopted_since_trim >= 64 {
-                s.adopted_since_trim = 0;
-                #[cfg(all(target_os = "linux", target_env = "gnu"))]
-                unsafe {
-                    // Return freed transient serde/LevelDB pages from multi-arena glibc malloc back to the OS.
-                    extern "C" {
-                        fn malloc_trim(pad: libc::size_t) -> libc::c_int;
-                    }
-                    malloc_trim(0);
-                }
-            }
             Ok(Some((plan.blocks.len(), plan.evict_from_pool.len())))
         })?
     }

@@ -552,8 +552,8 @@ pub struct NatProbeOutcome {
 /// Per-subscriber pubsub queue limits: drops oldest on overflow (`RecvError::Lagged`) and frees every
 /// `PubsubMessage` immediately when popped by subscribers (unlike `tokio::sync::broadcast`, which pins all
 /// ring-buffer slots in RAM until overwritten thousands of messages later).
-const PUBSUB_SUB_MAX_MSGS: usize = 256;
-const PUBSUB_SUB_MAX_BYTES: usize = 16 * 1024 * 1024;
+const PUBSUB_SUB_MAX_MSGS: usize = 128;
+const PUBSUB_SUB_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Default)]
 struct SubQueue {
@@ -661,6 +661,9 @@ impl PubsubReceiver {
         }
         if let Some((msg, sz)) = q.items.pop_front() {
             q.bytes = q.bytes.saturating_sub(sz);
+            if q.items.is_empty() && q.items.capacity() > 64 {
+                q.items.shrink_to_fit();
+            }
             return Ok(msg);
         }
         if q.closed {
@@ -1015,6 +1018,7 @@ async fn run(
             .max_transmit_size(MAX_PUBSUB_BYTES)
             .history_length(3)
             .history_gossip(2)
+            .duplicate_cache_time(Duration::from_secs(30))
             .build()
             .map_err(|e| e.to_string())?;
         let pubsub =

@@ -5169,3 +5169,347 @@ fn daemon_cube_sync_rss_stays_bounded_past_cache_cap() {
     let _ = peer_thread.join();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Time-driven gossip/sync soak test: once a node holds a large cube set (2,000 cubes), simulate 60+ minutes
+/// of continuous `sync:digest` + `sync:list` (both inbound full lists and outbound `sync:list {req}` serving)
+/// plus `consensus:raw_tx` presence/report traffic with ZERO new cubes adopted, and assert RSS stays flat.
+#[test]
+fn daemon_cube_sync_soak_rss_stays_flat_with_zero_new_cubes() {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use xmbl_consensus::gossip::TOPIC as GOSSIP_TOPIC;
+    use xmbl_cubic_ledger::cube_sync::{set_digest, TOPIC_CUBE, TOPIC_DIGEST, TOPIC_LIST};
+
+    const HELD_CUBES: usize = 2000;
+    const PAD_BYTES: usize = 200;
+    // 160 digest/list rounds = 80 simulated minutes at default 30s XCS_SYNC_DIGEST_MS.
+    const SOAK_ROUNDS: usize = 160;
+    const WARMUP_ROUND: usize = 40;
+    const SOAK_TOTAL_MAX_GROWTH_KIB: u64 = 15 * 1024;
+    const SOAK_SLOPE_MAX_GROWTH_KIB: u64 = 8 * 1024;
+    const RSS_CEILING_KIB: u64 = 150 * 1024;
+
+    let root = scratch("syncsoak");
+    let cubes = synth_sync_cubes(HELD_CUBES, PAD_BYTES);
+    let cube_map: Arc<HashMap<String, Value>> = Arc::new(
+        cubes
+            .iter()
+            .map(|(id, _, payload)| (id.clone(), payload["faces"].clone()))
+            .collect(),
+    );
+    let all_meta: Vec<(String, String)> = cubes
+        .iter()
+        .map(|(id, mr, _)| (id.clone(), mr.clone()))
+        .collect();
+    drop(cubes);
+
+    // Extra unservable cube id so the peer's digest permanently differs from the daemon's during soak.
+    let mut soak_meta = all_meta.clone();
+    soak_meta.push(("deadbeef00000000".to_string(), "0".repeat(64)));
+    let soak_digest = set_digest(&soak_meta);
+    let soak_rows: Vec<Value> = soak_meta
+        .iter()
+        .map(|(id, mr)| json!({ "id": id, "merkleRoot": mr }))
+        .collect();
+
+    let exposed: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(all_meta.clone()));
+    let soak_active = Arc::new(AtomicBool::new(false));
+    let lists_heard = Arc::new(AtomicU64::new(0));
+
+    let peer = NetNode::start(
+        Keypair::generate_ed25519(),
+        NodeOptions {
+            listen: vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
+            mdns: false,
+            ..NodeOptions::default()
+        },
+    )
+    .unwrap();
+    let peer_id = peer.peer_id().to_string();
+    let peer_addr = block_on(peer.addrs()).unwrap()[0].to_string();
+    for topic in [TOPIC_DIGEST, TOPIC_LIST, TOPIC_CUBE, GOSSIP_TOPIC] {
+        block_on(peer.subscribe(topic)).unwrap();
+    }
+    let mut rx = peer.messages_for(&[TOPIC_DIGEST, TOPIC_LIST, TOPIC_CUBE]);
+    let p_in = peer.clone();
+    let p_id = peer_id.clone();
+    let exp_in = exposed.clone();
+    let map_in = cube_map.clone();
+    let soak_in = soak_active.clone();
+    let lists_in = lists_heard.clone();
+    let stop_peer = Arc::new(AtomicBool::new(false));
+    let stop_in = stop_peer.clone();
+    let peer_thread = std::thread::spawn(move || {
+        use tokio::sync::broadcast::error::TryRecvError;
+        while !stop_in.load(Ordering::Relaxed) {
+            match rx.try_recv() {
+                Ok(m) => {
+                    let Ok(msg) = serde_json::from_slice::<Value>(&m.data) else {
+                        continue;
+                    };
+                    if msg.get("nodeId").and_then(Value::as_str) == Some(p_id.as_str()) {
+                        continue;
+                    }
+                    match m.topic.as_str() {
+                        TOPIC_DIGEST => {
+                            if !soak_in.load(Ordering::Relaxed) {
+                                let list = exp_in.lock().unwrap().clone();
+                                let dig = set_digest(&list);
+                                if msg.get("digest").and_then(Value::as_str) != Some(dig.as_str()) {
+                                    let body = json!({
+                                        "nodeId": p_id,
+                                        "count": list.len(),
+                                        "digest": dig,
+                                    });
+                                    let _ = block_on(p_in.publish(
+                                        TOPIC_DIGEST,
+                                        xmbl_identity::jsjson::stringify(&body).into_bytes(),
+                                    ));
+                                }
+                            }
+                        }
+                        TOPIC_LIST => {
+                            if msg.get("cubes").is_some() {
+                                lists_in.fetch_add(1, Ordering::Relaxed);
+                            } else if msg.get("req").and_then(Value::as_str).is_some() {
+                                let list = exp_in.lock().unwrap().clone();
+                                let rows: Vec<Value> = list
+                                    .into_iter()
+                                    .map(|(id, mr)| json!({ "id": id, "merkleRoot": mr }))
+                                    .collect();
+                                let body = json!({ "nodeId": p_id, "cubes": rows });
+                                let _ = block_on(p_in.publish(
+                                    TOPIC_LIST,
+                                    xmbl_identity::jsjson::stringify(&body).into_bytes(),
+                                ));
+                            }
+                        }
+                        TOPIC_CUBE if !soak_in.load(Ordering::Relaxed) => {
+                            if let Some(req_id) = msg.get("id").and_then(Value::as_str) {
+                                if msg.get("req").and_then(Value::as_str).is_some() {
+                                    if let Some(faces) = map_in.get(req_id) {
+                                        let body = json!({
+                                            "nodeId": p_id,
+                                            "id": req_id,
+                                            "faces": faces,
+                                        });
+                                        let _ = block_on(p_in.publish(
+                                            TOPIC_CUBE,
+                                            xmbl_identity::jsjson::stringify(&body).into_bytes(),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Err(TryRecvError::Lagged(_)) => continue,
+                Err(TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(5)),
+                Err(TryRecvError::Closed) => break,
+            }
+        }
+    });
+
+    let roles = json!({
+        "storage": true,
+        "compute": true,
+        "validate": false,
+        "lead": false,
+        "contracts": false,
+        "relay": true
+    });
+    let mut cfg: Value =
+        serde_json::from_str(&std::fs::read_to_string(write_config(&root, "n", roles)).unwrap())
+            .unwrap();
+    // Create a real MAYO-1 identity so Consensus, Presence, and signing are active (matching field nodes).
+    let master_path = root.join(".xmbl/keys/xmbl-master.key");
+    let master = xmbl_identity::keystore::ensure_master_key(Some(&master_path)).unwrap();
+    let id_path = root.join("keys/soaknode/xmbl.json");
+    xmbl_identity::keystore::ensure_identity_at_path(
+        &id_path,
+        Some(&master_path),
+        "2026-01-01T00:00:00.000Z",
+    )
+    .unwrap();
+    cfg["identity_path"] = json!(id_path.display().to_string());
+    cfg["bootstrap_peers"] = json!([peer_addr]);
+    let cfg_path = root.join("n.json");
+    let sock = root.join("n/node.sock");
+    let lock = root.join("n.lock");
+    std::fs::write(&cfg_path, cfg.to_string()).unwrap();
+
+    let mut cmd = node_cmd(&cfg_path, &lock, "start");
+    cmd.env("HOME", &root)
+        .env("XMBL_MDNS", "0")
+        .env("XMBL_MALLOC_TRIM_MS", "2000")
+        .env("XCS_SYNC", "1")
+        .env("XCS_SYNC_DIGEST_MS", "250")
+        .env("XCS_SYNC_MAX_INFLIGHT", "32")
+        .env("XCS_SYNC_PENDING_TTL_MS", "200")
+        .env_remove("XCS_SYNC_CACHE_CUBES");
+    let node = start_cmd(cmd, &sock);
+
+    // Phase 1: sync the initial 2,000 cubes.
+    let until = Instant::now() + Duration::from_secs(180);
+    loop {
+        let r = ok(&sock, json!({ "op": "list_cube_keys" }));
+        if r["count"].as_u64() == Some(HELD_CUBES as u64) {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "timed out syncing initial cubes: {r}"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+
+    // Phase 2: switch peer to soak mode (1 extra unservable cube, zero new cubes adopted).
+    *exposed.lock().unwrap() = soak_meta.clone();
+    soak_active.store(true, Ordering::Relaxed);
+    std::thread::sleep(Duration::from_millis(500));
+
+    let mem_start = process_footprint_kib(node.pid);
+    let mut mem_warmup = 0u64;
+    let mut samples = vec![(0usize, mem_start)];
+
+    let digest_msg = xmbl_identity::jsjson::stringify(&json!({
+        "nodeId": peer_id,
+        "count": soak_meta.len(),
+        "digest": soak_digest,
+    }))
+    .into_bytes();
+    let list_req_msg = xmbl_identity::jsjson::stringify(&json!({
+        "req": peer_id,
+    }))
+    .into_bytes();
+    let full_list_msg = xmbl_identity::jsjson::stringify(&json!({
+        "nodeId": peer_id,
+        "cubes": soak_rows,
+    }))
+    .into_bytes();
+    let dup_cube_msg = xmbl_identity::jsjson::stringify(&json!({
+        "nodeId": peer_id,
+        "id": all_meta[0].0,
+        "faces": cube_map.get(&all_meta[0].0).unwrap(),
+    }))
+    .into_bytes();
+    let evicted_cube_req = xmbl_identity::jsjson::stringify(&json!({
+        "req": peer_id,
+        "id": all_meta[0].0,
+    }))
+    .into_bytes();
+
+    // Signer key for MAYO-signed raw_tx gossip during soak.
+    let tx_id_path = root.join("keys/soaktx/xmbl.json");
+    xmbl_identity::keystore::ensure_identity_at_path(
+        &tx_id_path,
+        Some(&master_path),
+        "2026-01-01T00:00:00.000Z",
+    )
+    .unwrap();
+    let tx_rec = xmbl_identity::keystore::Record::read(&tx_id_path).unwrap();
+    let tx_pk_b64 = tx_rec.public_key.clone();
+    let tx_sk_b64 = tx_rec.secret_key(&master).unwrap();
+    let tx_addr = tx_rec.address().unwrap();
+
+    for round in 1..=SOAK_ROUNDS {
+        // Simulate differing peer digest + unsolicited full list + list request + dup cube + evicted cube request + consensus gossip.
+        let _ = block_on(peer.publish(TOPIC_DIGEST, digest_msg.clone()));
+        let _ = block_on(peer.publish(TOPIC_LIST, full_list_msg.clone()));
+        let _ = block_on(peer.publish(TOPIC_LIST, list_req_msg.clone()));
+        let _ = block_on(peer.publish(TOPIC_CUBE, dup_cube_msg.clone()));
+        if round % 10 == 0 {
+            let _ = block_on(peer.publish(TOPIC_CUBE, evicted_cube_req.clone()));
+        }
+        // Consensus gossip: 5 validation_reports for unseen txs + 2 MAYO-signed raw_txs per round.
+        for k in 0..5 {
+            let report_msg = serde_json::to_vec(&json!({
+                "type": "validation_report",
+                "rawTxId": format!("unseen-raw-tx-{round}-{k}"),
+                "taskId": format!("unseen-raw-tx-{round}-{k}:v1:validate"),
+                "validatorId": "xmbl_validator_soak_1",
+                "timestamp": 1_700_000_000_000u64 + (round * 10 + k) as u64,
+            }))
+            .unwrap();
+            let _ = block_on(peer.publish(GOSSIP_TOPIC, report_msg));
+        }
+        for k in 0..2 {
+            let raw_tx = json!({
+                "type": "transfer",
+                "from": tx_addr,
+                "to": "xmbl_recipient_soak",
+                "amount": 1,
+                "nonce": round * 10 + k,
+                "timestamp": 1_700_000_000_000u64 + (round * 10 + k) as u64,
+            });
+            let tx = xmbl_identity::tx::sign_transaction(&raw_tx, &tx_pk_b64, &tx_sk_b64).unwrap();
+            let raw_msg = serde_json::to_vec(&json!({
+                "type": "raw_tx",
+                "leaderId": tx_addr,
+                "tx": tx,
+                "leaders": [tx_addr],
+                "signerKey": tx_pk_b64,
+            }))
+            .unwrap();
+            let _ = block_on(peer.publish(GOSSIP_TOPIC, raw_msg));
+        }
+        std::thread::sleep(Duration::from_millis(80));
+        if round % 40 == 0 {
+            let m = process_footprint_kib(node.pid);
+            if round == WARMUP_ROUND {
+                mem_warmup = m;
+            }
+            samples.push((round, m));
+        }
+    }
+    // Wait past gossipsub mcache history_length (3s) + one trim cycle before final reading.
+    std::thread::sleep(Duration::from_millis(3500));
+    let mem_end = process_footprint_kib(node.pid);
+    let after_cubes = ok(&sock, json!({ "op": "list_cube_keys" }))["count"]
+        .as_u64()
+        .unwrap();
+    let total_growth_kib = mem_end.saturating_sub(mem_start);
+    let slope_growth_kib = mem_end.saturating_sub(mem_warmup);
+    let curve: String = samples
+        .iter()
+        .map(|(r, k)| format!("r{r}={:.1}MiB", *k as f64 / 1024.0))
+        .collect::<Vec<_>>()
+        .join(", ");
+    eprintln!(
+        "soak RSS ({SOAK_ROUNDS} rounds, 0 new cubes, held={after_cubes}, lists_served_to_peer={}): {curve}, end={:.1}MiB, total_delta={:+.1}MiB, post_warmup_delta={:+.1}MiB",
+        lists_heard.load(Ordering::Relaxed),
+        mem_end as f64 / 1024.0,
+        (mem_end as f64 - mem_start as f64) / 1024.0,
+        (mem_end as f64 - mem_warmup as f64) / 1024.0,
+    );
+
+    assert_eq!(after_cubes, HELD_CUBES as u64);
+    assert!(
+        mem_end <= RSS_CEILING_KIB,
+        "soak RSS ({:.1} MiB) exceeded 150 MiB ceiling",
+        mem_end as f64 / 1024.0
+    );
+    assert!(
+        total_growth_kib <= SOAK_TOTAL_MAX_GROWTH_KIB,
+        "soak RSS grew by {:.1} MiB ({:.1} -> {:.1} MiB) with 0 new cubes: {curve}",
+        total_growth_kib as f64 / 1024.0,
+        mem_start as f64 / 1024.0,
+        mem_end as f64 / 1024.0
+    );
+    assert!(
+        slope_growth_kib <= SOAK_SLOPE_MAX_GROWTH_KIB,
+        "soak RSS slope after warmup (r{WARMUP_ROUND} -> r{SOAK_ROUNDS}) not flat: grew by {:.1} MiB ({:.1} -> {:.1} MiB): {curve}",
+        slope_growth_kib as f64 / 1024.0,
+        mem_warmup as f64 / 1024.0,
+        mem_end as f64 / 1024.0
+    );
+
+    assert_eq!(run(&cfg_path, &lock, "stop").status.code(), Some(0));
+    assert_eq!(node.exit_code(Duration::from_secs(15)), Some(0));
+    stop_peer.store(true, Ordering::Relaxed);
+    peer.shutdown();
+    let _ = peer_thread.join();
+    let _ = std::fs::remove_dir_all(&root);
+}

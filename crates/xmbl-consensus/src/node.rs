@@ -284,6 +284,12 @@ impl<K: Kv> Node<K> {
         json!({ "id": id, "error": null })
     }
 
+    /// Caps on in-memory dedupe/buffer maps so long-running nodes under continuous gossip stay bounded.
+    const MAX_INGESTED_IDS: usize = 20_000;
+    const MAX_APPLIED_REPORTS: usize = 50_000;
+    const MAX_PENDING_TXS: usize = 2_000;
+    const MAX_PENDING_PER_TX: usize = 64;
+
     /// Apply a peer's validation report once per (tx, validator).
     fn apply_report(
         &mut self,
@@ -295,6 +301,9 @@ impl<K: Kv> Node<K> {
         let key = format!("{raw}:{validator}");
         if !self.applied.insert(key.clone()) {
             return None;
+        }
+        while self.applied.len() > Self::MAX_APPLIED_REPORTS {
+            self.applied.shift_remove_index(0);
         }
         let tid = to_string(task_id);
         let ts = (!ts.is_null()).then_some(ts);
@@ -334,6 +343,9 @@ impl<K: Kv> Node<K> {
             .unwrap_or_default();
         if !self.ingested.insert(format!("{leader}:{tag}")) {
             return;
+        }
+        while self.ingested.len() > Self::MAX_INGESTED_IDS {
+            self.ingested.shift_remove_index(0);
         }
         let leaders = m.get("leaders").filter(|l| !l.is_null());
         let id = match self.wf.ingest_remote_transaction(&leader, tx, leaders) {
@@ -408,11 +420,19 @@ impl<K: Kv> Node<K> {
             self.take_events(true);
             self.run(sealer);
         } else {
-            self.pending.entry(raw).or_default().push(Pending {
-                task_id,
-                timestamp: ts,
-                validator_id: validator,
-            });
+            if !self.pending.contains_key(&raw) {
+                while self.pending.len() >= Self::MAX_PENDING_TXS {
+                    self.pending.shift_remove_index(0);
+                }
+            }
+            let list = self.pending.entry(raw).or_default();
+            if list.len() < Self::MAX_PENDING_PER_TX {
+                list.push(Pending {
+                    task_id,
+                    timestamp: ts,
+                    validator_id: validator,
+                });
+            }
         }
     }
 
