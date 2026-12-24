@@ -18,12 +18,13 @@ fn main() {
         .and_then(|i| args.get(i + 1))
         .and_then(|p| p.parse::<i32>().ok())
         .filter(|p| *p > 0);
+    let cli_lite = args.iter().any(|a| a == "--lite");
     let fail = |e: String| -> ! {
         eprintln!("xmbl-node: {e}");
         std::process::exit(1)
     };
     match cmd.as_str() {
-        "start" => daemon::cmd_start(&cfg, ppid).unwrap_or_else(|e| fail(e)),
+        "start" => daemon::cmd_start_with_mode(&cfg, ppid, cli_lite).unwrap_or_else(|e| fail(e)),
         "stop" => println!("{}", daemon::cmd_stop(&cfg).unwrap_or_else(|e| fail(e))),
         "status" => {
             let s = daemon::cmd_status(&cfg).unwrap_or_else(|e| fail(e));
@@ -50,7 +51,8 @@ fn main() {
             println!("{r}");
         }
         _ => fail(
-            "usage: xmbl-node <start|stop|status|call> [--config <path>] [--ppid <pid>]".into(),
+            "usage: xmbl-node <start|stop|status|call> [--config <path>] [--ppid <pid>] [--lite]"
+                .into(),
         ),
     }
 }

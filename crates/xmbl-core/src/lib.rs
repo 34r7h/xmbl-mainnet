@@ -35,6 +35,8 @@ pub mod cube_sync_ops;
 pub mod daemon;
 #[cfg(all(feature = "net", unix))]
 pub mod ledger_ops;
+#[cfg(all(feature = "net", unix))]
+pub mod lite_state;
 pub mod modules;
 pub mod node_config;
 #[cfg(all(feature = "net", unix))]

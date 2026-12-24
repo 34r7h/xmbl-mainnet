@@ -239,6 +239,9 @@ pub struct Stores {
     pub evicted: Arc<RwLock<HashSet<String>>>,
     /// `(at ms, block rows, cube rows)`: the persisted counts `chain` reports, rescanned when stale.
     counts: Option<(u64, u64, u64)>,
+    /// Monotonic head sequence incremented whenever `xvsm.get_state_root()` changes.
+    head_seq: u64,
+    last_root: String,
 }
 
 impl Stores {
@@ -285,12 +288,16 @@ impl Stores {
             "replay": replay,
             "cursor": cursor,
         });
+        let mut xvsm = xvsm;
+        let initial_root = xvsm.get_state_root();
         Ok((
             Stores {
                 xvsm,
                 ledger,
                 evicted: Arc::new(RwLock::new(evicted)),
                 counts: None,
+                head_seq: if report.state_rows > 0 { 1 } else { 0 },
+                last_root: initial_root,
             },
             boot,
         ))
@@ -351,9 +358,23 @@ impl Stores {
         (self.ledger.blocks_len() + self.ledger.pool_len()) as u64
     }
 
+    /// Flush both stores to disk.
     fn flush(&mut self) {
         let _ = self.xvsm.flush();
         let _ = self.ledger.kv.0.borrow_mut().flush();
+    }
+
+    fn head_commitment(&mut self, peer_id: &str) -> crate::lite_state::HeadCommitment {
+        let state_root = self.xvsm.get_state_root();
+        let (blocks, cubes) = self.counts();
+        crate::lite_state::HeadCommitment {
+            state_root,
+            height: blocks.unwrap_or(0),
+            cubes: cubes.unwrap_or(0),
+            seq: self.head_seq,
+            ts: now_ms(),
+            peer_id: peer_id.to_string(),
+        }
     }
 }
 
@@ -527,6 +548,8 @@ struct WriteState {
     faces_sealed: u64,
 }
 
+type HeadPublisher = Box<dyn Fn(crate::lite_state::HeadCommitment) + Send>;
+
 /// The ledger thread, its write lock and the readings `chain` hands out.
 pub struct LedgerOps {
     jobs: mpsc::Sender<Job>,
@@ -540,6 +563,8 @@ pub struct LedgerOps {
     mempool: Mutex<Option<Value>>,
     /// The XZK face commitments (`XZK_COMMIT=1`, see [`crate::zk_commit`]); `None` when off.
     zk: Option<crate::zk_commit::Records>,
+    /// Optional `(peer_id, callback)` invoked whenever `xvsm`'s Verkle state root changes.
+    head_pub: Arc<Mutex<Option<(String, HeadPublisher)>>>,
 }
 
 impl LedgerOps {
@@ -554,6 +579,8 @@ impl LedgerOps {
         } else {
             (None, None)
         };
+        let head_pub: Arc<Mutex<Option<(String, HeadPublisher)>>> = Arc::new(Mutex::new(None));
+        let head_pub_in = head_pub.clone();
         std::thread::Builder::new()
             .name("xmbl-ledger".into())
             .spawn(move || {
@@ -578,6 +605,16 @@ impl LedgerOps {
                             let _ = tx.send(f);
                         }
                     }
+                    let root = stores.xvsm.get_state_root();
+                    if root != stores.last_root {
+                        stores.last_root = root;
+                        stores.head_seq = stores.head_seq.saturating_add(1);
+                        let mut g = head_pub_in.lock().unwrap_or_else(|p| p.into_inner());
+                        if let Some((pid, cb)) = g.as_mut() {
+                            let head = stores.head_commitment(pid);
+                            cb(head);
+                        }
+                    }
                 }
                 stores.flush();
             })
@@ -593,6 +630,7 @@ impl LedgerOps {
             boot,
             mempool: Mutex::new(None),
             zk,
+            head_pub,
         };
         // the first settled reading, so a write that lands before any `chain` read still answers signed
         let first = ops.chain();
@@ -811,6 +849,56 @@ impl LedgerOps {
             let r = ledger.seal_agreed_cube(&roots, &mut hook);
             s.counts = None;
             r
+        })?
+    }
+
+    /// Register a publisher invoked whenever the Verkle state root changes.
+    pub fn set_head_publisher(
+        &self,
+        peer_id: String,
+        cb: impl Fn(crate::lite_state::HeadCommitment) + Send + 'static,
+    ) {
+        *self.head_pub.lock().unwrap_or_else(|p| p.into_inner()) = Some((peer_id, Box::new(cb)));
+    }
+
+    /// Current sealed head commitment from the state machine and ledger.
+    pub fn head_commitment(
+        &self,
+        peer_id: &str,
+    ) -> Result<crate::lite_state::HeadCommitment, String> {
+        let pid = peer_id.to_string();
+        self.run(move |s| s.head_commitment(&pid))
+    }
+
+    /// Read one key from the Verkle state tree together with its Verkle inclusion proof and current head.
+    pub fn state_with_proof(&self, key: &str, peer_id: &str) -> Result<Value, String> {
+        let k = key.to_string();
+        let pid = peer_id.to_string();
+        self.run(move |s| -> Result<Value, String> {
+            let head = s.head_commitment(&pid);
+            let root = head.state_root.clone();
+            match s.xvsm.tree_get(&k).cloned() {
+                Some(val) => {
+                    let proof = s.xvsm.generate_proof(&k)?;
+                    let proof_val = serde_json::to_value(proof).map_err(|e| e.to_string())?;
+                    Ok(json!({
+                        "ok": true,
+                        "found": true,
+                        "key": k,
+                        "value": val,
+                        "state_root": root,
+                        "proof": proof_val,
+                        "head": head,
+                    }))
+                }
+                None => Ok(json!({
+                    "ok": true,
+                    "found": false,
+                    "key": k,
+                    "state_root": root,
+                    "head": head,
+                })),
+            }
         })?
     }
 

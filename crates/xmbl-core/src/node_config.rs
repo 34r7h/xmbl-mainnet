@@ -86,6 +86,7 @@ pub const NODE_CONFIG_SCHEMA: &[Field] = &[
         fields: &[],
     },
     leaf("data_dir", FieldType::String, || json!("./xmbl-data")),
+    leaf("mode", FieldType::String, || json!("full")),
     leaf("listen_addrs", FieldType::StringArray, || {
         json!(["/ip4/0.0.0.0/tcp/0"])
     }),
@@ -167,7 +168,51 @@ pub fn normalize_config(partial: &Value) -> Value {
         }
         out.insert(key.into(), Value::Object(merged));
     }
+    if out.get("mode").and_then(Value::as_str) == Some("lite") {
+        if let Some(Value::Object(roles)) = out.get_mut("roles") {
+            roles.insert("relay".into(), json!(true));
+        }
+    }
     Value::Object(out)
+}
+
+/// Apply `XMBL_NODE_MODE` and CLI `--lite` overrides onto a normalized config, enforce that lite always implies
+/// `roles.relay = true`, and re-validate so `lite` combined with `storage`/`validate`/`lead` is always rejected.
+pub fn apply_mode_override(
+    cfg: &mut Value,
+    env_mode: Option<&str>,
+    cli_lite: bool,
+) -> Result<(), String> {
+    let mode = if cli_lite {
+        Some("lite".to_string())
+    } else if let Some(raw) = env_mode.map(str::trim).filter(|s| !s.is_empty()) {
+        if raw != "full" && raw != "lite" {
+            return Err(format!(
+                "XMBL_NODE_MODE must be \"full\" or \"lite\" (got \"{raw}\")"
+            ));
+        }
+        Some(raw.to_string())
+    } else {
+        None
+    };
+    if let Some(m) = mode {
+        cfg["mode"] = json!(m);
+    }
+    if cfg["mode"].as_str() == Some("lite") {
+        if let Some(roles) = cfg.get_mut("roles").and_then(Value::as_object_mut) {
+            roles.insert("relay".into(), json!(true));
+        }
+    }
+    let errs = validate_config(cfg);
+    if !errs.is_empty() {
+        return Err(format!("invalid xmbl-node config: {}", errs.join("; ")));
+    }
+    Ok(())
+}
+
+/// True when `cfg` is configured to run in lite mode.
+pub fn is_lite(cfg: &Value) -> bool {
+    cfg.get("mode").and_then(Value::as_str) == Some("lite")
 }
 
 /// Validate a config object; returns every error, worded as the JS validator words it.
@@ -201,6 +246,9 @@ pub fn validate_config(config: &Value) -> Vec<String> {
                 spec.name
             ));
         }
+        if spec.name == "mode" && value.as_str().is_some_and(|s| s != "full" && s != "lite") {
+            errors.push("field mode must be \"full\" or \"lite\"".into());
+        }
         if spec.ty == FieldType::Object {
             let sub = value.as_object().expect("checked");
             for k in sub.keys() {
@@ -219,6 +267,15 @@ pub fn validate_config(config: &Value) -> Vec<String> {
                     ));
                 } else if f.ty == FieldType::Number && v.as_f64().is_some_and(|n| n < 0.0) {
                     errors.push(format!("field {}.{} must be >= 0", spec.name, f.name));
+                }
+            }
+        }
+    }
+    if obj.get("mode").and_then(Value::as_str) == Some("lite") {
+        if let Some(roles) = obj.get("roles").and_then(Value::as_object) {
+            for r in ["storage", "validate", "lead"] {
+                if roles.get(r) == Some(&json!(true)) {
+                    errors.push(format!("mode \"lite\" cannot be combined with roles.{r}"));
                 }
             }
         }

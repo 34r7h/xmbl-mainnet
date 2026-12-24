@@ -555,6 +555,12 @@ const put = (crate, name, obj) => {
     { ...good, compute_slots: { slot_mb: 1 } }, { ...good, compute_slots: 'big' },
     { ...good, failure_domain: 'rack-b', roles: { storage: true, compute: true }, resource_caps: { disk_mb: 4096 },
       compute_slots: { slot_mem_mb: 1024, slot_cpus: 1, reserve_mem_mb: 512, max_slots: 6, max_ttl_ms: 120000 } },
+    { ...good, mode: 'lite' },
+    { ...good, mode: 'full' },
+    { ...good, mode: 'other' },
+    { ...good, mode: 'lite', roles: { storage: true } },
+    { ...good, mode: 'lite', roles: { validate: true } },
+    { ...good, mode: 'lite', roles: { lead: true } },
   ];
   const cases = inputs.map((c) => ({ input: c, result: validateConfig(c), normalized: c && typeof c === 'object' && !Array.isArray(c) ? normalizeConfig(c) : null }));
   // toCoreConfig over every config that validates, as JSON carries it (Infinity -> null, undefined dropped)

@@ -31,6 +31,10 @@ export const NODE_CONFIG_SCHEMA = {
   // under here). Created by the daemon if absent.
   data_dir: { type: 'string', default: './xmbl-data' },
 
+  // Node operating mode: "full" (default) or "lite" (broadcasting/relay peer holding
+  // only the sealed head commitment plus verified watched state; never stores cubes).
+  mode: { type: 'string', default: 'full' },
+
   // libp2p multiaddrs this node listens on. Default binds all interfaces on an
   // OS-assigned TCP port.
   listen_addrs: { type: 'string[]', default: ['/ip4/0.0.0.0/tcp/0'] },
@@ -190,6 +194,10 @@ export function validateConfig(config) {
       errors.push(`field ${key} is required and must not be empty`);
     }
 
+    if (key === 'mode' && value !== 'full' && value !== 'lite') {
+      errors.push('field mode must be "full" or "lite"');
+    }
+
     if (spec.type === 'object') {
       for (const sub of Object.keys(value)) {
         if (!(sub in spec.fields)) errors.push(`unknown field: ${key}.${sub}`);
@@ -201,6 +209,14 @@ export function validateConfig(config) {
         } else if (fspec.type === 'number' && value[fk] < 0) {
           errors.push(`field ${key}.${fk} must be >= 0`);
         }
+      }
+    }
+  }
+
+  if (config.mode === 'lite' && isPlainObject(config.roles)) {
+    for (const r of ['storage', 'validate', 'lead']) {
+      if (config.roles[r] === true) {
+        errors.push(`mode "lite" cannot be combined with roles.${r}`);
       }
     }
   }
@@ -219,6 +235,9 @@ export function normalizeConfig(partial = {}) {
   const out = { ...base, ...partial };
   for (const key of ['roles', 'resource_caps', 'compute_slots']) {
     out[key] = { ...base[key], ...(isPlainObject(partial[key]) ? partial[key] : {}) };
+  }
+  if (out.mode === 'lite') {
+    out.roles.relay = true;
   }
   return out;
 }

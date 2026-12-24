@@ -56,7 +56,8 @@ use crate::consensus_ops::{self, Consensus};
 use crate::contract_ops::{self, Contracts};
 use crate::cube_sync_ops::{CubeSync, SyncConfig};
 use crate::ledger_ops::{self, LedgerOps, Signer};
-use crate::node_config::{normalize_config, validate_config};
+use crate::lite_state::{self, LiteState};
+use crate::node_config::{apply_mode_override, is_lite, normalize_config, validate_config};
 use crate::repair::{Repairer, DEFAULT_AFTER_MS, DEFAULT_INTERVAL_MS};
 use serde_json::{json, Map, Value};
 use std::io::{BufRead, BufReader, Write};
@@ -130,6 +131,20 @@ pub fn bootstrap_peers(cfg: &Value, env: Option<&str>) -> Vec<String> {
             .collect(),
         None => PUBLISHED_SEEDS.iter().map(|s| s.to_string()).collect(),
     }
+}
+
+/// `loadConfig`: read, normalize, validate (applying optional `XMBL_NODE_MODE` / `--lite` overrides).
+pub fn load_config_with_mode(
+    path: &Path,
+    env_mode: Option<&str>,
+    cli_lite: bool,
+) -> Result<Value, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let raw: Value = serde_json::from_str(&raw).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut cfg = normalize_config(&raw);
+    apply_mode_override(&mut cfg, env_mode, cli_lite)
+        .map_err(|e| format!("invalid xmbl-node config at {}: {e}", path.display()))?;
+    Ok(cfg)
 }
 
 /// `loadConfig`: read, normalize, validate. The error is the JS one.
@@ -261,13 +276,14 @@ pub struct Daemon {
     pub cfg: Value,
     pub dir: PathBuf,
     pub node: NetNode,
-    pub store: Arc<Mutex<ShardStore>>,
+    /// `None` in lite mode (no shard store).
+    pub store: Option<Arc<Mutex<ShardStore>>>,
     pub slots: Option<Arc<Mutex<ComputeSlots<LiveHost>>>>,
     pub shards: ShardClient,
     /// Every peer's presence, by xmbl address.
     pub registry: Arc<Mutex<PeerRegistry>>,
-    /// The placement records this node repairs (see [`crate::repair`]).
-    pub repairer: Arc<Repairer>,
+    /// The placement records this node repairs (see [`crate::repair`]); `None` in lite mode.
+    pub repairer: Option<Arc<Repairer>>,
     /// This node's presence, from the keystore record at `identity_path`; `None` when there is none to read.
     pub presence: Option<Presence>,
     /// When another node last announced this node's own address, and its peer id: while that is inside the
@@ -280,18 +296,21 @@ pub struct Daemon {
     started_at: String,
     /// The `--ppid` launcher watch: the pid watched (0 when none was armed) and whether `detach` cancelled it.
     ppid_watch: Arc<Mutex<(i32, bool)>>,
-    /// The cubic ledger and state machine stores, and the ledger ops over them (see [`crate::ledger_ops`]).
-    pub ledger: Arc<LedgerOps>,
-    /// The transaction pipeline (see [`crate::consensus_ops`]); `None` without a keystore record.
+    /// The cubic ledger and state machine stores, and the ledger ops over them (see [`crate::ledger_ops`]);
+    /// `None` in lite mode.
+    pub ledger: Option<Arc<LedgerOps>>,
+    /// Lite node head + bounded verified state cache (see [`crate::lite_state`]); `Some` only in lite mode.
+    pub lite: Option<Arc<LiteState>>,
+    /// The transaction pipeline (see [`crate::consensus_ops`]); `None` without a keystore record or in lite mode.
     pub consensus: Option<Arc<Consensus>>,
     /// The contracts role (see [`crate::contract_ops`]), when `roles.contracts` is on.
     pub contracts: Option<Arc<Contracts>>,
     /// The compute role's job runner (see [`crate::compute_ops`]), when `roles.compute` is on.
     pub compute: Option<Arc<ComputeJobs>>,
     /// Cube sync with peers (see [`crate::cube_sync_ops`]): how this node gets the cubes it missed. Set once the
-    /// network is up; `None` until then and when `XCS_SYNC=0`.
+    /// network is up; `None` until then, when `XCS_SYNC=0`, and always `None` in lite mode.
     pub cube_sync: Option<Arc<CubeSync>>,
-    /// Whether this node runs the circuit-relay server (forced, `roles.relay`, or self-elected; JS `xn.relayServer`).
+    /// Whether this node runs the circuit-relay server (forced, `roles.relay`, `mode=lite`, or self-elected).
     pub relay_server: bool,
 }
 
@@ -528,7 +547,17 @@ pub fn split_listen(addrs: &[String]) -> (Vec<Multiaddr>, Vec<String>) {
 
 impl Daemon {
     /// Boot from a normalized config. Refuses roles it does not run.
-    pub fn boot(cfg: Value) -> Result<Daemon, String> {
+    pub fn boot(mut cfg: Value) -> Result<Daemon, String> {
+        let lite_mode = is_lite(&cfg);
+        if lite_mode {
+            if let Some(roles) = cfg.get_mut("roles").and_then(Value::as_object_mut) {
+                roles.insert("relay".into(), json!(true));
+            }
+        }
+        let cfg_errs = validate_config(&cfg);
+        if !cfg_errs.is_empty() {
+            return Err(format!("invalid xmbl-node config: {}", cfg_errs.join("; ")));
+        }
         let roles = &cfg["roles"];
         if roles["contracts"] == json!(true) && roles["compute"] != json!(true) {
             return Err("roles.contracts requires roles.compute — the ComputeRuntime is the sandbox contracts execute in".into());
@@ -577,12 +606,16 @@ impl Daemon {
         let announce = strs(&cfg["announce_addrs"]).unwrap_or_default();
         let listed = strs(&cfg["listen_addrs"]).unwrap_or_default();
         let env = std::env::var("XMBL_RELAY_SERVER").ok();
-        let relay = relay_server(
-            env.as_deref(),
-            roles["relay"] == json!(true),
-            &announce,
-            &listed,
-        );
+        let relay = if lite_mode {
+            Some("mode=lite".into())
+        } else {
+            relay_server(
+                env.as_deref(),
+                roles["relay"] == json!(true),
+                &announce,
+                &listed,
+            )
+        };
         if let Some(why) = &relay {
             eprintln!("xmbl-node: circuit-relay SERVER enabled ({why})");
         }
@@ -596,63 +629,84 @@ impl Daemon {
         )?;
 
         let caps = &cfg["resource_caps"];
-        let store = ShardStore::open(StoreOptions {
-            capacity: (f(&caps["disk_mb"], 1024.0) * 1024.0 * 1024.0) as u64,
-            accept_peer_puts: roles["storage"] == json!(true),
-            writers: strs(&cfg["storage_writers"]),
-            failure_domain: cfg["failure_domain"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(String::from),
-            dir: Some(dir.join("xsc-shards")),
-        });
-        let mut store = store;
-        store.set_writer_authorities(strs(&cfg["storage_writer_authorities"]).unwrap_or_default());
-        if !store.durable() {
-            return Err(format!(
-                "shard store at {} did not open: {}",
-                dir.join("xsc-shards").display(),
-                store.init_error().unwrap_or("unknown error")
-            ));
-        }
-        let store = Arc::new(Mutex::new(store));
-        serve_shards(&node, store.clone())?;
-
-        let cs = &cfg["compute_slots"];
-        let slots = if roles["compute"] == json!(true) && f(&cs["slot_mem_mb"], 0.0) > 0.0 {
-            let max = f(&cs["max_slots"], 0.0);
-            let sc = SlotConfig {
-                slot_mem_mb: f(&cs["slot_mem_mb"], 0.0),
-                slot_cpus: f(&cs["slot_cpus"], 1.0),
-                reserve_mem_mb: f(&cs["reserve_mem_mb"], 1024.0),
-                reserve_cpus: f(&cs["reserve_cpus"], 0.0),
-                max_slots: (max > 0.0).then_some(max),
-                lessees: strs(&cfg["compute_lessees"]),
-                max_ttl_ms: f(&cs["max_ttl_ms"], 600000.0),
+        let (store, slots) = if lite_mode {
+            // Lite nodes hold no shard/cube store and advertise no storage or compute capacity;
+            // inbound shard/cube store requests on /xmbl/shard/1.0.0 are refused explicitly.
+            lite_state::serve_lite_refuse_shards(&node)?;
+            (None, None)
+        } else {
+            let mut store = ShardStore::open(StoreOptions {
+                capacity: (f(&caps["disk_mb"], 1024.0) * 1024.0 * 1024.0) as u64,
+                accept_peer_puts: roles["storage"] == json!(true),
+                writers: strs(&cfg["storage_writers"]),
                 failure_domain: cfg["failure_domain"]
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .map(String::from),
-                ..SlotConfig::default()
+                dir: Some(dir.join("xsc-shards")),
+            });
+            store.set_writer_authorities(
+                strs(&cfg["storage_writer_authorities"]).unwrap_or_default(),
+            );
+            if !store.durable() {
+                return Err(format!(
+                    "shard store at {} did not open: {}",
+                    dir.join("xsc-shards").display(),
+                    store.init_error().unwrap_or("unknown error")
+                ));
+            }
+            let store = Arc::new(Mutex::new(store));
+            serve_shards(&node, store.clone())?;
+
+            let cs = &cfg["compute_slots"];
+            let slots = if roles["compute"] == json!(true) && f(&cs["slot_mem_mb"], 0.0) > 0.0 {
+                let max = f(&cs["max_slots"], 0.0);
+                let sc = SlotConfig {
+                    slot_mem_mb: f(&cs["slot_mem_mb"], 0.0),
+                    slot_cpus: f(&cs["slot_cpus"], 1.0),
+                    reserve_mem_mb: f(&cs["reserve_mem_mb"], 1024.0),
+                    reserve_cpus: f(&cs["reserve_cpus"], 0.0),
+                    max_slots: (max > 0.0).then_some(max),
+                    lessees: strs(&cfg["compute_lessees"]),
+                    max_ttl_ms: f(&cs["max_ttl_ms"], 600000.0),
+                    failure_domain: cfg["failure_domain"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(String::from),
+                    ..SlotConfig::default()
+                };
+                let s = ComputeSlots::new(sc, LiveHost::default().with_disk(&dir), now_ms())
+                    .map_err(|e| e.message)?;
+                let s = Arc::new(Mutex::new(s));
+                serve_compute(&node, s.clone())?;
+                Some(s)
+            } else {
+                None
             };
-            let s = ComputeSlots::new(sc, LiveHost::default().with_disk(&dir), now_ms())
-                .map_err(|e| e.message)?;
-            let s = Arc::new(Mutex::new(s));
-            serve_compute(&node, s.clone())?;
-            Some(s)
-        } else {
-            None
+            (Some(store), slots)
         };
 
         let disk_mb = f(&caps["disk_mb"], 1024.0).max(0.0) as u64;
         let total_slots = slots.as_ref().map_or(0, |s| {
             s.lock().unwrap_or_else(|p| p.into_inner()).total_slots()
         });
+        let presence_roles = if lite_mode {
+            let mut m = Map::new();
+            m.insert("validate".into(), json!(false));
+            m.insert("storage".into(), json!(false));
+            m.insert("compute".into(), json!(false));
+            m.insert("relay".into(), json!(true));
+            m.insert("lead".into(), json!(false));
+            m.insert("contracts".into(), json!(false));
+            m
+        } else {
+            cfg["roles"].as_object().cloned().unwrap_or_default()
+        };
         let presence = match read_public_record(&identity) {
             Ok((address, public_key)) => Some(Presence {
                 address,
                 public_key: Some(public_key),
-                roles: cfg["roles"].as_object().cloned().unwrap_or_default(),
+                roles: presence_roles,
                 caps: CAPS.iter().map(|c| c.to_string()).collect(),
                 version: None,
                 seen: None,
@@ -662,10 +716,15 @@ impl Daemon {
                     .as_str()
                     .filter(|s| presence_domain(&json!(s)).is_some())
                     .map(String::from),
-                resource_caps: Some(ResourceCaps {
-                    disk_mb: Some(disk_mb),
-                    slots: Some(total_slots),
-                }),
+                // Lite nodes never advertise storage or compute capacity in presence.
+                resource_caps: if lite_mode {
+                    None
+                } else {
+                    Some(ResourceCaps {
+                        disk_mb: Some(disk_mb),
+                        slots: Some(total_slots),
+                    })
+                },
                 implementation: Some("rust".into()),
                 implementation_version: Some(VERSION.into()),
             }),
@@ -690,6 +749,45 @@ impl Daemon {
                 signing["reason"].as_str().unwrap_or("")
             );
         }
+        let registry = Arc::new(Mutex::new(PeerRegistry::new(
+            presence.as_ref().map(|p| p.address.clone()),
+        )));
+
+        if lite_mode {
+            let cap_bytes = lite_state::state_cap_bytes(&cfg);
+            let lite = LiteState::open(&dir, cap_bytes, node.clone(), registry.clone());
+            lite_state::serve_lite_state(&node, lite.clone())?;
+            lite.start_head_follower()?;
+            let d = Daemon {
+                repairer: None,
+                shards: ShardClient::new(node.clone()),
+                cfg,
+                dir,
+                node,
+                store: None,
+                slots: None,
+                registry,
+                presence,
+                address_conflict: Arc::new(Mutex::new(None)),
+                signing,
+                secret_key,
+                started_at: iso_now(),
+                ppid_watch: Arc::new(Mutex::new((0, false))),
+                ledger: None,
+                lite: Some(lite),
+                consensus: None,
+                contracts: None,
+                compute: None,
+                cube_sync: None,
+                relay_server: relay.is_some(),
+            };
+            d.gossip()?;
+            // Cube sync stays off for lite nodes regardless of XCS_SYNC.
+            d.bootstrap();
+            eprintln!("xmbl-node: lite mode active (relay=on, cube_sync=off, state_cap={cap_bytes} bytes)");
+            return Ok(d);
+        }
+
         let ledger = Arc::new(LedgerOps::open(
             &dir,
             Signer {
@@ -698,9 +796,14 @@ impl Daemon {
                 secret_key: secret_key.clone(),
             },
         )?);
-        let registry = Arc::new(Mutex::new(PeerRegistry::new(
-            presence.as_ref().map(|p| p.address.clone()),
-        )));
+        let _ = futures::executor::block_on(node.subscribe(lite_state::HEAD_TOPIC));
+        {
+            let n_pub = node.clone();
+            ledger.set_head_publisher(node.peer_id().to_string(), move |head| {
+                lite_state::publish_head(&n_pub, &head);
+            });
+        }
+        lite_state::serve_full_state(&node, ledger.clone(), node.peer_id().to_string())?;
         let (validates, leads) = (
             roles["validate"] == json!(true),
             roles["lead"] == json!(true),
@@ -748,12 +851,12 @@ impl Daemon {
         let repairer = Repairer::new(
             &dir.join("placements"),
             node.clone(),
-            store.clone(),
+            store.clone().expect("full mode shard store"),
             registry.clone(),
             interval,
         )?;
         let mut d = Daemon {
-            repairer,
+            repairer: Some(repairer),
             shards: ShardClient::new(node.clone()),
             cfg,
             dir,
@@ -767,7 +870,8 @@ impl Daemon {
             secret_key,
             started_at: iso_now(),
             ppid_watch: Arc::new(Mutex::new((0, false))),
-            ledger,
+            ledger: Some(ledger),
+            lite: None,
             consensus,
             contracts,
             compute,
@@ -778,13 +882,18 @@ impl Daemon {
         d.start_cube_sync()?;
         d.serve_compute_jobs()?;
         d.bootstrap();
-        d.repairer.start()?;
+        if let Some(r) = &d.repairer {
+            r.start()?;
+        }
         Ok(d)
     }
 
     /// Follow the chain from peers: advertise this node's cube set and fetch, verify and adopt the cubes it lacks
     /// (JS: `CubeSyncManager`, with `nodeId` this node's xmbl address, `'node'` without one).
     fn start_cube_sync(&mut self) -> Result<(), String> {
+        let Some(ledger) = &self.ledger else {
+            return Ok(());
+        };
         let id = self
             .presence
             .as_ref()
@@ -793,7 +902,7 @@ impl Daemon {
             .unwrap_or_else(|| "node".into());
         let sync = CubeSync::new(
             self.node.clone(),
-            self.ledger.clone(),
+            ledger.clone(),
             id,
             SyncConfig::from_env(),
         );
@@ -962,7 +1071,14 @@ impl Daemon {
     fn list_cube_keys(&self) -> Value {
         use sha2::{Digest, Sha256};
         use xmbl_cubic_ledger::tx_validator::js_string;
-        let cubes = match self.ledger.cube_keys() {
+        let Some(ledger) = &self.ledger else {
+            let digest: String = Sha256::digest(b"")
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            return json!({ "ok": true, "count": 0, "cubes": [], "set_digest": digest });
+        };
+        let cubes = match ledger.cube_keys() {
             Ok(c) => c,
             Err(e) => return json!({ "ok": false, "error": format!("cube scan failed: {e}") }),
         };
@@ -987,22 +1103,31 @@ impl Daemon {
         let roles = &self.cfg["roles"];
         let on = |r: &str| roles[r] == json!(true);
         let shards = if on("storage") {
-            self.store
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .shards_stored
+            self.store.as_ref().map_or(0, |st| {
+                st.lock().unwrap_or_else(|p| p.into_inner()).shards_stored
+            })
         } else {
             0
         };
         let units = [
-            ("validate", self.ledger.validations_completed(), 1u64),
+            (
+                "validate",
+                self.ledger
+                    .as_ref()
+                    .map_or(0, |l| l.validations_completed()),
+                1u64,
+            ),
             ("storage", shards, 1),
             (
                 "compute",
                 self.compute.as_ref().map_or(0, |c| c.jobs_run()),
                 1,
             ),
-            ("lead", self.ledger.faces_sealed(), 5),
+            (
+                "lead",
+                self.ledger.as_ref().map_or(0, |l| l.faces_sealed()),
+                5,
+            ),
         ];
         let mut by_role = Map::new();
         let mut total = 0u64;
@@ -1021,15 +1146,15 @@ impl Daemon {
         let live = |name: &str| -> bool {
             match name {
                 "identity" => self.presence.is_some(),
-                "networking" | "cubic-ledger" | "state-machine" => true,
+                "networking" => true,
+                "cubic-ledger" | "state-machine" => self.ledger.is_some(),
                 "consensus" => self.consensus.is_some(),
-                "storage" => {
-                    self.store
-                        .lock()
+                "storage" => self.store.as_ref().is_some_and(|st| {
+                    st.lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .index
                         .accept_peer_puts
-                }
+                }),
                 "compute" => self.compute.is_some(),
                 "contracts" => self.contracts.is_some(),
                 "validate" | "lead" => {
@@ -1328,6 +1453,10 @@ impl Daemon {
             json!(self.presence.as_ref().map(|p| p.address.clone())),
         );
         m.insert("roles".into(), self.cfg["roles"].clone());
+        m.insert(
+            "mode".into(),
+            json!(if self.lite.is_some() { "lite" } else { "full" }),
+        );
         m.insert("signing".into(), self.signing.clone());
         m.insert("listen_addrs".into(), self.cfg["listen_addrs"].clone());
         m.insert("metrics_url".into(), Value::Null);
@@ -1375,7 +1504,47 @@ impl Daemon {
                     None => json!([]),
                 };
                 m.insert("validations".into(), v);
+                if let Some(lite) = &self.lite {
+                    m.insert("lite_state".into(), lite.summary());
+                }
                 ok(m)
+            }
+            "get_state" => {
+                let Some(key) = req["key"].as_str().filter(|k| !k.is_empty()) else {
+                    return json!({ "ok": false, "error": "get_state requires a non-empty key" });
+                };
+                if let Some(lite) = &self.lite {
+                    lite.get_state(key)
+                } else if let Some(ledger) = &self.ledger {
+                    ledger
+                        .state_with_proof(key, &self.node.peer_id().to_string())
+                        .unwrap_or_else(|e| json!({ "ok": false, "error": e }))
+                } else {
+                    json!({ "ok": false, "error": "state store unavailable" })
+                }
+            }
+            "lite_state" => match &self.lite {
+                Some(lite) => lite.summary(),
+                None => json!({ "ok": false, "error": "node is not running in lite mode" }),
+            },
+            "head" => {
+                if let Some(lite) = &self.lite {
+                    json!({ "ok": true, "mode": "lite", "head": lite.head() })
+                } else if let Some(ledger) = &self.ledger {
+                    match ledger.head_commitment(&self.node.peer_id().to_string()) {
+                        Ok(h) => json!({ "ok": true, "mode": "full", "head": h }),
+                        Err(e) => json!({ "ok": false, "error": e }),
+                    }
+                } else {
+                    json!({ "ok": false, "error": "state store unavailable" })
+                }
+            }
+            "store_cube" | "adopt_cube" => {
+                if self.lite.is_some() {
+                    json!({ "ok": false, "error": "lite node refuses cube store and sync requests" })
+                } else {
+                    json!({ "ok": false, "error": "unknown op" })
+                }
             }
             "release" => json!({
                 "ok": true,
@@ -1388,15 +1557,56 @@ impl Daemon {
             "roles" => json!({ "ok": true, "roles": self.cfg["roles"] }),
             "detach" => self.detach(),
             op if ledger_ops::OPS.contains(&op) => {
-                let mut r = self.ledger.handle(req);
-                // the JS `chain` reports the gossip sender's counts under perf.gossip (null with no consensus)
-                if op == "chain" && r["perf"].is_object() {
-                    r["perf"]["gossip"] = self
-                        .consensus
-                        .as_ref()
-                        .map_or(Value::Null, |c| c.gossip_stats());
+                if let Some(lite) = &self.lite {
+                    match op {
+                        "chain" => {
+                            let head = lite.head();
+                            let root = head.as_ref().map(|h| h.state_root.clone());
+                            json!({
+                                "ok": true,
+                                "mode": "lite",
+                                "state_root": root,
+                                "head": head,
+                                "cube_curve": {
+                                    "blocks_in_memory": 0,
+                                    "cubes_in_memory": 0,
+                                    "faces_in_memory": 0,
+                                    "pooled_blocks": 0,
+                                    "blocks_persisted": 0,
+                                    "cubes_persisted": 0,
+                                    "faces_sealed_since_boot": 0,
+                                    "validations_completed": 0,
+                                },
+                                "versions": ledger_ops::running_versions(),
+                                "build": ledger_ops::build_digest(),
+                                "implementation": "rust",
+                            })
+                        }
+                        "state_tree" => match req["key"].as_str().filter(|k| !k.is_empty()) {
+                            Some(k) => lite.get_state(k),
+                            None => json!({
+                                "ok": false,
+                                "error": "lite node holds only watched state entries; pass key or use get_state",
+                            }),
+                        },
+                        _ => json!({
+                            "ok": false,
+                            "error": "lite node does not store cubes or full ledger history",
+                        }),
+                    }
+                } else if let Some(ledger) = &self.ledger {
+                    let mut r = ledger.handle(req);
+                    // the JS `chain` reports the gossip sender's counts under perf.gossip (null with no consensus)
+                    if op == "chain" && r["perf"].is_object() {
+                        r["perf"]["gossip"] = self
+                            .consensus
+                            .as_ref()
+                            .map_or(Value::Null, |c| c.gossip_stats());
+                    }
+                    r
+                } else {
+                    json!({ "ok": false, "error": "ledger unavailable" })
                 }
-                r
             }
             op if consensus_ops::OPS.contains(&op) => match &self.consensus {
                 Some(c) => c.handle(req),
@@ -1466,7 +1676,24 @@ impl Daemon {
                 Some(s) => ok(Self::slots_json(s)),
             },
             "xsc" => {
-                let st = self.store.lock().unwrap_or_else(|p| p.into_inner());
+                let Some(store) = &self.store else {
+                    return json!({
+                        "ok": true,
+                        "mode": "lite",
+                        "storage": {
+                            "enabled": false,
+                            "shards_stored": 0,
+                            "capacity_bytes": 0,
+                            "used_bytes": 0,
+                            "used_pct": 0.0,
+                            "accept_peer_puts": false,
+                            "shards": 0,
+                        },
+                        "compute": { "enabled": false, "reason": "lite mode" },
+                        "roles": self.cfg["roles"],
+                    });
+                };
+                let st = store.lock().unwrap_or_else(|p| p.into_inner());
                 let (cap, used) = (st.index.capacity, st.index.used());
                 let down: Vec<Value> = self
                     .shards
@@ -1493,6 +1720,9 @@ impl Daemon {
                 json!({ "ok": true, "storage": storage, "compute": compute, "roles": self.cfg["roles"] })
             }
             "store_shard" => {
+                let Some(store) = &self.store else {
+                    return json!({ "ok": false, "error": "lite node does not store shards or cubes" });
+                };
                 let payload = req["data"]
                     .as_str()
                     .map(String::from)
@@ -1500,7 +1730,7 @@ impl Daemon {
                 if payload.len() > 65536 {
                     return json!({ "ok": false, "error": "proof payload capped at 64KB" });
                 }
-                let mut st = self.store.lock().unwrap_or_else(|p| p.into_inner());
+                let mut st = store.lock().unwrap_or_else(|p| p.into_inner());
                 let (before, used_before) = (st.shards_stored, st.index.used());
                 let bytes = payload.as_bytes();
                 match st.store_shard(Map::new(), Some(&json!(0)), bytes, None, None) {
@@ -1518,12 +1748,11 @@ impl Daemon {
             }
             "placement_track" => self.placement_track(req),
             "placement_get" => {
+                let Some(repairer) = &self.repairer else {
+                    return json!({ "ok": false, "error": "lite node does not track or repair placements" });
+                };
                 let ids = ids_of(req);
-                let tr = self
-                    .repairer
-                    .tracker
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner());
+                let tr = repairer.tracker.lock().unwrap_or_else(|p| p.into_inner());
                 match ids {
                     None => {
                         let objects: Vec<Value> = tr
@@ -1550,6 +1779,9 @@ impl Daemon {
                 }
             }
             "placement_untrack" => {
+                let Some(repairer) = &self.repairer else {
+                    return json!({ "ok": false, "error": "lite node does not track or repair placements" });
+                };
                 let Some(ids) = ids_of(req) else {
                     return json!({ "ok": false, "error": "placement_untrack needs objectId or objectIds" });
                 };
@@ -1557,7 +1789,7 @@ impl Daemon {
                 let (mut untracked, mut missing, mut deleted) =
                     (Vec::new(), Vec::new(), Vec::new());
                 for id in ids {
-                    match self.repairer.untrack(&id, delete) {
+                    match repairer.untrack(&id, delete) {
                         Some(r) => {
                             if delete {
                                 deleted.push(r);
@@ -1570,17 +1802,16 @@ impl Daemon {
                 json!({ "ok": true, "untracked": untracked, "missing": missing, "deleted": deleted })
             }
             "repair" => {
+                let Some(repairer) = &self.repairer else {
+                    return json!({ "ok": false, "error": "lite node does not track or repair placements" });
+                };
                 if req["now"] == json!(true) {
                     let ids = ids_of(req);
-                    let mut out = self.repairer.pass(ids.as_deref(), req["after_ms"].as_u64());
+                    let mut out = repairer.pass(ids.as_deref(), req["after_ms"].as_u64());
                     out["ok"] = json!(true);
                     return out;
                 }
-                let tr = self
-                    .repairer
-                    .tracker
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner());
+                let tr = repairer.tracker.lock().unwrap_or_else(|p| p.into_inner());
                 let mut records = Map::new();
                 for (id, t) in &tr.records {
                     records.insert(
@@ -1589,7 +1820,7 @@ impl Daemon {
                         "last": t.last, "lastAt": t.last_at }),
                     );
                 }
-                json!({ "ok": true, "tracking": tr.records.len(), "interval_ms": self.repairer.interval_ms,
+                json!({ "ok": true, "tracking": tr.records.len(), "interval_ms": repairer.interval_ms,
                     "last_pass": tr.last_pass, "records": records, "orphans": tr.orphans })
             }
             "settlement_chains" => settlement_chains(),
@@ -1602,7 +1833,12 @@ impl Daemon {
             "earnings" => self.earnings(),
             "modules" => self.modules(),
             "identity_status" => self.identity_status(),
-            "zk" => self.ledger.zk(req),
+            "zk" => match &self.ledger {
+                Some(l) => l.zk(req),
+                None => {
+                    json!({ "ok": false, "error": "lite node does not run ledger or zk commitments" })
+                }
+            },
             "publish" => self.publish(req),
             "compute_job" => match &self.compute {
                 Some(c) => c.op(req),
@@ -1618,6 +1854,9 @@ impl Daemon {
 
     /// `placement_track`: `record` or `records`, with `after_ms` and `peers` for all of them.
     fn placement_track(&self, req: &Value) -> Value {
+        let Some(repairer) = &self.repairer else {
+            return json!({ "ok": false, "error": "lite node does not track or repair placements" });
+        };
         let records: Vec<Value> = match (&req["records"], &req["record"]) {
             (Value::Array(a), _) => a.clone(),
             (_, r) if r.is_object() => vec![r.clone()],
@@ -1646,11 +1885,7 @@ impl Daemon {
             }
             _ => return json!({ "ok": false, "error": "peers must be peer ids" }),
         };
-        let mut tr = self
-            .repairer
-            .tracker
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut tr = repairer.tracker.lock().unwrap_or_else(|p| p.into_inner());
         let (mut tracked, mut unchanged, mut refused) = (Vec::new(), Vec::new(), Vec::new());
         for r in &records {
             let id = r["objectId"].clone();
@@ -1753,8 +1988,18 @@ pub fn control_request(sock: &Path, req: &Value, timeout: Duration) -> Result<Va
 
 /// `xmbl-node start`: boot, write the pid and status files, serve until SIGTERM or SIGINT, then clean up.
 pub fn cmd_start(cfg_path: &Path, ppid: Option<i32>) -> Result<(), String> {
+    cmd_start_with_mode(cfg_path, ppid, false)
+}
+
+/// `xmbl-node start [--lite]`: same as [`cmd_start`], applying `XMBL_NODE_MODE` and CLI `--lite`.
+pub fn cmd_start_with_mode(
+    cfg_path: &Path,
+    ppid: Option<i32>,
+    cli_lite: bool,
+) -> Result<(), String> {
     apply_network_env_defaults();
-    let mut cfg = load_config(cfg_path)?;
+    let env_mode = std::env::var("XMBL_NODE_MODE").ok();
+    let mut cfg = load_config_with_mode(cfg_path, env_mode.as_deref(), cli_lite)?;
     cfg["bootstrap_peers"] = json!(bootstrap_peers(
         &cfg,
         std::env::var("XMBL_BOOTSTRAP_PEERS").ok().as_deref()
@@ -1805,7 +2050,9 @@ pub fn cmd_start(cfg_path: &Path, ppid: Option<i32>) -> Result<(), String> {
     let sig = signals.wait();
     println!("xmbl-node: {sig}, stopping");
     d.node.shutdown();
-    d.ledger.flush();
+    if let Some(l) = &d.ledger {
+        l.flush();
+    }
     let _ = std::fs::remove_file(&sock);
     let _ = std::fs::remove_file(pid_file(&dir));
     let _ = std::fs::remove_file(status_file(&dir));
