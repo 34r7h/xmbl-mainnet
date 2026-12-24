@@ -35,6 +35,10 @@ export const NODE_CONFIG_SCHEMA = {
   // only the sealed head commitment plus verified watched state; never stores cubes).
   mode: { type: 'string', default: 'full' },
 
+  // Pinned lead/validator xmbl addresses trusted to sign sealed head commitments (used by
+  // lite mode to authenticate head updates; falls back to XPC_LEAD_ALLOWLIST when empty).
+  trusted_validators: { type: 'string[]', default: [] },
+
   // libp2p multiaddrs this node listens on. Default binds all interfaces on an
   // OS-assigned TCP port.
   listen_addrs: { type: 'string[]', default: ['/ip4/0.0.0.0/tcp/0'] },

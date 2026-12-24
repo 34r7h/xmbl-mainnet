@@ -67,6 +67,8 @@ fn node_cmd(root: &Path, cfg: &Path, lock: &Path, cmd: &str) -> Command {
         .env_remove("XMBL_ALLOW_COLOCATED_NODES")
         .env_remove("XMBL_RELAY_SERVER")
         .env_remove("XMBL_NODE_MODE")
+        .env_remove("XMBL_TRUSTED_VALIDATORS")
+        .env_remove("XPC_LEAD_ALLOWLIST")
         .env_remove("XMBL_LITE_STATE_CAP_BYTES")
         .env("XPC_CONSENSUS_V2", "0")
         .env("XPC_TX_TTL_MS", "60000");
@@ -462,6 +464,10 @@ fn lite_b_stays_under_cap_with_zero_cubes_when_full_a_holds_many_cubes() {
         .as_str()
         .unwrap()
         .to_string();
+    let val_a = ok(&sock_a, json!({ "op": "status" }))["address"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // Also put 6 canonical keys in A's Verkle tree so we can exercise L's watched-state LRU eviction under cap.
     let anchors: Vec<Value> = (0..6)
@@ -485,6 +491,7 @@ fn lite_b_stays_under_cap_with_zero_cubes_when_full_a_holds_many_cubes() {
         json!({
             "mode": "lite",
             "bootstrap_peers": [addr_a],
+            "trusted_validators": [val_a],
             "resource_caps": { "disk_mb": 1, "compute_mem_mb": 1 },
         }),
     );
@@ -608,12 +615,18 @@ fn lite_c_fetches_verified_key_and_updates_after_next_head() {
         .as_str()
         .unwrap()
         .to_string();
+    let val_a = ok(&sock_a, json!({ "op": "status" }))["address"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
-    // Turn on lite mode via XMBL_NODE_MODE=lite env var.
+    // Turn on lite mode via XMBL_NODE_MODE=lite env var and pin A as trusted validator via XPC_LEAD_ALLOWLIST.
     let (cfg_l, sock_l) = write_cfg(&root, "l", json!({ "bootstrap_peers": [addr_a] }));
     let lock_l = root.join("l.lock");
     let mut cmd_l = node_cmd(&root, &cfg_l, &lock_l, "start");
-    cmd_l.env("XMBL_NODE_MODE", "lite");
+    cmd_l
+        .env("XMBL_NODE_MODE", "lite")
+        .env("XPC_LEAD_ALLOWLIST", &val_a);
     let l = start_cmd(cmd_l, &sock_l);
     assert_eq!(
         ok(&sock_l, json!({ "op": "status" }))["mode"],
@@ -693,6 +706,8 @@ fn lite_d_rejects_tampered_value_or_proof_from_full_node() {
     let other_proof =
         serde_json::to_value(other_tree.generate_proof("acct:alice").unwrap()).unwrap();
 
+    let (val_addr, val_pk, val_sk) = gen_mayo_keypair();
+
     let rogue = NetNode::start(
         Keypair::generate_ed25519(),
         NodeOptions {
@@ -702,9 +717,19 @@ fn lite_d_rejects_tampered_value_or_proof_from_full_node() {
         },
     )
     .unwrap();
-    let rogue_pid = rogue.peer_id().to_string();
     let rogue_addr = block_on(rogue.addrs()).unwrap()[0].to_string();
     let _ = block_on(rogue.subscribe(HEAD_TOPIC));
+
+    let signed_head = HeadCommitment::sign(
+        good_root.clone(),
+        1,
+        1,
+        now_ms(),
+        val_addr.clone(),
+        val_pk,
+        &val_sk,
+    )
+    .unwrap();
 
     // Mode: 0 = tampered value, 1 = tampered proof, 2 = wrong root, 3 = honest.
     let mode = Arc::new(AtomicU8::new(0));
@@ -718,7 +743,7 @@ fn lite_d_rejects_tampered_value_or_proof_from_full_node() {
     let gp = good_proof.clone();
     let or = other_root.clone();
     let op = other_proof.clone();
-    let rpid = rogue_pid.clone();
+    let sh = signed_head.clone();
     rogue.runtime().spawn(async move {
         while let Some((_p, mut stream)) = incoming.next().await {
             let m_srv = m_srv.clone();
@@ -726,19 +751,11 @@ fn lite_d_rejects_tampered_value_or_proof_from_full_node() {
             let gp = gp.clone();
             let or = or.clone();
             let op = op.clone();
-            let rpid = rpid.clone();
+            let head = sh.clone();
             rt.spawn(async move {
                 let req = match read_json(&mut stream).await {
                     Ok(r) => r,
                     Err(_) => return,
-                };
-                let head = HeadCommitment {
-                    state_root: gr.clone(),
-                    height: 1,
-                    cubes: 1,
-                    seq: 1,
-                    ts: now_ms(),
-                    peer_id: rpid,
                 };
                 let reply = match req["op"].as_str().unwrap_or("") {
                     "head" => json!({ "ok": true, "head": head }),
@@ -786,7 +803,11 @@ fn lite_d_rejects_tampered_value_or_proof_from_full_node() {
     let (cfg_l, sock_l) = write_cfg(
         &root,
         "l",
-        json!({ "mode": "lite", "bootstrap_peers": [rogue_addr] }),
+        json!({
+            "mode": "lite",
+            "bootstrap_peers": [rogue_addr],
+            "trusted_validators": [val_addr],
+        }),
     );
     let lock_l = root.join("l.lock");
     let l = start_cmd(node_cmd(&root, &cfg_l, &lock_l, "start"), &sock_l);
@@ -1007,5 +1028,352 @@ fn lite_f_config_validation_rejects_lite_with_storage_validate_or_lead() {
         "--lite + lead must refuse start"
     );
 
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn b64_encode(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(T[((n >> 18) & 63) as usize] as char);
+        out.push(T[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            T[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            T[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn gen_mayo_keypair() -> (String, String, String) {
+    let (pk, sk) = xmbl_identity::mayo::keypair().unwrap();
+    let pk_b64 = b64_encode(&pk);
+    let sk_b64 = b64_encode(&sk);
+    let addr = xmbl_identity::address_of(&pk_b64).unwrap().0;
+    (addr, pk_b64, sk_b64)
+}
+
+/// Start a rogue non-validator peer that serves a matching forged Verkle proof for `forged_val` under
+/// `forged_root`, and returns the peer handle, its listen multiaddr, its forged root, and a helper to
+/// gossip forged heads (unsigned, signed by a non-validator key, and forged-sig claiming the honest validator)
+/// all with `height = u64::MAX` and `seq = u64::MAX`.
+fn start_forger_peer(key: &str, forged_val: Value) -> (NetNode, String, String, Vec<Vec<u8>>) {
+    let mut forged_tree = VerkleStateTree::new();
+    forged_tree.insert(key, forged_val.clone());
+    let forged_root = forged_tree.get_root();
+    let forged_proof = serde_json::to_value(forged_tree.generate_proof(key).unwrap()).unwrap();
+
+    let (rogue_addr, rogue_pk, rogue_sk) = gen_mayo_keypair();
+
+    let rogue_signed = HeadCommitment::sign(
+        forged_root.clone(),
+        u64::MAX,
+        999,
+        u64::MAX,
+        rogue_addr,
+        rogue_pk,
+        &rogue_sk,
+    )
+    .unwrap();
+
+    let forged_msgs = vec![
+        // 1. Raw JSON with seq=u64::MAX, height=u64::MAX, no signature (legacy unauthenticated shape).
+        serde_json::to_vec(&json!({
+            "state_root": forged_root,
+            "height": u64::MAX,
+            "seq": u64::MAX,
+            "cubes": 999,
+            "ts": u64::MAX,
+            "signer": "",
+            "public_key": "",
+            "sig": "",
+        }))
+        .unwrap(),
+        // 2. Properly MAYO-signed head at height=u64::MAX, but from a NON-validator keypair.
+        serde_json::to_vec(&rogue_signed).unwrap(),
+        // 3. Same non-validator signed head plus an injected seq=u64::MAX field.
+        {
+            let mut v = serde_json::to_value(&rogue_signed).unwrap();
+            v["seq"] = json!(u64::MAX);
+            serde_json::to_vec(&v).unwrap()
+        },
+    ];
+
+    let rogue = NetNode::start(
+        Keypair::generate_ed25519(),
+        NodeOptions {
+            listen: vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
+            mdns: false,
+            ..NodeOptions::default()
+        },
+    )
+    .unwrap();
+    let rogue_addr_ma = block_on(rogue.addrs()).unwrap()[0].to_string();
+    let _ = block_on(rogue.subscribe(HEAD_TOPIC));
+
+    let mut incoming = rogue
+        .control()
+        .accept(StreamProtocol::new(STATE_PROTOCOL))
+        .unwrap();
+    let rt = rogue.runtime().clone();
+    let fr = forged_root.clone();
+    let fp = forged_proof.clone();
+    let fv = forged_val;
+    let rh = rogue_signed;
+    rogue.runtime().spawn(async move {
+        while let Some((_p, mut stream)) = incoming.next().await {
+            let fr = fr.clone();
+            let fp = fp.clone();
+            let fv = fv.clone();
+            let rh = rh.clone();
+            rt.spawn(async move {
+                let req = match read_json(&mut stream).await {
+                    Ok(r) => r,
+                    Err(_) => return,
+                };
+                let reply = match req["op"].as_str().unwrap_or("") {
+                    "head" => json!({ "ok": true, "head": rh }),
+                    "get_state" => json!({
+                        "ok": true,
+                        "found": true,
+                        "key": req["key"],
+                        "value": fv,
+                        "state_root": fr,
+                        "proof": fp,
+                        "head": rh,
+                    }),
+                    _ => json!({ "ok": false, "error": "unknown" }),
+                };
+                let _ = write_json(&mut stream, &reply).await;
+                let _ = stream.close().await;
+            });
+        }
+    });
+
+    (rogue, rogue_addr_ma, forged_root, forged_msgs)
+}
+
+/// (g) A forged head from a non-validator, including `seq=u64::MAX` / `height=u64::MAX` and a matching forged
+/// proof, is ignored and the lite node keeps serving the honest value.
+#[test]
+fn lite_g_forged_head_from_non_validator_including_max_seq_is_ignored() {
+    let root = scratch("lite-g");
+    let (cfg_a, sock_a) = write_cfg(&root, "a", json!({}));
+    let lock_a = root.join("a.lock");
+    let a = start_cmd(node_cmd(&root, &cfg_a, &lock_a, "start"), &sock_a);
+
+    let key_hash = "77".repeat(32);
+    let key = format!("anchor:kv.forgery:{key_hash}");
+    ok(
+        &sock_a,
+        json!({
+            "op": "apply_canonical",
+            "anchors": [{ "event": "kv.forgery", "hash": key_hash, "ts": 1000 }],
+        }),
+    );
+    let honest_head = ok(&sock_a, json!({ "op": "head" }))["head"].clone();
+    let honest_root = honest_head["state_root"].as_str().unwrap().to_string();
+    let addr_a = ok(&sock_a, json!({ "op": "addrs" }))["addrs"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let val_a = ok(&sock_a, json!({ "op": "status" }))["address"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (rogue, rogue_addr, forged_root, forged_msgs) =
+        start_forger_peer(&key, json!({ "ts": 999_999 }));
+    assert_ne!(forged_root, honest_root);
+
+    // Lite L trusts ONLY honest validator A, and is connected to both A and the rogue non-validator peer.
+    let (cfg_l, sock_l) = write_cfg(
+        &root,
+        "l",
+        json!({
+            "mode": "lite",
+            "bootstrap_peers": [addr_a, rogue_addr],
+            "trusted_validators": [val_a],
+        }),
+    );
+    let lock_l = root.join("l.lock");
+    let l = start_cmd(node_cmd(&root, &cfg_l, &lock_l, "start"), &sock_l);
+
+    let until = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < until {
+        if ok(&sock_l, json!({ "op": "peers" }))["count"].as_u64() >= Some(2) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // L fetches the honest verified value first.
+    let r1 = ok(&sock_l, json!({ "op": "get_state", "key": key }));
+    assert_eq!(r1["value"]["ts"], json!(1000), "{r1}");
+    assert_eq!(r1["state_root"], json!(honest_root), "{r1}");
+
+    // Rogue non-validator gossips forged heads (unsigned + non-validator signed + seq=u64::MAX / height=u64::MAX).
+    std::thread::sleep(Duration::from_millis(400));
+    for payload in &forged_msgs {
+        let _ = block_on(rogue.publish(HEAD_TOPIC, payload.clone()));
+    }
+
+    // Wait until L has processed and rejected all forged head gossip payloads.
+    let until = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < until {
+        let ls = ok(&sock_l, json!({ "op": "lite_state" }));
+        if ls["rejected_heads"].as_u64().unwrap_or(0) >= forged_msgs.len() as u64 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+
+    let ls = ok(&sock_l, json!({ "op": "lite_state" }));
+    assert!(
+        ls["rejected_heads"].as_u64().unwrap_or(0) >= forged_msgs.len() as u64,
+        "expected all forged heads to be rejected: {ls}"
+    );
+    assert_eq!(
+        ls["head"]["state_root"],
+        json!(honest_root),
+        "forged head must NOT overwrite honest head: {ls}"
+    );
+    assert_ne!(ls["head"]["height"], json!(u64::MAX), "{ls}");
+
+    // L keeps serving the honest value.
+    let r2 = ok(&sock_l, json!({ "op": "get_state", "key": key }));
+    assert_eq!(r2["value"]["ts"], json!(1000), "{r2}");
+    assert_eq!(r2["state_root"], json!(honest_root), "{r2}");
+
+    stop_all(&root, vec![(cfg_l, lock_l, l), (cfg_a, lock_a, a)]);
+    rogue.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// (h) An honest signed head that arrives AFTER a non-validator `u64::MAX` forgery still lands cleanly and
+/// refreshes the watched keys.
+#[test]
+fn lite_h_honest_signed_head_after_forgery_lands_and_refreshes_watched_keys() {
+    let root = scratch("lite-h");
+    let (cfg_a, sock_a) = write_cfg(&root, "a", json!({}));
+    let lock_a = root.join("a.lock");
+    let a = start_cmd(node_cmd(&root, &cfg_a, &lock_a, "start"), &sock_a);
+
+    let key_hash = "88".repeat(32);
+    let key = format!("anchor:kv.recover:{key_hash}");
+    ok(
+        &sock_a,
+        json!({
+            "op": "apply_canonical",
+            "anchors": [{ "event": "kv.recover", "hash": key_hash, "ts": 1000 }],
+        }),
+    );
+    let head1 = ok(&sock_a, json!({ "op": "head" }))["head"].clone();
+    let root1 = head1["state_root"].as_str().unwrap().to_string();
+    let height1 = head1["height"].as_u64().unwrap();
+    let addr_a = ok(&sock_a, json!({ "op": "addrs" }))["addrs"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let val_a = ok(&sock_a, json!({ "op": "status" }))["address"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (rogue, rogue_addr, _forged_root, forged_msgs) =
+        start_forger_peer(&key, json!({ "ts": 999_999 }));
+
+    let (cfg_l, sock_l) = write_cfg(
+        &root,
+        "l",
+        json!({
+            "mode": "lite",
+            "bootstrap_peers": [addr_a, rogue_addr],
+            "trusted_validators": [val_a],
+        }),
+    );
+    let lock_l = root.join("l.lock");
+    let l = start_cmd(node_cmd(&root, &cfg_l, &lock_l, "start"), &sock_l);
+
+    let until = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < until {
+        if ok(&sock_l, json!({ "op": "peers" }))["count"].as_u64() >= Some(2) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // 1. Client watches key at honest value 1000.
+    let r1 = ok(&sock_l, json!({ "op": "get_state", "key": key }));
+    assert_eq!(r1["value"]["ts"], json!(1000), "{r1}");
+    assert_eq!(r1["state_root"], json!(root1), "{r1}");
+
+    // 2. Non-validator blasts forged heads with seq=u64::MAX / height=u64::MAX.
+    std::thread::sleep(Duration::from_millis(400));
+    for payload in &forged_msgs {
+        let _ = block_on(rogue.publish(HEAD_TOPIC, payload.clone()));
+    }
+    let until = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < until {
+        if ok(&sock_l, json!({ "op": "lite_state" }))["rejected_heads"]
+            .as_u64()
+            .unwrap_or(0)
+            >= forged_msgs.len() as u64
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+
+    // 3. Honest validator A updates the key -> signs and gossips honest head2 (height = height1 + 1).
+    ok(
+        &sock_a,
+        json!({
+            "op": "apply_canonical",
+            "anchors": [{ "event": "kv.recover", "hash": key_hash, "ts": 2000 }],
+        }),
+    );
+    let head2 = ok(&sock_a, json!({ "op": "head" }))["head"].clone();
+    let root2 = head2["state_root"].as_str().unwrap().to_string();
+    let height2 = head2["height"].as_u64().unwrap();
+    assert!(
+        height2 > height1,
+        "honest height must advance: {height1} -> {height2}"
+    );
+    assert_ne!(root2, root1);
+
+    // 4. Lite L accepts honest head2 and automatically refreshes the watched key to 2000.
+    let until = Instant::now() + Duration::from_secs(20);
+    let mut refreshed = Value::Null;
+    while Instant::now() < until {
+        let cur = ok(&sock_l, json!({ "op": "get_state", "key": key }));
+        if cur["state_root"] == json!(root2) && cur["value"]["ts"] == json!(2000) {
+            refreshed = cur;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(
+        refreshed["value"]["ts"],
+        json!(2000),
+        "honest signed head after forgery did not refresh watched key: {}",
+        ok(&sock_l, json!({ "op": "lite_state" }))
+    );
+    assert_eq!(refreshed["verified"], json!(true), "{refreshed}");
+    assert_eq!(refreshed["state_root"], json!(root2), "{refreshed}");
+    assert_eq!(refreshed["head"]["height"], json!(height2), "{refreshed}");
+
+    stop_all(&root, vec![(cfg_l, lock_l, l), (cfg_a, lock_a, a)]);
+    rogue.shutdown();
     let _ = std::fs::remove_dir_all(&root);
 }

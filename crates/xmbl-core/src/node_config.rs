@@ -87,6 +87,7 @@ pub const NODE_CONFIG_SCHEMA: &[Field] = &[
     },
     leaf("data_dir", FieldType::String, || json!("./xmbl-data")),
     leaf("mode", FieldType::String, || json!("full")),
+    leaf("trusted_validators", FieldType::StringArray, || json!([])),
     leaf("listen_addrs", FieldType::StringArray, || {
         json!(["/ip4/0.0.0.0/tcp/0"])
     }),

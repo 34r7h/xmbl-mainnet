@@ -556,6 +556,7 @@ const put = (crate, name, obj) => {
     { ...good, failure_domain: 'rack-b', roles: { storage: true, compute: true }, resource_caps: { disk_mb: 4096 },
       compute_slots: { slot_mem_mb: 1024, slot_cpus: 1, reserve_mem_mb: 512, max_slots: 6, max_ttl_ms: 120000 } },
     { ...good, mode: 'lite' },
+    { ...good, mode: 'lite', trusted_validators: ['xmb1111111111111111111111111111111111111111'] },
     { ...good, mode: 'full' },
     { ...good, mode: 'other' },
     { ...good, mode: 'lite', roles: { storage: true } },

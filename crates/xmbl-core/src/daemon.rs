@@ -755,7 +755,9 @@ impl Daemon {
 
         if lite_mode {
             let cap_bytes = lite_state::state_cap_bytes(&cfg);
-            let lite = LiteState::open(&dir, cap_bytes, node.clone(), registry.clone());
+            let trusted = lite_state::resolve_trusted_validators(&cfg);
+            let trusted_n = trusted.len();
+            let lite = LiteState::open(&dir, cap_bytes, trusted, node.clone(), registry.clone());
             lite_state::serve_lite_state(&node, lite.clone())?;
             lite.start_head_follower()?;
             let d = Daemon {
@@ -784,7 +786,9 @@ impl Daemon {
             d.gossip()?;
             // Cube sync stays off for lite nodes regardless of XCS_SYNC.
             d.bootstrap();
-            eprintln!("xmbl-node: lite mode active (relay=on, cube_sync=off, state_cap={cap_bytes} bytes)");
+            eprintln!(
+                "xmbl-node: lite mode active (relay=on, cube_sync=off, trusted_validators={trusted_n}, state_cap={cap_bytes} bytes)"
+            );
             return Ok(d);
         }
 
@@ -799,11 +803,11 @@ impl Daemon {
         let _ = futures::executor::block_on(node.subscribe(lite_state::HEAD_TOPIC));
         {
             let n_pub = node.clone();
-            ledger.set_head_publisher(node.peer_id().to_string(), move |head| {
+            ledger.set_head_publisher(move |head| {
                 lite_state::publish_head(&n_pub, &head);
             });
         }
-        lite_state::serve_full_state(&node, ledger.clone(), node.peer_id().to_string())?;
+        lite_state::serve_full_state(&node, ledger.clone())?;
         let (validates, leads) = (
             roles["validate"] == json!(true),
             roles["lead"] == json!(true),
@@ -1517,7 +1521,7 @@ impl Daemon {
                     lite.get_state(key)
                 } else if let Some(ledger) = &self.ledger {
                     ledger
-                        .state_with_proof(key, &self.node.peer_id().to_string())
+                        .state_with_proof(key)
                         .unwrap_or_else(|e| json!({ "ok": false, "error": e }))
                 } else {
                     json!({ "ok": false, "error": "state store unavailable" })
@@ -1531,7 +1535,7 @@ impl Daemon {
                 if let Some(lite) = &self.lite {
                     json!({ "ok": true, "mode": "lite", "head": lite.head() })
                 } else if let Some(ledger) = &self.ledger {
-                    match ledger.head_commitment(&self.node.peer_id().to_string()) {
+                    match ledger.head_commitment() {
                         Ok(h) => json!({ "ok": true, "mode": "full", "head": h }),
                         Err(e) => json!({ "ok": false, "error": e }),
                     }

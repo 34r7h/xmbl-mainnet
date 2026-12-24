@@ -315,6 +315,7 @@
      "identity_path": "",
      "data_dir": "./xmbl-data",
      "mode": "full",
+     "trusted_validators": [],
      "listen_addrs": [
       "/ip4/0.0.0.0/tcp/0"
      ],
@@ -360,6 +361,7 @@
      "identity_path": "",
      "data_dir": "./xmbl-data",
      "mode": "full",
+     "trusted_validators": [],
      "listen_addrs": [
       "/ip4/0.0.0.0/tcp/0"
      ],
@@ -404,6 +406,7 @@
      "identity_path": "",
      "data_dir": "./xmbl-data",
      "mode": "full",
+     "trusted_validators": [],
      "listen_addrs": [
       "/ip4/0.0.0.0/tcp/0"
      ],
@@ -446,6 +449,7 @@
      "identity_path": "",
      "data_dir": "./xmbl-data",
      "mode": "full",
+     "trusted_validators": [],
      "listen_addrs": [
       "/ip4/0.0.0.0/tcp/0"
      ],
@@ -497,6 +501,7 @@
      "identity_path": "",
      "data_dir": "./xmbl-data",
      "mode": "full",
+     "trusted_validators": [],
      "listen_addrs": [
       "/ip4/0.0.0.0/tcp/0"
      ],
@@ -541,6 +546,7 @@
      "identity_path": "",
      "data_dir": "./xmbl-data",
      "mode": "full",
+     "trusted_validators": [],
      "listen_addrs": [
       "/ip4/0.0.0.0/tcp/0"
      ],

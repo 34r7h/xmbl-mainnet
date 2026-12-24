@@ -1,23 +1,28 @@
-//! Lite node state: sealed head commitment tracking, Verkle-proof-verified state fetches from full nodes,
-//! bounded LRU cache (capped by `resource_caps`), and full-node state-proof serving over `/xmbl/state/1.0.0`.
+//! Lite node state: cryptographically authenticated head commitment tracking, Verkle-proof-verified state
+//! fetches from full nodes, bounded LRU cache (capped by `resource_caps`), and full-node state-proof serving
+//! over `/xmbl/state/1.0.0`.
 //!
 //! A lite node holds NO cube store and NO full ledger history. It stores only:
-//! - the latest sealed [`HeadCommitment`] (never evicted), and
+//! - the latest sealed [`HeadCommitment`] signed by a trusted validator/lead in `trusted_validators`
+//!   (config `trusted_validators`, `XMBL_TRUSTED_VALIDATORS`, or `XPC_LEAD_ALLOWLIST`), ordered strictly by
+//!   signed `height` and never evicted, and
 //! - the watched state entries requested by clients, verified against `head.state_root` using
 //!   [`xmbl_state_machine::verkle_tree::verify_proof`] and bounded in RAM and on disk by `resource_caps`.
 //!
-//! Full nodes serve `/xmbl/state/1.0.0` (`head`, `get_state`) and publish head updates on [`HEAD_TOPIC`].
-//! Lite nodes follow [`HEAD_TOPIC`] and refresh watched entries from full nodes whenever a new head lands,
-//! re-verifying every value and proof against the new head commitment.
+//! Full nodes sign [`HeadCommitment`] with their MAYO-1 key, serve `/xmbl/state/1.0.0` (`head`, `get_state`),
+//! and publish signed head updates on [`HEAD_TOPIC`]. Lite nodes verify every head's MAYO-1 signature and
+//! validator membership before accepting or superseding their head, then refresh watched entries from full
+//! nodes and verify each value and proof against the authenticated head root.
 use crate::ledger_ops::LedgerOps;
 use futures::{AsyncWriteExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use xmbl_consensus::gossip::PeerRegistry;
+use xmbl_identity::{address_of, mayo};
 use xmbl_networking::net::{NetNode, PeerId, StreamProtocol};
 use xmbl_state_machine::verkle_tree::verify_proof;
 use xmbl_storage_compute::frames::{read_json, write_json};
@@ -25,40 +30,108 @@ use xmbl_storage_compute::net::{now_ms, SHARD_PROTOCOL};
 
 /// Peer-to-peer libp2p stream protocol for head & Verkle-verified state queries.
 pub const STATE_PROTOCOL: &str = "/xmbl/state/1.0.0";
-/// Pubsub topic on which full nodes announce new sealed head commitments.
+/// Pubsub topic on which full nodes announce signed head commitments.
 pub const HEAD_TOPIC: &str = "xmbl:head";
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const SERVE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// A full node's sealed head commitment: the Verkle state root plus monotonic counters.
+/// A validator/lead-signed sealed head commitment: binds the Verkle `state_root` and monotonic `height`
+/// under a MAYO-1 signature verified against the lite node's pinned trusted validator set.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HeadCommitment {
     pub state_root: String,
+    /// Monotonic signed height. Authenticated heads are ordered strictly by this signed field alone.
     pub height: u64,
     pub cubes: u64,
-    pub seq: u64,
     pub ts: u64,
-    pub peer_id: String,
+    /// Validator/lead `xmb...` address; must match `address_of(&public_key)` and be in `trusted_validators`.
+    pub signer: String,
+    /// Base64 MAYO-1 public key.
+    pub public_key: String,
+    /// Base64 MAYO-1 signature over [`HeadCommitment::signing_payload`].
+    pub sig: String,
 }
 
 impl HeadCommitment {
-    pub fn is_valid(&self) -> bool {
-        is_hex64(&self.state_root)
+    /// Deterministic canonical payload signed under MAYO-1.
+    pub fn signing_payload(&self) -> String {
+        serde_json::to_string(&json!({
+            "v": 1,
+            "type": "xmbl_head",
+            "state_root": self.state_root,
+            "height": self.height,
+            "cubes": self.cubes,
+            "ts": self.ts,
+            "signer": self.signer,
+        }))
+        .unwrap_or_default()
     }
 
-    /// True when `other` is strictly newer than `self`, or has a different root at `>= seq`.
+    /// Sign a head commitment with a validator/lead MAYO-1 keypair.
+    pub fn sign(
+        state_root: String,
+        height: u64,
+        cubes: u64,
+        ts: u64,
+        signer: String,
+        public_key: String,
+        secret_key: &str,
+    ) -> Result<Self, String> {
+        let mut h = HeadCommitment {
+            state_root,
+            height,
+            cubes,
+            ts,
+            signer,
+            public_key,
+            sig: String::new(),
+        };
+        let payload = h.signing_payload();
+        h.sig = mayo::sign_b64(payload.as_bytes(), secret_key)?;
+        Ok(h)
+    }
+
+    /// Cryptographically authenticate this head commitment against `trusted_validators`.
+    /// Fails closed when `trusted_validators` is empty, when `public_key` does not derive `signer`,
+    /// when the derived address is not in `trusted_validators`, or when the MAYO-1 signature fails.
+    pub fn verify(&self, trusted_validators: &HashSet<String>) -> Result<(), String> {
+        if trusted_validators.is_empty() {
+            return Err("no trusted validator set configured for head verification".into());
+        }
+        if !is_hex64(&self.state_root) {
+            return Err("head commitment has invalid state_root".into());
+        }
+        if self.public_key.is_empty() || self.sig.is_empty() {
+            return Err("head commitment is missing public_key or signature".into());
+        }
+        let derived = address_of(&self.public_key)
+            .map_err(|e| format!("head commitment has invalid public_key: {e}"))?;
+        if derived.0 != self.signer {
+            return Err(format!(
+                "head commitment signer {} does not match public_key address {}",
+                self.signer, derived.0
+            ));
+        }
+        if !trusted_validators.contains(&derived.0) {
+            return Err(format!(
+                "head commitment signer {} is not in trusted validator set",
+                derived.0
+            ));
+        }
+        let payload = self.signing_payload();
+        if !mayo::verify_b64(payload.as_bytes(), &self.sig, &self.public_key) {
+            return Err(format!(
+                "head commitment MAYO signature invalid for signer {}",
+                derived.0
+            ));
+        }
+        Ok(())
+    }
+
+    /// Order authenticated heads strictly by signed `height` (never by unsigned seq, ts, or peer claims).
     pub fn is_superseded_by(&self, other: &HeadCommitment) -> bool {
-        if other.seq > self.seq {
-            return true;
-        }
-        if other.seq == self.seq && other.height > self.height {
-            return true;
-        }
-        if other.seq == self.seq && other.height == self.height && other.ts > self.ts {
-            return other.state_root != self.state_root;
-        }
-        false
+        other.height > self.height
     }
 }
 
@@ -66,6 +139,32 @@ fn is_hex64(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Resolve the pinned trusted validator/lead set for a lite node from config `trusted_validators`,
+/// `XMBL_TRUSTED_VALIDATORS`, or `XPC_LEAD_ALLOWLIST`. Never learns validators from untrusted peers.
+pub fn resolve_trusted_validators(cfg: &Value) -> HashSet<String> {
+    let mut set = HashSet::new();
+    if let Some(arr) = cfg.get("trusted_validators").and_then(Value::as_array) {
+        for v in arr {
+            if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                set.insert(s.to_string());
+            }
+        }
+    }
+    if let Ok(raw) = std::env::var("XMBL_TRUSTED_VALIDATORS") {
+        for s in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            set.insert(s.to_string());
+        }
+    }
+    if set.is_empty() {
+        if let Ok(raw) = std::env::var("XPC_LEAD_ALLOWLIST") {
+            for s in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                set.insert(s.to_string());
+            }
+        }
+    }
+    set
 }
 
 /// Derive the byte ceiling for a lite node's watched state cache from `resource_caps` (bounded by both
@@ -83,10 +182,10 @@ pub fn state_cap_bytes(cfg: &Value) -> usize {
     (mb * 1024.0 * 1024.0).floor() as usize
 }
 
-/// Verify a `/xmbl/state/1.0.0` `get_state` reply against `expected_key` and `expected_root`.
-/// Returns `Ok(Some((value, proof)))` when found and cryptographically verified, `Ok(None)` when the full node
-/// reports the key absent under `expected_root`, or `Err(reason)` on malformed response, root mismatch, or
-/// tampered value/proof.
+/// Verify a `/xmbl/state/1.0.0` `get_state` reply against `expected_key` and an already-authenticated
+/// `expected_root`. Returns `Ok(Some((value, proof)))` when found and cryptographically verified,
+/// `Ok(None)` when absent under `expected_root`, or `Err(reason)` on malformed response, root mismatch,
+/// or tampered value/proof.
 pub fn verify_state_response(
     expected_key: &str,
     expected_root: &str,
@@ -140,12 +239,9 @@ pub fn verify_state_response(
     }
 }
 
-/// Serve `/xmbl/state/1.0.0` on a **full** node: answers `head` and `get_state` (value + Verkle proof).
-pub fn serve_full_state(
-    node: &NetNode,
-    ledger: Arc<LedgerOps>,
-    peer_id: String,
-) -> Result<(), String> {
+/// Serve `/xmbl/state/1.0.0` on a **full** node: answers `head` (signed [`HeadCommitment`]) and
+/// `get_state` (value + Verkle inclusion proof + signed head).
+pub fn serve_full_state(node: &NetNode, ledger: Arc<LedgerOps>) -> Result<(), String> {
     let mut incoming = node
         .control()
         .accept(StreamProtocol::new(STATE_PROTOCOL))
@@ -154,27 +250,27 @@ pub fn serve_full_state(
     node.runtime().spawn(async move {
         while let Some((_peer, mut stream)) = incoming.next().await {
             let ledger = ledger.clone();
-            let peer_id = peer_id.clone();
             rt.spawn(async move {
                 let _ = tokio::time::timeout(SERVE_TIMEOUT, async {
                     let reply = match read_json(&mut stream).await {
                         Err(e) => json!({ "ok": false, "error": e }),
                         Ok(req) => match req["op"].as_str().unwrap_or("") {
-                            "head" => match ledger.head_commitment(&peer_id) {
-                                Ok(head) => json!({ "ok": true, "head": head }),
-                                Err(e) => json!({ "ok": false, "error": e }),
-                            },
+                            "head" => {
+                                let led = ledger.clone();
+                                tokio::task::spawn_blocking(move || led.head_commitment())
+                                    .await
+                                    .unwrap_or_else(|e| Err(e.to_string()))
+                                    .map(|head| json!({ "ok": true, "head": head }))
+                                    .unwrap_or_else(|e| json!({ "ok": false, "error": e }))
+                            }
                             "get_state" => match req["key"].as_str().filter(|k| !k.is_empty()) {
                                 Some(key) => {
                                     let k = key.to_string();
-                                    let pid = peer_id.clone();
                                     let led = ledger.clone();
-                                    tokio::task::spawn_blocking(move || {
-                                        led.state_with_proof(&k, &pid)
-                                    })
-                                    .await
-                                    .unwrap_or_else(|e| Err(e.to_string()))
-                                    .unwrap_or_else(|e| json!({ "ok": false, "error": e }))
+                                    tokio::task::spawn_blocking(move || led.state_with_proof(&k))
+                                        .await
+                                        .unwrap_or_else(|e| Err(e.to_string()))
+                                        .unwrap_or_else(|e| json!({ "ok": false, "error": e }))
                                 }
                                 None => json!({ "ok": false, "error": "get_state requires key" }),
                             },
@@ -191,7 +287,7 @@ pub fn serve_full_state(
     Ok(())
 }
 
-/// Publish a [`HeadCommitment`] onto [`HEAD_TOPIC`].
+/// Publish a signed [`HeadCommitment`] onto [`HEAD_TOPIC`].
 pub fn publish_head(node: &NetNode, head: &HeadCommitment) {
     if let Ok(bytes) = serde_json::to_vec(head) {
         let n = node.clone();
@@ -299,6 +395,7 @@ struct Inner {
     max_bytes: usize,
     evictions: u64,
     rejected_proofs: u64,
+    rejected_heads: u64,
     path: PathBuf,
 }
 
@@ -391,7 +488,7 @@ impl Inner {
         }
     }
 
-    fn load(path: PathBuf, max_bytes: usize) -> Self {
+    fn load(path: PathBuf, max_bytes: usize, trusted_validators: &HashSet<String>) -> Self {
         let mut inner = Inner {
             head: None,
             entries: HashMap::new(),
@@ -401,6 +498,7 @@ impl Inner {
             max_bytes,
             evictions: 0,
             rejected_proofs: 0,
+            rejected_heads: 0,
             path: path.clone(),
         };
         let Ok(raw) = std::fs::read(&path) else {
@@ -409,8 +507,11 @@ impl Inner {
         let Ok(saved) = serde_json::from_slice::<PersistedLiteState>(&raw) else {
             return inner;
         };
-        if let Some(h) = saved.head.filter(HeadCommitment::is_valid) {
+        // Re-verify persisted head against the currently configured trusted validator set.
+        if let Some(h) = saved.head.filter(|h| h.verify(trusted_validators).is_ok()) {
             inner.head = Some(h);
+        } else {
+            return inner;
         }
         for mut e in saved.entries {
             if let Some(h) = &inner.head {
@@ -436,11 +537,13 @@ impl Inner {
     }
 }
 
-/// Lite node state manager: tracks the sealed head commitment, caches Verkle-verified watched entries under
-/// `resource_caps`, and fetches/refreshes entries from full peers.
+/// Lite node state manager: tracks authenticated sealed head commitments (verified against
+/// `trusted_validators` and ordered strictly by signed `height`), caches Verkle-verified watched
+/// entries under `resource_caps`, and fetches/refreshes entries from full peers.
 pub struct LiteState {
     node: NetNode,
     registry: Arc<Mutex<PeerRegistry>>,
+    trusted_validators: HashSet<String>,
     inner: Mutex<Inner>,
 }
 
@@ -448,14 +551,17 @@ impl LiteState {
     pub fn open(
         dir: &Path,
         max_bytes: usize,
+        trusted_validators: HashSet<String>,
         node: NetNode,
         registry: Arc<Mutex<PeerRegistry>>,
     ) -> Arc<Self> {
         let path = dir.join("lite-state.json");
+        let inner = Inner::load(path, max_bytes, &trusted_validators);
         Arc::new(LiteState {
             node,
             registry,
-            inner: Mutex::new(Inner::load(path, max_bytes)),
+            trusted_validators,
+            inner: Mutex::new(inner),
         })
     }
 
@@ -471,21 +577,25 @@ impl LiteState {
         let st = self.lock();
         let mut watched: Vec<String> = st.entries.keys().cloned().collect();
         watched.sort();
+        let mut trusted: Vec<String> = self.trusted_validators.iter().cloned().collect();
+        trusted.sort();
         json!({
             "ok": true,
             "mode": "lite",
             "head": st.head,
+            "trusted_validators": trusted,
             "watched": watched,
             "entries": st.entries.len(),
             "bytes": st.total_bytes,
             "cap_bytes": st.max_bytes,
             "evictions": st.evictions,
             "rejected_proofs": st.rejected_proofs,
+            "rejected_heads": st.rejected_heads,
             "cubes": 0,
         })
     }
 
-    /// Subscribe to [`HEAD_TOPIC`] and refresh watched entries whenever a newer head commitment arrives.
+    /// Subscribe to [`HEAD_TOPIC`] and refresh watched entries whenever an authenticated newer head arrives.
     pub fn start_head_follower(self: &Arc<Self>) -> Result<(), String> {
         let mut rx = self.node.messages();
         let _ = futures::executor::block_on(self.node.subscribe(HEAD_TOPIC));
@@ -496,10 +606,13 @@ impl LiteState {
                 use tokio::sync::broadcast::error::RecvError;
                 match futures::executor::block_on(rx.recv()) {
                     Ok(m) if m.topic == HEAD_TOPIC => {
-                        let Ok(head) = serde_json::from_slice::<HeadCommitment>(&m.data) else {
-                            continue;
-                        };
-                        me.on_head_gossip(head);
+                        match serde_json::from_slice::<HeadCommitment>(&m.data) {
+                            Ok(head) => me.on_head_gossip(head),
+                            Err(_) => {
+                                me.lock().rejected_heads += 1;
+                                eprintln!("[xmbl-lite] REJECT malformed head gossip payload");
+                            }
+                        }
                     }
                     Ok(_) | Err(RecvError::Lagged(_)) => {}
                     Err(RecvError::Closed) => break,
@@ -509,9 +622,12 @@ impl LiteState {
         Ok(())
     }
 
-    /// Apply a head update heard over gossip and refresh every watched entry against the new head.
+    /// Authenticate a head heard over gossip against `trusted_validators`, order strictly by signed `height`,
+    /// and refresh every watched entry against the new authenticated head.
     pub fn on_head_gossip(&self, head: HeadCommitment) {
-        if !head.is_valid() {
+        if let Err(reason) = head.verify(&self.trusted_validators) {
+            self.lock().rejected_heads += 1;
+            eprintln!("[xmbl-lite] REJECT head gossip: {reason}");
             return;
         }
         let watched_keys: Vec<String> = {
@@ -544,9 +660,8 @@ impl LiteState {
         }
         let reg = self.registry.lock().unwrap_or_else(|p| p.into_inner());
         let now = now_ms();
-        let mut lite_ids = std::collections::HashSet::new();
+        let mut lite_ids = HashSet::new();
         for (_addr, p) in reg.live(xmbl_consensus::gossip::PRESENCE_TTL_MS, now) {
-            // A lite node advertises relay=true and no resource_caps (and no storage/validate/lead).
             let is_lite_peer = p.resource_caps.is_none()
                 && p.roles.get("relay") == Some(&json!(true))
                 && p.roles.get("storage") != Some(&json!(true))
@@ -592,30 +707,42 @@ impl LiteState {
     }
 
     fn fetch_head(&self) -> Result<HeadCommitment, String> {
+        if self.trusted_validators.is_empty() {
+            return Err("no trusted validator set configured for head verification".into());
+        }
         let peers = self.candidate_peers();
         if peers.is_empty() {
             return Err("no connected full peers to fetch head commitment from".into());
         }
-        let mut last_err = "no full peer returned a valid head commitment".to_string();
+        let mut last_err = "no full peer returned a valid signed head commitment".to_string();
         for peer in peers {
             match self.rpc(peer, json!({ "op": "head" })) {
                 Ok(resp) if resp.get("ok") == Some(&Value::Bool(true)) => {
-                    if let Ok(head) = serde_json::from_value::<HeadCommitment>(resp["head"].clone())
-                    {
-                        if head.is_valid() {
-                            let mut st = self.lock();
-                            let take = st
-                                .head
-                                .as_ref()
-                                .map_or(true, |cur| cur.is_superseded_by(&head));
-                            if take {
-                                st.head = Some(head.clone());
-                                st.persist();
+                    match serde_json::from_value::<HeadCommitment>(resp["head"].clone()) {
+                        Ok(head) => match head.verify(&self.trusted_validators) {
+                            Ok(()) => {
+                                let mut st = self.lock();
+                                let take = st
+                                    .head
+                                    .as_ref()
+                                    .map_or(true, |cur| cur.is_superseded_by(&head));
+                                if take {
+                                    st.head = Some(head.clone());
+                                    st.persist();
+                                }
+                                return Ok(st.head.clone().unwrap_or(head));
                             }
-                            return Ok(st.head.clone().unwrap_or(head));
+                            Err(reason) => {
+                                self.lock().rejected_heads += 1;
+                                eprintln!("[xmbl-lite] REJECT head from {peer}: {reason}");
+                                last_err = reason;
+                            }
+                        },
+                        Err(e) => {
+                            self.lock().rejected_heads += 1;
+                            last_err = format!("peer {peer} returned malformed head: {e}");
                         }
                     }
-                    last_err = format!("peer {peer} returned an invalid head commitment");
                 }
                 Ok(resp) => {
                     last_err = resp
@@ -680,7 +807,8 @@ impl LiteState {
     }
 
     /// Answer a client's `get_state { key }` request: returns a fresh cached entry if verified against the
-    /// current head, otherwise fetches `(value, proof)` from a full node and verifies against `head.state_root`.
+    /// current authenticated head, otherwise fetches `(value, proof)` from a full node and verifies against
+    /// `head.state_root`.
     pub fn get_state(&self, key: &str) -> Value {
         if key.is_empty() {
             return json!({ "ok": false, "error": "get_state requires a non-empty key" });
@@ -692,7 +820,7 @@ impl LiteState {
                 Err(e) => return json!({ "ok": false, "error": e }),
             },
         };
-        // Fast path: verified cache hit for current head.
+        // Fast path: verified cache hit for current authenticated head.
         {
             let mut st = self.lock();
             if let Some(entry) = st.entries.get(key).cloned() {
@@ -742,15 +870,96 @@ mod tests {
     use super::*;
     use xmbl_state_machine::verkle_tree::VerkleStateTree;
 
-    fn sample_head(root: &str, seq: u64) -> HeadCommitment {
-        HeadCommitment {
-            state_root: root.to_string(),
-            height: seq,
-            cubes: 0,
-            seq,
-            ts: 1_700_000_000_000 + seq,
-            peer_id: "12D3KooWTest".into(),
+    fn b64_encode(bytes: &[u8]) -> String {
+        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(T[((n >> 18) & 63) as usize] as char);
+            out.push(T[((n >> 12) & 63) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                T[((n >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                T[(n & 63) as usize] as char
+            } else {
+                '='
+            });
         }
+        out
+    }
+
+    fn test_keypair() -> (String, String, String) {
+        let (pk, sk) = mayo::keypair().unwrap();
+        let pk_b64 = b64_encode(&pk);
+        let sk_b64 = b64_encode(&sk);
+        let addr = address_of(&pk_b64).unwrap().0;
+        (addr, pk_b64, sk_b64)
+    }
+
+    #[test]
+    fn head_commitment_verifies_trusted_signature_and_rejects_forgeries() {
+        let (val_addr, val_pk, val_sk) = test_keypair();
+        let (rogue_addr, rogue_pk, rogue_sk) = test_keypair();
+        let trusted: HashSet<String> = HashSet::from([val_addr.clone()]);
+        let root = "ab".repeat(32);
+
+        let good = HeadCommitment::sign(
+            root.clone(),
+            5,
+            1,
+            1_700_000_000_000,
+            val_addr.clone(),
+            val_pk.clone(),
+            &val_sk,
+        )
+        .unwrap();
+        assert!(good.verify(&trusted).is_ok());
+
+        // Empty trusted set fails closed.
+        assert!(good.verify(&HashSet::new()).is_err());
+
+        // Non-validator signing with its own key (even at height u64::MAX) is rejected.
+        let rogue_head = HeadCommitment::sign(
+            root.clone(),
+            u64::MAX,
+            999,
+            1_700_000_000_001,
+            rogue_addr,
+            rogue_pk,
+            &rogue_sk,
+        )
+        .unwrap();
+        assert!(rogue_head.verify(&trusted).is_err());
+
+        // Tampering signed height invalidates the MAYO signature.
+        let mut tampered_height = good.clone();
+        tampered_height.height = u64::MAX;
+        assert!(tampered_height.verify(&trusted).is_err());
+
+        // Tampering state_root invalidates the MAYO signature.
+        let mut tampered_root = good.clone();
+        tampered_root.state_root = "cd".repeat(32);
+        assert!(tampered_root.verify(&trusted).is_err());
+
+        // Ordering is strictly by signed height.
+        let higher = HeadCommitment::sign(
+            "cd".repeat(32),
+            6,
+            1,
+            1_600_000_000_000, // earlier ts still supersedes because height is higher
+            val_addr,
+            val_pk,
+            &val_sk,
+        )
+        .unwrap();
+        assert!(good.is_superseded_by(&higher));
+        assert!(!higher.is_superseded_by(&good));
     }
 
     #[test]
@@ -793,11 +1002,24 @@ mod tests {
         let path = dir.join("lite-state.json");
         let _ = std::fs::remove_file(&path);
 
+        let (val_addr, val_pk, val_sk) = test_keypair();
+        let trusted: HashSet<String> = HashSet::from([val_addr.clone()]);
+
         let mut tree = VerkleStateTree::new();
         for i in 0..5 {
             tree.insert(&format!("k{i}"), json!({ "v": "a".repeat(256), "i": i }));
         }
         let root = tree.get_root();
+        let head = HeadCommitment::sign(
+            root.clone(),
+            1,
+            0,
+            1_700_000_000_001,
+            val_addr,
+            val_pk,
+            &val_sk,
+        )
+        .unwrap();
         let entry_of = |k: &str, t: &mut VerkleStateTree| WatchedEntry {
             key: k.to_string(),
             value: t.get(k).unwrap().clone(),
@@ -808,14 +1030,12 @@ mod tests {
             gen: 0,
         };
         let one_sz = Inner::entry_bytes(&entry_of("k0", &mut tree));
-        // Cap fits at most 2 entries.
         let cap = one_sz * 2 + 64;
-        let mut inner = Inner::load(path.clone(), cap);
-        inner.head = Some(sample_head(&root, 1));
+        let mut inner = Inner::load(path.clone(), cap, &trusted);
+        inner.head = Some(head);
 
         assert!(inner.insert_verified(entry_of("k0", &mut tree)));
         assert!(inner.insert_verified(entry_of("k1", &mut tree)));
-        // Touch k0 so k1 becomes least-recently-used.
         inner.touch("k0");
         assert!(inner.insert_verified(entry_of("k2", &mut tree)));
 
@@ -826,11 +1046,16 @@ mod tests {
         assert!(!inner.entries.contains_key("k1"), "LRU k1 was evicted");
         assert!(inner.evictions >= 1);
 
-        // Reloading from disk preserves head and entries within cap.
-        let reloaded = Inner::load(path.clone(), cap);
+        // Reloading with the same trusted validator set preserves head and entries within cap.
+        let reloaded = Inner::load(path.clone(), cap, &trusted);
         assert_eq!(reloaded.head.as_ref().unwrap().state_root, root);
         assert!(reloaded.total_bytes <= cap);
         assert_eq!(reloaded.entries.len(), 2);
+
+        // Reloading with an empty/different trusted validator set rejects the persisted head.
+        let untrusted = Inner::load(path.clone(), cap, &HashSet::new());
+        assert!(untrusted.head.is_none());
+        assert!(untrusted.entries.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
