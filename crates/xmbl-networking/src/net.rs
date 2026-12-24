@@ -32,8 +32,10 @@
 pub use crate::stream::{
     AlreadyRegistered, Control, IncomingStreams, OpenStreamError, MAX_YAMUX_STREAMS,
 };
+use futures::io::{AsyncRead, AsyncWrite};
 use futures::StreamExt;
 use libp2p::core::transport::{ListenerId, PortUse};
+use libp2p::core::upgrade::{InboundConnectionUpgrade, OutboundConnectionUpgrade, UpgradeInfo};
 use libp2p::core::Endpoint;
 use libp2p::swarm::behaviour::toggle::Toggle;
 use libp2p::swarm::derive_prelude::Either;
@@ -47,9 +49,14 @@ pub use libp2p::{
     identity::Keypair, identity::PublicKey, multiaddr::Protocol, Multiaddr, PeerId, Stream,
     StreamProtocol,
 };
+use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::{broadcast::error as broadcast_err, mpsc, oneshot, Notify};
 
@@ -121,6 +128,12 @@ pub struct NodeOptions {
     pub autonat_only_global_ips: bool,
     /// Delay before AutoNAT starts its first automatic probe.
     pub autonat_boot_delay: Duration,
+    /// Enable DCUtR direct hole-punching upgrades for relayed connections. Default `true`; tests simulating
+    /// symmetric NAT set `false` on a test peer so traffic stays on `/p2p-circuit`.
+    pub dcutr: bool,
+    /// Optional per-circuit byte limit when `relay_server` is enabled; defaults to `XMBL_RELAY_DATA_LIMIT`
+    /// (or libp2p's 128 KiB when unset).
+    pub relay_data_limit: Option<u64>,
 }
 
 /// The mesh's own Kademlia protocol, the JS `XMBL_KAD_PROTOCOL`.
@@ -142,6 +155,8 @@ impl Default for NodeOptions {
             dial_discovered_only: None,
             autonat_only_global_ips: true,
             autonat_boot_delay: Duration::from_secs(15),
+            dcutr: true,
+            relay_data_limit: relay_data_limit(),
         }
     }
 }
@@ -337,15 +352,665 @@ where
     }
 }
 
+/// Topics that are point-to-point by nature and must never be re-forwarded over gossip.
+/// Local subscribers still receive them, while gossipsub immediately removes them from `mcache`
+/// (`MessageAcceptance::Ignore`) without forwarding or penalising the sender.
+pub fn is_no_forward_topic(topic: &str) -> bool {
+    matches!(topic, "sync:list" | "sync:cube")
+}
+
+/// Consensus-critical topics (`consensus:*` and `xmbl:head`) exempted from the bulk per-peer
+/// outbound queue drop so sync/app congestion can never starve XPC consensus or lite head updates.
+pub fn is_priority_topic(topic: &str) -> bool {
+    topic.starts_with("consensus:") || topic == "xmbl:head"
+}
+
+/// Default per-peer outbound gossipsub queue cap (messages). Prevents slow or circuit-relayed
+/// peers from piling up unbounded `Publish`/`Forward` RPCs inside `libp2p-gossipsub`'s unbounded
+/// `handler.send_queue`.
+pub const GOSSIPSUB_PEER_QUEUE_MAX_MSGS: usize = 64;
+/// Default per-peer outbound gossipsub queue cap (bytes).
+pub const GOSSIPSUB_PEER_QUEUE_MAX_BYTES: usize = 2 * 1024 * 1024;
+const GOSSIPSUB_MAX_TRACKED_TOPICS: usize = 64;
+
+fn gossipsub_peer_queue_limits() -> (usize, usize) {
+    let max_msgs = std::env::var("XMBL_GOSSIPSUB_PEER_QUEUE_MAX_MSGS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(4, 4096))
+        .unwrap_or(GOSSIPSUB_PEER_QUEUE_MAX_MSGS);
+    let max_bytes = std::env::var("XMBL_GOSSIPSUB_PEER_QUEUE_MAX_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(64 * 1024, 32 * 1024 * 1024))
+        .unwrap_or(GOSSIPSUB_PEER_QUEUE_MAX_BYTES);
+    (max_msgs, max_bytes)
+}
+
+/// Per-peer atomic counters of actual encrypted bytes flushed to the underlying TCP / WebSocket /
+/// circuit-relay stream via [`MeteredNoise`]. Used by [`BoundedGossipsub`] to measure real wire
+/// drain rate per peer without throttling fast links.
+#[derive(Clone, Default)]
+struct PeerWireCounters(Arc<Mutex<HashMap<PeerId, Arc<AtomicU64>>>>);
+
+impl PeerWireCounters {
+    fn counter(&self, peer: PeerId) -> Arc<AtomicU64> {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(peer)
+            .or_insert_with(|| Arc::new(AtomicU64::new(0)))
+            .clone()
+    }
+
+    fn read(&self, peer: &PeerId) -> u64 {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(peer)
+            .map_or(0, |c| c.load(AtomicOrdering::Relaxed))
+    }
+
+    fn remove(&self, peer: &PeerId) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(peer);
+    }
+}
+
+/// Async stream wrapper that counts actual outbound bytes accepted by the underlying transport.
+struct MeteredIo<T> {
+    inner: T,
+    tx_bytes: Arc<AtomicU64>,
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for MeteredIo<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+
+    fn poll_read_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &mut [std::io::IoSliceMut<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_read_vectored(cx, bufs)
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for MeteredIo<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let res = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &res {
+            self.tx_bytes.fetch_add(*n as u64, AtomicOrdering::Relaxed);
+        }
+        res
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let res = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        if let Poll::Ready(Ok(n)) = &res {
+            self.tx_bytes.fetch_add(*n as u64, AtomicOrdering::Relaxed);
+        }
+        res
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_close(cx)
+    }
+}
+
+/// Noise security upgrade that wraps each negotiated connection stream in [`MeteredIo`].
+#[derive(Clone)]
+struct MeteredNoise {
+    inner: noise::Config,
+    counters: PeerWireCounters,
+}
+
+impl MeteredNoise {
+    fn new(inner: noise::Config, counters: PeerWireCounters) -> Self {
+        Self { inner, counters }
+    }
+}
+
+impl UpgradeInfo for MeteredNoise {
+    type Info = <noise::Config as UpgradeInfo>::Info;
+    type InfoIter = <noise::Config as UpgradeInfo>::InfoIter;
+
+    fn protocol_info(&self) -> Self::InfoIter {
+        self.inner.protocol_info()
+    }
+}
+
+impl<T> InboundConnectionUpgrade<T> for MeteredNoise
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    type Output = (PeerId, MeteredIo<noise::Output<T>>);
+    type Error = noise::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Output, Self::Error>> + Send>>;
+
+    fn upgrade_inbound(self, socket: T, info: Self::Info) -> Self::Future {
+        let counters = self.counters;
+        let fut = self.inner.upgrade_inbound(socket, info);
+        Box::pin(async move {
+            let (peer, io) = fut.await?;
+            let tx_bytes = counters.counter(peer);
+            Ok((
+                peer,
+                MeteredIo {
+                    inner: io,
+                    tx_bytes,
+                },
+            ))
+        })
+    }
+}
+
+impl<T> OutboundConnectionUpgrade<T> for MeteredNoise
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    type Output = (PeerId, MeteredIo<noise::Output<T>>);
+    type Error = noise::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Output, Self::Error>> + Send>>;
+
+    fn upgrade_outbound(self, socket: T, info: Self::Info) -> Self::Future {
+        let counters = self.counters;
+        let fut = self.inner.upgrade_outbound(socket, info);
+        Box::pin(async move {
+            let (peer, io) = fut.await?;
+            let tx_bytes = counters.counter(peer);
+            Ok((
+                peer,
+                MeteredIo {
+                    inner: io,
+                    tx_bytes,
+                },
+            ))
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GossipEventKind {
+    Publish,
+    Forward,
+    Control,
+}
+
+/// Zero-allocation prefix probe for `libp2p_gossipsub::HandlerIn`'s `Debug` representation.
+/// Captures only the first 24 bytes (enough to distinguish `Message(Publish..`, `Message(Forward..`,
+/// and control/mesh events) and stops formatting immediately so payloads are never traversed.
+struct PrefixProbe {
+    buf: [u8; 24],
+    len: usize,
+}
+
+impl std::fmt::Write for PrefixProbe {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let rem = self.buf.len() - self.len;
+        if rem == 0 {
+            return Err(std::fmt::Error);
+        }
+        let n = s.len().min(rem);
+        self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+        self.len += n;
+        if self.len >= self.buf.len() {
+            Err(std::fmt::Error)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn classify_gossipsub_event<E: std::fmt::Debug>(event: &E) -> GossipEventKind {
+    use std::fmt::Write as _;
+    let mut probe = PrefixProbe {
+        buf: [0; 24],
+        len: 0,
+    };
+    let _ = write!(&mut probe, "{event:?}");
+    let prefix = &probe.buf[..probe.len];
+    if prefix.starts_with(b"Message(Publish(") {
+        GossipEventKind::Publish
+    } else if prefix.starts_with(b"Message(Forward(") {
+        GossipEventKind::Forward
+    } else {
+        GossipEventKind::Control
+    }
+}
+
+#[derive(Default)]
+struct PeerGossipQueue {
+    in_flight: VecDeque<usize>,
+    in_flight_bytes: usize,
+    last_wire_tx: u64,
+    sent_msgs: u64,
+    sent_bytes: u64,
+    dropped_msgs: u64,
+    dropped_bytes: u64,
+}
+
+impl PeerGossipQueue {
+    fn new(wire_tx_now: u64) -> Self {
+        Self {
+            last_wire_tx: wire_tx_now,
+            ..Self::default()
+        }
+    }
+
+    fn reconcile(&mut self, wire_tx_now: u64) {
+        let mut drained = wire_tx_now.saturating_sub(self.last_wire_tx) as usize;
+        self.last_wire_tx = wire_tx_now;
+        while drained > 0 {
+            let Some(front) = self.in_flight.front_mut() else {
+                break;
+            };
+            if drained >= *front {
+                drained -= *front;
+                self.in_flight_bytes = self.in_flight_bytes.saturating_sub(*front);
+                self.in_flight.pop_front();
+            } else {
+                *front -= drained;
+                self.in_flight_bytes = self.in_flight_bytes.saturating_sub(drained);
+                drained = 0;
+            }
+        }
+        if self.in_flight.is_empty() && self.in_flight.capacity() > 64 {
+            self.in_flight.shrink_to_fit();
+        }
+    }
+
+    fn try_admit(
+        &mut self,
+        msg_bytes: usize,
+        priority: bool,
+        max_msgs: usize,
+        max_bytes: usize,
+    ) -> bool {
+        if !priority
+            && (self.in_flight.len() >= max_msgs
+                || (self.in_flight_bytes.saturating_add(msg_bytes) > max_bytes
+                    && !self.in_flight.is_empty()))
+        {
+            self.dropped_msgs = self.dropped_msgs.saturating_add(1);
+            self.dropped_bytes = self.dropped_bytes.saturating_add(msg_bytes as u64);
+            return false;
+        }
+        self.in_flight.push_back(msg_bytes);
+        self.in_flight_bytes = self.in_flight_bytes.saturating_add(msg_bytes);
+        self.sent_msgs = self.sent_msgs.saturating_add(1);
+        self.sent_bytes = self.sent_bytes.saturating_add(msg_bytes as u64);
+        true
+    }
+}
+
+#[derive(Default)]
+struct TopicTelemetry {
+    published_msgs: u64,
+    published_bytes: u64,
+    forwarded_msgs: u64,
+    forwarded_bytes: u64,
+    blocked_forward_msgs: u64,
+    blocked_forward_bytes: u64,
+}
+
+/// Wraps [`gossipsub::Behaviour`] with a hard per-peer outbound queue cap (reconciled against real
+/// socket TX bytes from [`MeteredNoise`]) and live counters for `debug.mem`.
+struct BoundedGossipsub {
+    inner: gossipsub::Behaviour,
+    wire_tx: PeerWireCounters,
+    max_transmit_size: usize,
+    max_msgs: usize,
+    max_bytes: usize,
+    peers: HashMap<PeerId, PeerGossipQueue>,
+    /// `(estimated_bytes, is_priority)` of the Publish/Forward RPCs just pushed into `inner`.
+    pending_rpc: Option<(usize, bool)>,
+    published_msgs: u64,
+    published_bytes: u64,
+    forwarded_msgs: u64,
+    forwarded_bytes: u64,
+    blocked_forward_msgs: u64,
+    blocked_forward_bytes: u64,
+    priority_sent_msgs: u64,
+    dropped_peer_msgs: u64,
+    dropped_peer_bytes: u64,
+    by_topic: HashMap<String, TopicTelemetry>,
+}
+
+impl BoundedGossipsub {
+    fn new(
+        inner: gossipsub::Behaviour,
+        wire_tx: PeerWireCounters,
+        max_transmit_size: usize,
+    ) -> Self {
+        let (max_msgs, max_bytes) = gossipsub_peer_queue_limits();
+        Self {
+            inner,
+            wire_tx,
+            max_transmit_size,
+            max_msgs,
+            max_bytes,
+            peers: HashMap::new(),
+            pending_rpc: None,
+            published_msgs: 0,
+            published_bytes: 0,
+            forwarded_msgs: 0,
+            forwarded_bytes: 0,
+            blocked_forward_msgs: 0,
+            blocked_forward_bytes: 0,
+            priority_sent_msgs: 0,
+            dropped_peer_msgs: 0,
+            dropped_peer_bytes: 0,
+            by_topic: HashMap::new(),
+        }
+    }
+
+    fn topic_entry(&mut self, topic: &str) -> Option<&mut TopicTelemetry> {
+        if !self.by_topic.contains_key(topic) && self.by_topic.len() >= GOSSIPSUB_MAX_TRACKED_TOPICS
+        {
+            return None;
+        }
+        Some(self.by_topic.entry(topic.to_string()).or_default())
+    }
+
+    fn subscribe(
+        &mut self,
+        topic: &gossipsub::IdentTopic,
+    ) -> Result<bool, gossipsub::SubscriptionError> {
+        self.inner.subscribe(topic)
+    }
+
+    fn unsubscribe(
+        &mut self,
+        topic: &gossipsub::IdentTopic,
+    ) -> Result<bool, gossipsub::PublishError> {
+        self.inner.unsubscribe(topic)
+    }
+
+    fn publish(
+        &mut self,
+        topic: gossipsub::IdentTopic,
+        data: Vec<u8>,
+    ) -> Result<gossipsub::MessageId, gossipsub::PublishError> {
+        let topic_str = topic.to_string();
+        let data_len = data.len();
+        let rpc_bytes = data_len + topic_str.len() + 128;
+        self.pending_rpc = Some((rpc_bytes, is_priority_topic(&topic_str)));
+        let res = self.inner.publish(topic, data);
+        if res.is_ok() {
+            self.published_msgs = self.published_msgs.saturating_add(1);
+            self.published_bytes = self.published_bytes.saturating_add(data_len as u64);
+            if let Some(t) = self.topic_entry(&topic_str) {
+                t.published_msgs = t.published_msgs.saturating_add(1);
+                t.published_bytes = t.published_bytes.saturating_add(data_len as u64);
+            }
+        } else {
+            self.pending_rpc = None;
+        }
+        res
+    }
+
+    fn report_validation(
+        &mut self,
+        message_id: &gossipsub::MessageId,
+        propagation_source: &PeerId,
+        acceptance: gossipsub::MessageAcceptance,
+        topic: &str,
+        data_len: usize,
+    ) {
+        let rpc_bytes = data_len + topic.len() + 128;
+        let is_accept = matches!(acceptance, gossipsub::MessageAcceptance::Accept);
+        let is_ignore = matches!(acceptance, gossipsub::MessageAcceptance::Ignore);
+        if is_accept {
+            self.pending_rpc = Some((rpc_bytes, is_priority_topic(topic)));
+        }
+        let ok = self
+            .inner
+            .report_message_validation_result(message_id, propagation_source, acceptance)
+            .unwrap_or(false);
+        if is_accept {
+            if ok {
+                self.forwarded_msgs = self.forwarded_msgs.saturating_add(1);
+                self.forwarded_bytes = self.forwarded_bytes.saturating_add(data_len as u64);
+                if let Some(t) = self.topic_entry(topic) {
+                    t.forwarded_msgs = t.forwarded_msgs.saturating_add(1);
+                    t.forwarded_bytes = t.forwarded_bytes.saturating_add(data_len as u64);
+                }
+            } else {
+                self.pending_rpc = None;
+            }
+        } else if is_ignore {
+            self.blocked_forward_msgs = self.blocked_forward_msgs.saturating_add(1);
+            self.blocked_forward_bytes = self.blocked_forward_bytes.saturating_add(data_len as u64);
+            if let Some(t) = self.topic_entry(topic) {
+                t.blocked_forward_msgs = t.blocked_forward_msgs.saturating_add(1);
+                t.blocked_forward_bytes = t.blocked_forward_bytes.saturating_add(data_len as u64);
+            }
+        }
+    }
+
+    fn all_peers(&self) -> impl Iterator<Item = (&PeerId, Vec<&gossipsub::TopicHash>)> {
+        self.inner.all_peers()
+    }
+
+    fn mem_stats(&mut self) -> Value {
+        let mut peers_map = Map::new();
+        let mut total_queued_msgs: usize = 0;
+        let mut total_queued_bytes: usize = 0;
+        for (peer_id, pq) in &mut self.peers {
+            let wire_now = self.wire_tx.read(peer_id);
+            pq.reconcile(wire_now);
+            total_queued_msgs = total_queued_msgs.saturating_add(pq.in_flight.len());
+            total_queued_bytes = total_queued_bytes.saturating_add(pq.in_flight_bytes);
+            peers_map.insert(
+                peer_id.to_string(),
+                json!({
+                    "queued_msgs": pq.in_flight.len(),
+                    "queued_bytes": pq.in_flight_bytes,
+                    "sent_msgs": pq.sent_msgs,
+                    "sent_bytes": pq.sent_bytes,
+                    "dropped_msgs": pq.dropped_msgs,
+                    "dropped_bytes": pq.dropped_bytes,
+                    "wire_tx_bytes": wire_now,
+                }),
+            );
+        }
+        let mut topics_map = Map::new();
+        for (topic, t) in &self.by_topic {
+            topics_map.insert(
+                topic.clone(),
+                json!({
+                    "published_msgs": t.published_msgs,
+                    "published_bytes": t.published_bytes,
+                    "forwarded_msgs": t.forwarded_msgs,
+                    "forwarded_bytes": t.forwarded_bytes,
+                    "blocked_forward_msgs": t.blocked_forward_msgs,
+                    "blocked_forward_bytes": t.blocked_forward_bytes,
+                }),
+            );
+        }
+        json!({
+            "max_transmit_size": self.max_transmit_size,
+            "peer_queue_max_msgs": self.max_msgs,
+            "peer_queue_max_bytes": self.max_bytes,
+            "published_msgs": self.published_msgs,
+            "published_bytes": self.published_bytes,
+            "forwarded_msgs": self.forwarded_msgs,
+            "forwarded_bytes": self.forwarded_bytes,
+            "blocked_forward_msgs": self.blocked_forward_msgs,
+            "blocked_forward_bytes": self.blocked_forward_bytes,
+            "priority_topics": ["consensus:*", "xmbl:head"],
+            "priority_sent_msgs": self.priority_sent_msgs,
+            "dropped_peer_msgs": self.dropped_peer_msgs,
+            "dropped_peer_bytes": self.dropped_peer_bytes,
+            "peer_count": peers_map.len(),
+            "total_peer_queued_msgs": total_queued_msgs,
+            "total_peer_queued_bytes": total_queued_bytes,
+            "peers": peers_map,
+            "by_topic": topics_map,
+        })
+    }
+}
+
+impl NetworkBehaviour for BoundedGossipsub {
+    type ConnectionHandler = THandler<gossipsub::Behaviour>;
+    type ToSwarm = gossipsub::Event;
+
+    fn handle_pending_inbound_connection(
+        &mut self,
+        connection_id: ConnectionId,
+        local_addr: &Multiaddr,
+        remote_addr: &Multiaddr,
+    ) -> Result<(), ConnectionDenied> {
+        self.inner
+            .handle_pending_inbound_connection(connection_id, local_addr, remote_addr)
+    }
+
+    fn handle_established_inbound_connection(
+        &mut self,
+        connection_id: ConnectionId,
+        peer: PeerId,
+        local_addr: &Multiaddr,
+        remote_addr: &Multiaddr,
+    ) -> Result<THandler<Self>, ConnectionDenied> {
+        self.inner.handle_established_inbound_connection(
+            connection_id,
+            peer,
+            local_addr,
+            remote_addr,
+        )
+    }
+
+    fn handle_pending_outbound_connection(
+        &mut self,
+        connection_id: ConnectionId,
+        maybe_peer: Option<PeerId>,
+        addresses: &[Multiaddr],
+        effective_role: Endpoint,
+    ) -> Result<Vec<Multiaddr>, ConnectionDenied> {
+        self.inner.handle_pending_outbound_connection(
+            connection_id,
+            maybe_peer,
+            addresses,
+            effective_role,
+        )
+    }
+
+    fn handle_established_outbound_connection(
+        &mut self,
+        connection_id: ConnectionId,
+        peer: PeerId,
+        addr: &Multiaddr,
+        role_override: Endpoint,
+        port_use: PortUse,
+    ) -> Result<THandler<Self>, ConnectionDenied> {
+        self.inner.handle_established_outbound_connection(
+            connection_id,
+            peer,
+            addr,
+            role_override,
+            port_use,
+        )
+    }
+
+    fn on_swarm_event(&mut self, event: FromSwarm) {
+        if let FromSwarm::ConnectionClosed(c) = &event {
+            if c.remaining_established == 0 {
+                self.peers.remove(&c.peer_id);
+                self.wire_tx.remove(&c.peer_id);
+            }
+        }
+        self.inner.on_swarm_event(event);
+    }
+
+    fn on_connection_handler_event(
+        &mut self,
+        peer_id: PeerId,
+        connection_id: ConnectionId,
+        event: THandlerOutEvent<Self>,
+    ) {
+        self.inner
+            .on_connection_handler_event(peer_id, connection_id, event);
+    }
+
+    fn poll(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<ToSwarm<Self::ToSwarm, THandlerInEvent<Self>>> {
+        loop {
+            match self.inner.poll(cx) {
+                Poll::Ready(ToSwarm::NotifyHandler {
+                    peer_id,
+                    handler,
+                    event,
+                }) => match classify_gossipsub_event(&event) {
+                    GossipEventKind::Control => {
+                        return Poll::Ready(ToSwarm::NotifyHandler {
+                            peer_id,
+                            handler,
+                            event,
+                        });
+                    }
+                    GossipEventKind::Publish | GossipEventKind::Forward => {
+                        let (msg_bytes, priority) = self.pending_rpc.unwrap_or((4096, false));
+                        let wire_now = self.wire_tx.read(&peer_id);
+                        let pq = self
+                            .peers
+                            .entry(peer_id)
+                            .or_insert_with(|| PeerGossipQueue::new(wire_now));
+                        pq.reconcile(wire_now);
+                        if !pq.try_admit(msg_bytes, priority, self.max_msgs, self.max_bytes) {
+                            self.dropped_peer_msgs = self.dropped_peer_msgs.saturating_add(1);
+                            self.dropped_peer_bytes =
+                                self.dropped_peer_bytes.saturating_add(msg_bytes as u64);
+                            continue;
+                        }
+                        if priority {
+                            self.priority_sent_msgs = self.priority_sent_msgs.saturating_add(1);
+                        }
+                        return Poll::Ready(ToSwarm::NotifyHandler {
+                            peer_id,
+                            handler,
+                            event,
+                        });
+                    }
+                },
+                Poll::Pending => {
+                    self.pending_rpc = None;
+                    return Poll::Pending;
+                }
+                other => return other,
+            }
+        }
+    }
+}
+
 #[derive(NetworkBehaviour)]
 struct Behaviour {
     identify: identify::Behaviour,
     ping: ping::Behaviour,
     stream: crate::stream::Behaviour,
-    pubsub: gossipsub::Behaviour,
+    pubsub: BoundedGossipsub,
     relay: Toggle<GuardEither<relay::Behaviour>>,
     relay_client: GuardEither<relay::client::Behaviour>,
-    dcutr: GuardEither<dcutr::Behaviour>,
+    dcutr: Toggle<GuardEither<dcutr::Behaviour>>,
     kad: kad::Behaviour<kad::store::MemoryStore>,
     mdns: Toggle<mdns::tokio::Behaviour>,
     autonat: autonat::Behaviour,
@@ -457,6 +1122,7 @@ fn ws_tls() -> std::io::Result<libp2p::websocket::tls::Config> {
 /// yamux, as the TCP transport is.
 fn ws_transport(
     key: &Keypair,
+    wire_tx: PeerWireCounters,
 ) -> std::io::Result<
     impl libp2p::Transport<
             Output = (
@@ -477,7 +1143,10 @@ fn ws_transport(
     let tcp = libp2p::tcp::tokio::Transport::new(tcp::Config::default().nodelay(true));
     let mut ws = libp2p::websocket::WsConfig::new(libp2p::dns::tokio::Transport::system(tcp)?);
     ws.set_tls_config(ws_tls()?);
-    let noise = noise::Config::new(key).map_err(std::io::Error::other)?;
+    let noise = MeteredNoise::new(
+        noise::Config::new(key).map_err(std::io::Error::other)?,
+        wire_tx,
+    );
     Ok(ws
         .upgrade(libp2p::core::upgrade::Version::V1Lazy)
         .authenticate(noise)
@@ -524,8 +1193,16 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// The largest pubsub message, as the JS node reads it (libp2p's 4 MiB frame).
-pub const MAX_PUBSUB_BYTES: usize = 4 << 20;
+/// Default maximum gossipsub transmit frame size (1 MiB, tightened from 4 MiB; override via `XMBL_MAX_PUBSUB_BYTES`).
+pub const MAX_PUBSUB_BYTES: usize = 1 << 20;
+
+fn max_pubsub_bytes() -> usize {
+    std::env::var("XMBL_MAX_PUBSUB_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(64 * 1024, 4 << 20))
+        .unwrap_or(MAX_PUBSUB_BYTES)
+}
 
 /// A pubsub message the node received on a topic it is subscribed to.
 #[derive(Debug, Clone)]
@@ -552,8 +1229,8 @@ pub struct NatProbeOutcome {
 /// Per-subscriber pubsub queue limits: drops oldest on overflow (`RecvError::Lagged`) and frees every
 /// `PubsubMessage` immediately when popped by subscribers (unlike `tokio::sync::broadcast`, which pins all
 /// ring-buffer slots in RAM until overwritten thousands of messages later).
-const PUBSUB_SUB_MAX_MSGS: usize = 256;
-const PUBSUB_SUB_MAX_BYTES: usize = 16 * 1024 * 1024;
+const PUBSUB_SUB_MAX_MSGS: usize = 128;
+const PUBSUB_SUB_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Default)]
 struct SubQueue {
@@ -644,6 +1321,45 @@ impl PubsubHub {
             sub.state.notify.notify_waiters();
         }
     }
+
+    fn mem_stats(&self) -> Value {
+        let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        inner.subs.retain(|s| Arc::strong_count(&s.state) > 1);
+        let mut queues = Vec::with_capacity(inner.subs.len());
+        let mut total_msgs: usize = 0;
+        let mut total_bytes: usize = 0;
+        for sub in &inner.subs {
+            let q = sub.state.q.lock().unwrap_or_else(|e| e.into_inner());
+            let msgs = q.items.len();
+            let bytes = q.bytes;
+            let lagged = q.lagged;
+            drop(q);
+            total_msgs = total_msgs.saturating_add(msgs);
+            total_bytes = total_bytes.saturating_add(bytes);
+            let topics = match &sub.topics {
+                Some(set) => {
+                    let mut v: Vec<&str> = set.iter().map(String::as_str).collect();
+                    v.sort_unstable();
+                    json!(v)
+                }
+                None => json!("*"),
+            };
+            queues.push(json!({
+                "topics": topics,
+                "msgs": msgs,
+                "bytes": bytes,
+                "lagged": lagged,
+            }));
+        }
+        json!({
+            "subscriber_count": queues.len(),
+            "total_msgs": total_msgs,
+            "total_bytes": total_bytes,
+            "max_msgs_per_sub": PUBSUB_SUB_MAX_MSGS,
+            "max_bytes_per_sub": PUBSUB_SUB_MAX_BYTES,
+            "queues": queues,
+        })
+    }
 }
 
 /// A receiver of pubsub messages from [`NetNode::messages`] or [`NetNode::messages_for`]. Pops each
@@ -661,6 +1377,9 @@ impl PubsubReceiver {
         }
         if let Some((msg, sz)) = q.items.pop_front() {
             q.bytes = q.bytes.saturating_sub(sz);
+            if q.items.is_empty() && q.items.capacity() > 64 {
+                q.items.shrink_to_fit();
+            }
             return Ok(msg);
         }
         if q.closed {
@@ -713,6 +1432,7 @@ enum Cmd {
     Unsubscribe(String, oneshot::Sender<()>),
     Publish(String, Vec<u8>, oneshot::Sender<Result<(), String>>),
     TopicPeers(String, oneshot::Sender<Vec<PeerId>>),
+    MemStats(oneshot::Sender<Value>),
     Shutdown,
 }
 
@@ -942,6 +1662,15 @@ impl NetNode {
         self.ask(|tx| Cmd::TopicPeers(topic.to_string(), tx)).await
     }
 
+    /// Snapshot of `PubsubHub` queues and `BoundedGossipsub` per-peer queues & counters for `debug.mem`.
+    pub async fn mem_stats(&self) -> Result<Value, String> {
+        let gossipsub = self.ask(Cmd::MemStats).await?;
+        Ok(json!({
+            "pubsub_hub": self.inbox.mem_stats(),
+            "gossipsub": gossipsub,
+        }))
+    }
+
     /// A receiver of every pubsub message from now on, on every subscribed topic. Each message is popped from a
     /// bounded drop-on-consume queue (256 messages / 16 MiB cap); falling behind returns `RecvError::Lagged`.
     pub fn messages(&self) -> PubsubReceiver {
@@ -975,11 +1704,15 @@ async fn run(
         let _ = ready.send(Err(e));
     };
     let ws_key = key.clone();
+    let wire_tx = PeerWireCounters::default();
+    let tcp_wire_tx = wire_tx.clone();
     let swarm = libp2p::SwarmBuilder::with_existing_identity(key)
         .with_tokio()
         .with_tcp(
             tcp::Config::default().nodelay(true),
-            noise::Config::new,
+            move |k: &Keypair| {
+                Ok::<_, noise::Error>(MeteredNoise::new(noise::Config::new(k)?, tcp_wire_tx))
+            },
             yamux_config,
         );
     let swarm = match swarm {
@@ -988,7 +1721,7 @@ async fn run(
     };
     // WebSockets over DNS-resolving TCP: the DNS name stays in the address the WebSocket transport sees, so it is
     // the TLS server name of a `/wss` or `/tls/ws` dial.
-    let ws = match ws_transport(&ws_key) {
+    let ws = match ws_transport(&ws_key, wire_tx.clone()) {
         Ok(t) => t,
         Err(e) => return fail(format!("websocket transport: {e}")),
     };
@@ -996,29 +1729,46 @@ async fn run(
         Ok(s) => s,
         Err(e) => return fail(format!("websocket transport: {e}")),
     };
-    let swarm = match swarm.with_relay_client(noise::Config::new, yamux_config) {
+    let relay_wire_tx = wire_tx.clone();
+    let swarm = match swarm.with_relay_client(
+        move |k: &Keypair| {
+            Ok::<_, noise::Error>(MeteredNoise::new(noise::Config::new(k)?, relay_wire_tx))
+        },
+        yamux_config,
+    ) {
         Ok(s) => s,
         Err(e) => return fail(e.to_string()),
     };
     let agent = opts.agent.clone();
     let relay_server = opts.relay_server;
+    let relay_limit = opts.relay_data_limit;
     let use_mdns = opts.mdns;
+    let use_dcutr = opts.dcutr;
     let autonat_only_global = opts.autonat_only_global_ips;
     let autonat_boot_delay = opts.autonat_boot_delay;
+    let pubsub_wire_tx = wire_tx.clone();
     let swarm = swarm.with_behaviour(|k, relay_client| {
         // Floodsub peers (the JS node) take every message on a topic they subscribe to, and every message is signed
         // by its publisher: the JS floodsub drops an unsigned one. Message ids are publisher + seqno, as floodsub's.
+        // `validate_messages()` lets us explicitly block gossip forwarding of point-to-point sync topics
+        // (`sync:list`, `sync:cube`) while forwarding mesh topics normally.
+        let max_tx = max_pubsub_bytes();
         let cfg = gossipsub::ConfigBuilder::default()
             .support_floodsub()
             .flood_publish(true)
             .validation_mode(gossipsub::ValidationMode::Strict)
-            .max_transmit_size(MAX_PUBSUB_BYTES)
+            .validate_messages()
+            .max_transmit_size(max_tx)
             .history_length(3)
             .history_gossip(2)
+            .duplicate_cache_time(Duration::from_secs(30))
             .build()
             .map_err(|e| e.to_string())?;
-        let pubsub =
-            gossipsub::Behaviour::new(gossipsub::MessageAuthenticity::Signed(k.clone()), cfg)?;
+        let pubsub = BoundedGossipsub::new(
+            gossipsub::Behaviour::new(gossipsub::MessageAuthenticity::Signed(k.clone()), cfg)?,
+            pubsub_wire_tx,
+            max_tx,
+        );
         let an_cfg = autonat::Config {
             boot_delay: autonat_boot_delay,
             retry_interval: Duration::from_secs(5),
@@ -1037,11 +1787,13 @@ async fn run(
             relay: Toggle::from(relay_server.then(|| {
                 GuardEither::new(relay::Behaviour::new(
                     k.public().to_peer_id(),
-                    relay_config(relay_data_limit()),
+                    relay_config(relay_limit),
                 ))
             })),
             relay_client: GuardEither::new(relay_client),
-            dcutr: GuardEither::new(dcutr::Behaviour::new(k.public().to_peer_id())),
+            dcutr: Toggle::from(
+                use_dcutr.then(|| GuardEither::new(dcutr::Behaviour::new(k.public().to_peer_id()))),
+            ),
             kad: {
                 let id = k.public().to_peer_id();
                 let cfg = kad::Config::new(StreamProtocol::new(XMBL_KAD_PROTOCOL));
@@ -1348,6 +2100,9 @@ async fn run(
                     let _ = tx.send(swarm.behaviour().pubsub.all_peers()
                         .filter(|(_, ts)| ts.contains(&&hash)).map(|(p, _)| *p).collect());
                 }
+                Some(Cmd::MemStats(tx)) => {
+                    let _ = tx.send(swarm.behaviour_mut().pubsub.mem_stats());
+                }
             },
             ev = swarm.select_next_some() => match ev {
                 SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, num_established, .. } => {
@@ -1388,9 +2143,27 @@ async fn run(
                         }
                     }
                 }
-                SwarmEvent::Behaviour(BehaviourEvent::Pubsub(gossipsub::Event::Message { propagation_source, message, .. })) => {
+                SwarmEvent::Behaviour(BehaviourEvent::Pubsub(gossipsub::Event::Message {
+                    propagation_source,
+                    message_id,
+                    message,
+                })) => {
+                    let topic = message.topic.into_string();
+                    let data_len = message.data.len();
+                    let acceptance = if is_no_forward_topic(&topic) {
+                        gossipsub::MessageAcceptance::Ignore
+                    } else {
+                        gossipsub::MessageAcceptance::Accept
+                    };
+                    swarm.behaviour_mut().pubsub.report_validation(
+                        &message_id,
+                        &propagation_source,
+                        acceptance,
+                        &topic,
+                        data_len,
+                    );
                     inbox.send(PubsubMessage {
-                        topic: message.topic.into_string(),
+                        topic,
                         from: message.source,
                         via: propagation_source,
                         data: message.data,
@@ -1864,5 +2637,209 @@ mod tests {
             guarded.record(ConnectionId::new_unchecked(i), true);
         }
         assert!(guarded.is_left.len() <= GUARD_EITHER_MAX_CONNS);
+    }
+
+    #[test]
+    fn peer_gossip_queue_caps_and_reconciles_on_wire_drain() {
+        assert!(is_no_forward_topic("sync:list"));
+        assert!(is_no_forward_topic("sync:cube"));
+        assert!(!is_no_forward_topic("sync:digest"));
+        assert!(!is_no_forward_topic("consensus:raw_tx"));
+        assert!(is_priority_topic("consensus:raw_tx"));
+        assert!(is_priority_topic("xmbl:head"));
+        assert!(!is_priority_topic("sync:list"));
+        assert!(!is_priority_topic("compute:job_request"));
+
+        #[derive(Debug)]
+        #[allow(dead_code)]
+        enum FakeRpc {
+            Publish(usize),
+            Forward(usize),
+            Subscribe(usize),
+            Control(usize),
+        }
+        #[derive(Debug)]
+        #[allow(dead_code)]
+        enum FakeHandlerIn {
+            Message(FakeRpc),
+            JoinedMesh,
+            LeftMesh,
+        }
+        assert_eq!(
+            classify_gossipsub_event(&FakeHandlerIn::Message(FakeRpc::Publish(1))),
+            GossipEventKind::Publish
+        );
+        assert_eq!(
+            classify_gossipsub_event(&FakeHandlerIn::Message(FakeRpc::Forward(2))),
+            GossipEventKind::Forward
+        );
+        assert_eq!(
+            classify_gossipsub_event(&FakeHandlerIn::Message(FakeRpc::Subscribe(3))),
+            GossipEventKind::Control
+        );
+        assert_eq!(
+            classify_gossipsub_event(&FakeHandlerIn::Message(FakeRpc::Control(4))),
+            GossipEventKind::Control
+        );
+        assert_eq!(
+            classify_gossipsub_event(&FakeHandlerIn::JoinedMesh),
+            GossipEventKind::Control
+        );
+        assert_eq!(
+            classify_gossipsub_event(&FakeHandlerIn::LeftMesh),
+            GossipEventKind::Control
+        );
+
+        let mut pq = PeerGossipQueue::new(1000);
+        // Admit 3 bulk messages of 1000 bytes (cap: 4 msgs / 3500 bytes -> 4th bulk exceeds byte cap).
+        assert!(pq.try_admit(1000, false, 4, 3500));
+        assert!(pq.try_admit(1000, false, 4, 3500));
+        assert!(pq.try_admit(1000, false, 4, 3500));
+        assert!(!pq.try_admit(1000, false, 4, 3500));
+        assert_eq!(pq.in_flight.len(), 3);
+        assert_eq!(pq.in_flight_bytes, 3000);
+        assert_eq!(pq.dropped_msgs, 1);
+        assert_eq!(pq.dropped_bytes, 1000);
+
+        // Priority consensus/head messages are exempt from the bulk queue drop even while full.
+        assert!(pq.try_admit(256, true, 4, 3500));
+        assert_eq!(pq.in_flight.len(), 4);
+        assert_eq!(pq.in_flight_bytes, 3256);
+        assert_eq!(pq.dropped_msgs, 1);
+
+        // Wire drains 1500 bytes -> first message completes, second has 500 bytes remaining.
+        pq.reconcile(2500);
+        assert_eq!(pq.in_flight.len(), 3);
+        assert_eq!(pq.in_flight_bytes, 1756);
+        // Now another 1000-byte bulk message fits.
+        assert!(pq.try_admit(1000, false, 4, 3500));
+        assert_eq!(pq.in_flight.len(), 4);
+        assert_eq!(pq.in_flight_bytes, 2756);
+
+        // Wire drains past everything -> queue empties cleanly.
+        pq.reconcile(10_000);
+        assert!(pq.in_flight.is_empty());
+        assert_eq!(pq.in_flight_bytes, 0);
+    }
+
+    #[test]
+    fn no_forward_blocks_sync_list_and_cube_across_three_hop_mesh() {
+        use futures::executor::block_on;
+        let opts = || NodeOptions {
+            listen: vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
+            mdns: false,
+            ..NodeOptions::default()
+        };
+        let a = NetNode::start(Keypair::generate_ed25519(), opts()).unwrap();
+        let b = NetNode::start(Keypair::generate_ed25519(), opts()).unwrap();
+        let c = NetNode::start(Keypair::generate_ed25519(), opts()).unwrap();
+
+        let b_addr = block_on(b.addrs()).unwrap()[0].clone();
+        // Line topology: A <-> B <-> C (A and C are NOT directly connected).
+        block_on(a.dial(b_addr.clone())).unwrap();
+        block_on(c.dial(b_addr)).unwrap();
+
+        for n in [&a, &b, &c] {
+            for t in ["sync:digest", "sync:list", "sync:cube"] {
+                block_on(n.subscribe(t)).unwrap();
+            }
+        }
+        let mut rx_b = b.messages_for(&["sync:digest", "sync:list", "sync:cube"]);
+        let mut rx_c = c.messages_for(&["sync:digest", "sync:list", "sync:cube"]);
+
+        // Wait until B sees both A and C subscribed on all three topics.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            let n = block_on(b.topic_peers("sync:list")).unwrap().len();
+            let d = block_on(b.topic_peers("sync:digest")).unwrap().len();
+            if n >= 2 && d >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        // Oversized publish (> MAX_PUBSUB_BYTES) is rejected by max_transmit_size.
+        assert!(
+            block_on(a.publish("sync:digest", vec![b'x'; MAX_PUBSUB_BYTES + 1024])).is_err(),
+            "publish past MAX_PUBSUB_BYTES must be rejected"
+        );
+
+        block_on(a.publish("sync:list", br#"{"nodeId":"a","cubes":[]}"#.to_vec())).unwrap();
+        block_on(a.publish(
+            "sync:cube",
+            br#"{"nodeId":"a","id":"c1","faces":[]}"#.to_vec(),
+        ))
+        .unwrap();
+        block_on(a.publish(
+            "sync:digest",
+            br#"{"nodeId":"a","count":0,"digest":"d"}"#.to_vec(),
+        ))
+        .unwrap();
+
+        // B must receive all three locally.
+        let mut b_topics = HashSet::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while b_topics.len() < 3 && std::time::Instant::now() < deadline {
+            match rx_b.try_recv() {
+                Ok(m) => {
+                    b_topics.insert(m.topic.clone());
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        assert!(
+            b_topics.contains("sync:list"),
+            "B missed sync:list: {b_topics:?}"
+        );
+        assert!(
+            b_topics.contains("sync:cube"),
+            "B missed sync:cube: {b_topics:?}"
+        );
+        assert!(
+            b_topics.contains("sync:digest"),
+            "B missed sync:digest: {b_topics:?}"
+        );
+
+        // C must receive sync:digest (forwarded by B) and MUST NOT receive sync:list or sync:cube.
+        let mut c_topics = HashSet::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            match rx_c.try_recv() {
+                Ok(m) => {
+                    c_topics.insert(m.topic.clone());
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(30)),
+            }
+        }
+        assert!(
+            c_topics.contains("sync:digest"),
+            "C must receive forwarded sync:digest: {c_topics:?}"
+        );
+        assert!(
+            !c_topics.contains("sync:list"),
+            "B must NEVER forward sync:list over gossip: {c_topics:?}"
+        );
+        assert!(
+            !c_topics.contains("sync:cube"),
+            "B must NEVER forward sync:cube over gossip: {c_topics:?}"
+        );
+
+        let b_mem = block_on(b.mem_stats()).unwrap();
+        assert!(
+            b_mem["gossipsub"]["blocked_forward_msgs"].as_u64().unwrap() >= 2,
+            "expected blocked_forward_msgs >= 2: {b_mem}"
+        );
+        assert!(
+            b_mem["gossipsub"]["forwarded_msgs"].as_u64().unwrap() >= 1,
+            "expected forwarded_msgs >= 1: {b_mem}"
+        );
+        assert_eq!(
+            b_mem["gossipsub"]["max_transmit_size"].as_u64(),
+            Some(MAX_PUBSUB_BYTES as u64)
+        );
+
+        a.shutdown();
+        b.shutdown();
+        c.shutdown();
     }
 }

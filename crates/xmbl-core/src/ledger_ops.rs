@@ -103,6 +103,9 @@ fn hex(b: &[u8]) -> String {
 /// Key and value rows of a store.
 type Rows = Vec<(Vec<u8>, Vec<u8>)>;
 
+/// A paginated slice of `(cube_id, merkle_root)`, optional `next_cursor`, and total cube count.
+pub type CubePage = (Vec<(String, String)>, Option<String>, usize);
+
 /// Rows from `lo` up to `hi` (exclusive), in byte order.
 fn range(db: &mut DB, lo: &[u8], hi: &[u8]) -> Result<Rows, String> {
     let mut it = db.new_iter().map_err(|e| e.to_string())?;
@@ -254,8 +257,6 @@ pub struct Stores {
     head_height: u64,
     last_root: String,
     signer: Signer,
-    /// Adopted cubes since the last glibc `malloc_trim(0)` on Linux.
-    adopted_since_trim: u64,
 }
 
 impl Stores {
@@ -317,7 +318,6 @@ impl Stores {
                 head_height: init_height,
                 last_root: initial_root,
                 signer,
-                adopted_since_trim: 0,
             },
             boot,
         ))
@@ -723,6 +723,33 @@ impl LedgerOps {
         self.run(|s| s.ledger.local_cubes())
     }
 
+    /// Bounded page of persisted cubes strictly after `after` (`<= limit` entries), plus `next_cursor` and total.
+    pub fn local_cubes_page(
+        &self,
+        after: Option<String>,
+        limit: usize,
+    ) -> Result<CubePage, String> {
+        self.run(move |s| s.ledger.local_cubes_page(after.as_deref(), limit))
+    }
+
+    /// Filter `ids` down to only those not yet present in `cube_index` (O(K log N) without cloning all cubes).
+    pub fn filter_missing_cubes(&self, ids: Vec<String>) -> Result<Vec<String>, String> {
+        self.run(move |s| s.ledger.filter_missing_cubes(&ids))
+    }
+
+    /// In-memory structure sizes of the ledger and Verkle state machine for `debug.mem`.
+    pub fn mem_stats(&self) -> Result<Value, String> {
+        self.run(|s| {
+            let mut m = s.ledger.mem_stats();
+            let stats = s.xvsm.get_statistics();
+            if let Some(obj) = m.as_object_mut() {
+                obj.insert("xvsm_transactions".into(), json!(stats.total_transactions));
+                obj.insert("xvsm_diffs".into(), json!(stats.total_diffs));
+            }
+            m
+        })
+    }
+
     /// Cached `(count, set_digest)` over persisted cubes — O(1) when unchanged since last cube write.
     pub fn cube_digest(&self) -> Result<(usize, String), String> {
         self.run(|s| s.ledger.cube_digest())
@@ -763,18 +790,6 @@ impl LedgerOps {
             };
             s.ledger.adopt_cube(&plan)?;
             s.counts = None;
-            s.adopted_since_trim += 1;
-            if s.adopted_since_trim >= 64 {
-                s.adopted_since_trim = 0;
-                #[cfg(all(target_os = "linux", target_env = "gnu"))]
-                unsafe {
-                    // Return freed transient serde/LevelDB pages from multi-arena glibc malloc back to the OS.
-                    extern "C" {
-                        fn malloc_trim(pad: libc::size_t) -> libc::c_int;
-                    }
-                    malloc_trim(0);
-                }
-            }
             Ok(Some((plan.blocks.len(), plan.evict_from_pool.len())))
         })?
     }

@@ -545,9 +545,46 @@ pub fn split_listen(addrs: &[String]) -> (Vec<Multiaddr>, Vec<String>) {
     (ok, skipped)
 }
 
+/// Configure glibc malloc on Linux to avoid unbounded multi-arena fragmentation and start a
+/// time-based `malloc_trim(0)` loop (default every 60 s, `XMBL_MALLOC_TRIM_MS=0` disables).
+fn init_allocator_hygiene() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        use std::sync::Once;
+        static STARTED: Once = Once::new();
+        STARTED.call_once(|| {
+            extern "C" {
+                fn mallopt(param: libc::c_int, value: libc::c_int) -> libc::c_int;
+                fn malloc_trim(pad: libc::size_t) -> libc::c_int;
+            }
+            // M_ARENA_MAX = -8 on glibc: cap per-thread arenas unless the operator explicitly set MALLOC_ARENA_MAX.
+            if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
+                unsafe {
+                    mallopt(-8, 2);
+                }
+            }
+            let interval_ms: u64 = std::env::var("XMBL_MALLOC_TRIM_MS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(60_000);
+            if interval_ms > 0 {
+                let _ = std::thread::Builder::new()
+                    .name("xmbl-mem-trim".into())
+                    .spawn(move || loop {
+                        std::thread::sleep(Duration::from_millis(interval_ms));
+                        unsafe {
+                            malloc_trim(0);
+                        }
+                    });
+            }
+        });
+    }
+}
+
 impl Daemon {
     /// Boot from a normalized config. Refuses roles it does not run.
     pub fn boot(mut cfg: Value) -> Result<Daemon, String> {
+        init_allocator_hygiene();
         let lite_mode = is_lite(&cfg);
         if lite_mode {
             if let Some(roles) = cfg.get_mut("roles").and_then(Value::as_object_mut) {
@@ -1484,6 +1521,42 @@ impl Daemon {
         m
     }
 
+    /// The `debug.mem` op: live sizes of every in-memory structure across the ledger, cube sync,
+    /// consensus, `PubsubHub` subscriber queues, `BoundedGossipsub` per-peer queues/counters, and
+    /// process RSS.
+    fn debug_mem(&self) -> Value {
+        let ledger = match &self.ledger {
+            Some(l) => l.mem_stats().unwrap_or_else(|e| json!({ "error": e })),
+            None => Value::Null,
+        };
+        let cube_sync = self
+            .cube_sync
+            .as_ref()
+            .map_or(Value::Null, |cs| cs.mem_stats());
+        let consensus = self
+            .consensus
+            .as_ref()
+            .map_or(Value::Null, |c| c.mem_stats());
+        let net = futures::executor::block_on(self.node.mem_stats())
+            .unwrap_or_else(|e| json!({ "error": e }));
+        let peer_registry_peers = self
+            .registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .peers
+            .len();
+        json!({
+            "ok": true,
+            "process": process_mem_stats(),
+            "ledger": ledger,
+            "cube_sync": cube_sync,
+            "consensus": consensus,
+            "pubsub_hub": net.get("pubsub_hub").cloned().unwrap_or(Value::Null),
+            "gossipsub": net.get("gossipsub").cloned().unwrap_or(Value::Null),
+            "peer_registry": { "peers": peer_registry_peers },
+        })
+    }
+
     /// Answer one control request.
     pub fn handle(&self, req: &Value) -> Value {
         let ok = |mut m: Map<String, Value>| {
@@ -1834,6 +1907,7 @@ impl Daemon {
             },
             "leaders" => self.leaders(),
             "list_cube_keys" => self.list_cube_keys(),
+            "debug.mem" | "debug_mem" => self.debug_mem(),
             "earnings" => self.earnings(),
             "modules" => self.modules(),
             "identity_status" => self.identity_status(),
@@ -1958,6 +2032,60 @@ impl Daemon {
             }
         }
         gone.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Read current process RSS (`VmRSS` / `RssAnon` on Linux; `ru_maxrss` on other Unix platforms)
+/// for `debug.mem`.
+fn process_mem_stats() -> Value {
+    let pid = std::process::id();
+    #[cfg(target_os = "linux")]
+    {
+        let mut rss_kib: Option<u64> = None;
+        let mut rss_anon_kib: Option<u64> = None;
+        let mut rss_file_kib: Option<u64> = None;
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            for line in status.lines() {
+                let parse_kb = |prefix: &str| {
+                    line.strip_prefix(prefix)
+                        .and_then(|rest| rest.split_whitespace().next())
+                        .and_then(|v| v.parse::<u64>().ok())
+                };
+                if let Some(v) = parse_kb("VmRSS:") {
+                    rss_kib = Some(v);
+                } else if let Some(v) = parse_kb("RssAnon:") {
+                    rss_anon_kib = Some(v);
+                } else if let Some(v) = parse_kb("RssFile:") {
+                    rss_file_kib = Some(v);
+                }
+            }
+        }
+        return json!({
+            "pid": pid,
+            "rss_kib": rss_kib,
+            "rss_anon_kib": rss_anon_kib,
+            "rss_file_kib": rss_file_kib,
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+        let max_rss_kib = if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) } == 0 {
+            #[cfg(target_os = "macos")]
+            {
+                Some((ru.ru_maxrss as u64) / 1024)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                Some(ru.ru_maxrss as u64)
+            }
+        } else {
+            None
+        };
+        json!({
+            "pid": pid,
+            "max_rss_kib": max_rss_kib,
+        })
     }
 }
 

@@ -346,6 +346,24 @@ impl PeerRegistry {
                 implementation_version: p.implementation_version.clone(),
             },
         );
+        const MAX_REGISTRY_PEERS: usize = 4_096;
+        if self.peers.len() > MAX_REGISTRY_PEERS {
+            let cutoff = now_ms.saturating_sub(PRESENCE_TTL_MS.saturating_mul(10));
+            self.peers.retain(|_, e| e.last_seen >= cutoff);
+            while self.peers.len() > MAX_REGISTRY_PEERS {
+                let oldest = self
+                    .peers
+                    .iter()
+                    .min_by_key(|(_, e)| e.last_seen)
+                    .map(|(k, _)| k.clone());
+                match oldest {
+                    Some(k) => {
+                        self.peers.remove(&k);
+                    }
+                    None => break,
+                }
+            }
+        }
         true
     }
 

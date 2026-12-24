@@ -434,6 +434,7 @@ pub struct Consensus {
     recent: Arc<Mutex<VecDeque<Value>>>,
     leads: bool,
     out: Arc<Mutex<Outbox>>,
+    mem: Arc<Mutex<Value>>,
 }
 
 /// What [`Consensus::start`] needs.
@@ -463,6 +464,7 @@ impl Consensus {
         let (queue, rx) = mpsc::sync_channel::<Msg>(QUEUE);
         let recent = Arc::new(Mutex::new(VecDeque::new()));
         let out = Arc::new(Mutex::new(Outbox::new()));
+        let mem = Arc::new(Mutex::new(json!({})));
         let (otx, orx) = mpsc::channel::<Result<(), String>>();
         let t = Thread {
             dir: cfg.dir.join("xpc").join("mempool"),
@@ -476,6 +478,7 @@ impl Consensus {
             net,
             recent: recent.clone(),
             out: out.clone(),
+            mem: mem.clone(),
             flush_ms: flush_ms_from(std::env::var("XPC_GOSSIP_FLUSH_MS").ok().as_deref()),
         };
         std::thread::Builder::new()
@@ -493,7 +496,13 @@ impl Consensus {
             recent,
             leads: cfg.leads,
             out,
+            mem,
         })
+    }
+
+    /// Snapshot of in-memory consensus structure sizes for `debug.mem`.
+    pub fn mem_stats(&self) -> Value {
+        self.mem.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
     /// What this node's consensus thread has put on the wire: `{messages, batches, batchedItems}`.
@@ -730,6 +739,7 @@ struct Thread {
     recent: Arc<Mutex<VecDeque<Value>>>,
     /// Raw txs and reports held up to `flush_ms` to go out together as one `batch` (gossip.js `_enqueue`).
     out: Arc<Mutex<Outbox>>,
+    mem: Arc<Mutex<Value>>,
     flush_ms: u64,
 }
 
@@ -1024,6 +1034,7 @@ impl Thread {
             "recent_tx": recent,
             "validations_completed": *completed,
         }));
+        *self.mem.lock().unwrap_or_else(|p| p.into_inner()) = node.mem_stats();
     }
 }
 
