@@ -5349,7 +5349,8 @@ fn daemon_cube_sync_soak_rss_stays_flat_with_zero_new_cubes() {
         .env("XCS_SYNC", "1")
         .env("XCS_SYNC_DIGEST_MS", "250")
         .env("XCS_SYNC_MAX_INFLIGHT", "32")
-        .env("XCS_SYNC_PENDING_TTL_MS", "200")
+        .env("XCS_SYNC_PENDING_TTL_MS", "5000")
+        .env("XCS_SYNC_MAX_ATTEMPTS", "10")
         .env_remove("XCS_SYNC_CACHE_CUBES");
     let node = start_cmd(cmd, &sock);
 
