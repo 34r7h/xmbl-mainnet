@@ -747,9 +747,13 @@ struct Timers {
 
 fn open_kv(dir: &Path) -> Result<LdbKv, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let dflt = rusty_leveldb::Options::default();
     let opts = rusty_leveldb::Options {
         compressor: 1,
-        ..rusty_leveldb::Options::default()
+        max_open_files: 64,
+        write_buffer_size: 1024 * 1024,
+        block_cache_capacity_bytes: 64 * dflt.block_size,
+        ..dflt
     };
     let db = rusty_leveldb::DB::open(dir, opts)
         .map_err(|e| format!("mempool {}: {e}", dir.display()))?;

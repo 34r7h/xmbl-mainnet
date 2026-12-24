@@ -127,10 +127,15 @@ impl PersistentStateMachine {
         path: P,
         total_shards: usize,
     ) -> Result<(Self, BootReport), String> {
-        // tables snappy-compressed, as classic-level writes them (either reads both)
+        // tables snappy-compressed, as classic-level writes them (either reads both); cap open SSTables,
+        // write buffer, and block cache so LevelDB stays bounded in RAM across large histories.
+        let dflt = Options::default();
         let opts = Options {
             compressor: 1,
-            ..Options::default()
+            max_open_files: 64,
+            write_buffer_size: 1024 * 1024,
+            block_cache_capacity_bytes: 64 * dflt.block_size,
+            ..dflt
         };
         Self::open_with(path, opts, total_shards)
     }

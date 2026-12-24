@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use xmbl_consensus::js::truthy;
 use xmbl_cubic_ledger::cube_sync::{
-    diff_wanted, set_digest, verify_cube, TOPIC_CUBE, TOPIC_DIGEST, TOPIC_LIST,
+    diff_wanted, verify_cube, TOPIC_CUBE, TOPIC_DIGEST, TOPIC_LIST,
 };
 use xmbl_cubic_ledger::tx_validator::js_string;
 use xmbl_identity::jsjson;
@@ -137,7 +137,9 @@ impl CubeSync {
         if !self.cfg.enabled {
             return Ok(false);
         }
-        let mut rx = self.node.messages();
+        let mut rx = self
+            .node
+            .messages_for(&[TOPIC_DIGEST, TOPIC_LIST, TOPIC_CUBE]);
         for t in [TOPIC_DIGEST, TOPIC_LIST, TOPIC_CUBE] {
             // the mesh not ready yet is not fatal: gossipsub keeps the subscription for later peers
             let _ = futures::executor::block_on(self.node.subscribe(t));
@@ -192,8 +194,15 @@ impl CubeSync {
         self.ledger.local_cubes().unwrap_or_default()
     }
 
+    fn cube_digest(&self) -> (usize, String) {
+        self.ledger
+            .cube_digest()
+            .unwrap_or_else(|_| (0, String::new()))
+    }
+
     /// Free the slots of requests never answered and count each against its id.
     fn expire_pending(&self) {
+        const MAX_UNSERVABLE: usize = 2048;
         let now = now_ms();
         let ttl = self.cfg.pending_ttl_ms;
         let max = self.cfg.max_attempts;
@@ -207,6 +216,11 @@ impl CubeSync {
         for id in expired {
             st.pending.remove(&id);
             let n = st.unservable.get(&id).copied().unwrap_or(0) + 1;
+            if st.unservable.len() >= MAX_UNSERVABLE && !st.unservable.contains_key(&id) {
+                if let Some(evict_k) = st.unservable.keys().next().cloned() {
+                    st.unservable.remove(&evict_k);
+                }
+            }
             st.unservable.insert(id.clone(), n);
             if n as f64 == max {
                 eprintln!("[XCS-SYNC] {id} unanswered after {n} attempts — deprioritising");
@@ -216,11 +230,11 @@ impl CubeSync {
 
     pub fn advertise(&self) {
         self.expire_pending();
-        let cubes = self.local_cubes();
+        let (count, digest) = self.cube_digest();
         self.st().stats.advertised += 1;
         self.publish(
             TOPIC_DIGEST,
-            json!({ "nodeId": self.node_id, "count": cubes.len(), "digest": set_digest(&cubes) }),
+            json!({ "nodeId": self.node_id, "count": count, "digest": digest }),
         );
     }
 
@@ -236,8 +250,12 @@ impl CubeSync {
         if self.mine(m) {
             return;
         }
-        let digest = set_digest(&self.local_cubes());
+        let (_, digest) = self.cube_digest();
         if m.get("digest").and_then(Value::as_str) == Some(digest.as_str()) {
+            return;
+        }
+        self.expire_pending();
+        if (self.st().pending.len() as f64) >= self.cfg.max_in_flight {
             return;
         }
         let mut req = json!({ "req": self.node_id });
@@ -252,6 +270,15 @@ impl CubeSync {
             return;
         }
         if self.asked_by_other(m) {
+            if let Some(to) = m
+                .get("to")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                if to != self.node_id {
+                    return;
+                }
+            }
             self.st().stats.lists_served += 1;
             let cubes: Vec<Value> = self
                 .local_cubes()
@@ -336,6 +363,11 @@ impl CubeSync {
                 st.pending.remove(id);
             }
             st.stats.cubes_fetched += 1;
+        }
+        if let Some(id) = m["id"].as_str() {
+            if self.ledger.has_cube(id.to_string()).unwrap_or(false) {
+                return;
+            }
         }
         let label = js_string(&m["id"]);
         let verified = match m["id"].as_str() {

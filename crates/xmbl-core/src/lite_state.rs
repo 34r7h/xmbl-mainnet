@@ -597,7 +597,7 @@ impl LiteState {
 
     /// Subscribe to [`HEAD_TOPIC`] and refresh watched entries whenever an authenticated newer head arrives.
     pub fn start_head_follower(self: &Arc<Self>) -> Result<(), String> {
-        let mut rx = self.node.messages();
+        let mut rx = self.node.messages_for(&[HEAD_TOPIC]);
         let _ = futures::executor::block_on(self.node.subscribe(HEAD_TOPIC));
         let me = self.clone();
         std::thread::Builder::new()

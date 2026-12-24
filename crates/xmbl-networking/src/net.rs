@@ -42,10 +42,11 @@ pub use libp2p::{
     identity::Keypair, identity::PublicKey, multiaddr::Protocol, Multiaddr, PeerId, Stream,
     StreamProtocol,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast::error as broadcast_err, mpsc, oneshot, Notify};
 
 /// Read the node's libp2p key from `path` (libp2p protobuf encoding), or make an Ed25519 key and write it there
 /// (mode 0600, never over an existing file). Returns the key and whether it was created.
@@ -352,6 +353,152 @@ pub struct NatProbeOutcome {
     pub detail: Option<String>,
 }
 
+/// Per-subscriber pubsub queue limits: drops oldest on overflow (`RecvError::Lagged`) and frees every
+/// `PubsubMessage` immediately when popped by subscribers (unlike `tokio::sync::broadcast`, which pins all
+/// ring-buffer slots in RAM until overwritten thousands of messages later).
+const PUBSUB_SUB_MAX_MSGS: usize = 256;
+const PUBSUB_SUB_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Default)]
+struct SubQueue {
+    items: VecDeque<(Arc<PubsubMessage>, usize)>,
+    bytes: usize,
+    lagged: u64,
+    closed: bool,
+}
+
+struct SubState {
+    q: Mutex<SubQueue>,
+    notify: Notify,
+}
+
+struct SubSlot {
+    topics: Option<HashSet<String>>,
+    state: Arc<SubState>,
+}
+
+#[derive(Default)]
+struct HubInner {
+    subs: Vec<SubSlot>,
+    closed: bool,
+}
+
+/// Fan-out pubsub dispatcher that shares one `Arc<PubsubMessage>` across matching subscribers without copying
+/// payloads and releases payloads as soon as subscribers consume them.
+#[derive(Clone, Default)]
+struct PubsubHub(Arc<Mutex<HubInner>>);
+
+impl PubsubHub {
+    fn subscribe(&self, topics: Option<HashSet<String>>) -> PubsubReceiver {
+        let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let state = Arc::new(SubState {
+            q: Mutex::new(SubQueue {
+                closed: inner.closed,
+                ..SubQueue::default()
+            }),
+            notify: Notify::new(),
+        });
+        if !inner.closed {
+            inner.subs.push(SubSlot {
+                topics,
+                state: state.clone(),
+            });
+        }
+        PubsubReceiver { state }
+    }
+
+    fn send(&self, msg: PubsubMessage) {
+        let msg_bytes = msg.data.len() + msg.topic.len() + 64;
+        let arc = Arc::new(msg);
+        let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.closed {
+            return;
+        }
+        inner.subs.retain(|s| Arc::strong_count(&s.state) > 1);
+        for sub in &inner.subs {
+            if let Some(filter) = &sub.topics {
+                if !filter.contains(&arc.topic) {
+                    continue;
+                }
+            }
+            let mut q = sub.state.q.lock().unwrap_or_else(|e| e.into_inner());
+            if q.closed {
+                continue;
+            }
+            while q.items.len() >= PUBSUB_SUB_MAX_MSGS
+                || (q.bytes.saturating_add(msg_bytes) > PUBSUB_SUB_MAX_BYTES && !q.items.is_empty())
+            {
+                if let Some((_, sz)) = q.items.pop_front() {
+                    q.bytes = q.bytes.saturating_sub(sz);
+                    q.lagged = q.lagged.saturating_add(1);
+                }
+            }
+            q.bytes = q.bytes.saturating_add(msg_bytes);
+            q.items.push_back((arc.clone(), msg_bytes));
+            drop(q);
+            sub.state.notify.notify_one();
+        }
+    }
+
+    fn close(&self) {
+        let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        inner.closed = true;
+        for sub in inner.subs.drain(..) {
+            sub.state.q.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+            sub.state.notify.notify_waiters();
+        }
+    }
+}
+
+/// A receiver of pubsub messages from [`NetNode::messages`] or [`NetNode::messages_for`]. Pops each
+/// `Arc<PubsubMessage>` out of its bounded queue on receive so payloads are freed immediately after handling.
+pub struct PubsubReceiver {
+    state: Arc<SubState>,
+}
+
+impl PubsubReceiver {
+    fn try_recv_inner(&self) -> Result<Arc<PubsubMessage>, broadcast_err::TryRecvError> {
+        let mut q = self.state.q.lock().unwrap_or_else(|e| e.into_inner());
+        if q.lagged > 0 {
+            let n = std::mem::take(&mut q.lagged);
+            return Err(broadcast_err::TryRecvError::Lagged(n));
+        }
+        if let Some((msg, sz)) = q.items.pop_front() {
+            q.bytes = q.bytes.saturating_sub(sz);
+            return Ok(msg);
+        }
+        if q.closed {
+            Err(broadcast_err::TryRecvError::Closed)
+        } else {
+            Err(broadcast_err::TryRecvError::Empty)
+        }
+    }
+
+    pub fn try_recv(&mut self) -> Result<Arc<PubsubMessage>, broadcast_err::TryRecvError> {
+        self.try_recv_inner()
+    }
+
+    pub async fn recv(&mut self) -> Result<Arc<PubsubMessage>, broadcast_err::RecvError> {
+        loop {
+            let notified = self.state.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            match self.try_recv_inner() {
+                Ok(m) => return Ok(m),
+                Err(broadcast_err::TryRecvError::Lagged(n)) => {
+                    return Err(broadcast_err::RecvError::Lagged(n));
+                }
+                Err(broadcast_err::TryRecvError::Closed) => {
+                    return Err(broadcast_err::RecvError::Closed);
+                }
+                Err(broadcast_err::TryRecvError::Empty) => {
+                    notified.await;
+                }
+            }
+        }
+    }
+}
+
 enum Cmd {
     Dial(Multiaddr, oneshot::Sender<Result<PeerId, String>>),
     Connect(PeerId, oneshot::Sender<Result<(), String>>),
@@ -380,7 +527,7 @@ pub struct NetNode {
     cmd: mpsc::UnboundedSender<Cmd>,
     control: Control,
     rt: tokio::runtime::Handle,
-    inbox: broadcast::Sender<PubsubMessage>,
+    inbox: PubsubHub,
     /// Set once the node's runtime is shut down: every connection and task of the node gone.
     stopped: Stopped,
 }
@@ -599,10 +746,16 @@ impl NetNode {
         self.ask(|tx| Cmd::TopicPeers(topic.to_string(), tx)).await
     }
 
-    /// A receiver of every pubsub message from now on, on every subscribed topic. A receiver that falls more than
-    /// 4096 messages behind loses the oldest (`RecvError::Lagged`).
-    pub fn messages(&self) -> broadcast::Receiver<PubsubMessage> {
-        self.inbox.subscribe()
+    /// A receiver of every pubsub message from now on, on every subscribed topic. Each message is popped from a
+    /// bounded drop-on-consume queue (256 messages / 16 MiB cap); falling behind returns `RecvError::Lagged`.
+    pub fn messages(&self) -> PubsubReceiver {
+        self.inbox.subscribe(None)
+    }
+
+    /// A receiver filtered to `topics` only, so unrelated high-volume topics are never queued for this consumer.
+    pub fn messages_for(&self, topics: &[&str]) -> PubsubReceiver {
+        let set: HashSet<String> = topics.iter().map(|t| (*t).to_string()).collect();
+        self.inbox.subscribe(Some(set))
     }
 
     /// Stop the node: close every connection and end its thread. Returns once the node is gone (at most a few
@@ -664,6 +817,8 @@ async fn run(
             .flood_publish(true)
             .validation_mode(gossipsub::ValidationMode::Strict)
             .max_transmit_size(MAX_PUBSUB_BYTES)
+            .history_length(3)
+            .history_gossip(2)
             .build()
             .map_err(|e| e.to_string())?;
         let pubsub =
@@ -748,7 +903,7 @@ async fn run(
         }
     }
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let (inbox, _) = broadcast::channel(4096);
+    let inbox = PubsubHub::default();
     let node = NetNode {
         peer_id: *swarm.local_peer_id(),
         cmd: tx,
@@ -854,7 +1009,10 @@ async fn run(
                 }
             }
             cmd = rx.recv() => match cmd {
-                None | Some(Cmd::Shutdown) => break,
+                None | Some(Cmd::Shutdown) => {
+                    inbox.close();
+                    break;
+                }
                 Some(Cmd::Dial(addr, tx)) => {
                     if let Some(p) = peer_of(&addr) {
                         if swarm.is_connected(&p) {
@@ -1032,7 +1190,7 @@ async fn run(
                     }
                 }
                 SwarmEvent::Behaviour(BehaviourEvent::Pubsub(gossipsub::Event::Message { propagation_source, message, .. })) => {
-                    let _ = inbox.send(PubsubMessage {
+                    inbox.send(PubsubMessage {
                         topic: message.topic.into_string(),
                         from: message.source,
                         via: propagation_source,
@@ -1242,5 +1400,54 @@ mod tests {
         let pem = "junk\n-----BEGIN CERTIFICATE-----\nAAEC\nAw==\n-----END CERTIFICATE-----\n\
                    -----BEGIN CERTIFICATE-----\naGk=\n-----END CERTIFICATE-----\n";
         assert_eq!(pem_certs(pem), vec![vec![0, 1, 2, 3], b"hi".to_vec()]);
+    }
+
+    #[test]
+    fn pubsub_hub_frees_consumed_payloads_and_caps_lagged_bytes() {
+        let hub = PubsubHub::default();
+        let mut rx_sync = hub.subscribe(Some(HashSet::from(["sync:cube".to_string()])));
+        let mut rx_other = hub.subscribe(Some(HashSet::from(["consensus:raw_tx".to_string()])));
+        let peer = PeerId::random();
+
+        // Topic filtering: sync:cube does not queue on consensus subscriber.
+        hub.send(PubsubMessage {
+            topic: "sync:cube".into(),
+            from: Some(peer),
+            via: peer,
+            data: vec![7u8; 256 * 1024],
+        });
+        assert!(matches!(
+            rx_other.try_recv(),
+            Err(broadcast_err::TryRecvError::Empty)
+        ));
+
+        // Drop-on-consume: once popped and dropped, Arc strong count reaches 0 (Weak dead).
+        let msg = rx_sync.try_recv().unwrap();
+        let weak = Arc::downgrade(&msg);
+        assert_eq!(msg.data.len(), 256 * 1024);
+        drop(msg);
+        assert!(
+            weak.upgrade().is_none(),
+            "consumed pubsub message must be freed immediately"
+        );
+
+        // Byte cap: flooding 40 MiB into a lagging subscriber caps queued bytes at <= 16 MiB and reports Lagged.
+        for _ in 0..40 {
+            hub.send(PubsubMessage {
+                topic: "sync:cube".into(),
+                from: Some(peer),
+                via: peer,
+                data: vec![1u8; 1024 * 1024],
+            });
+        }
+        let queued_bytes = rx_sync.state.q.lock().unwrap().bytes;
+        assert!(
+            queued_bytes <= PUBSUB_SUB_MAX_BYTES,
+            "queued bytes {queued_bytes} exceeded cap {PUBSUB_SUB_MAX_BYTES}"
+        );
+        assert!(matches!(
+            rx_sync.try_recv(),
+            Err(broadcast_err::TryRecvError::Lagged(n)) if n >= 20
+        ));
     }
 }
