@@ -11,7 +11,7 @@ const check = (name, ok) => { console.log((ok ? 'PASS  ' : 'FAIL  ') + name); if
 // 1. A NAT'd box given a peer with a PUBLIC ip must NOT elect itself.
 const nat = new XNNode({
   addresses: ['/ip4/127.0.0.1/tcp/0'],
-  bootstrap: ['/ip4/173.255.233.69/tcp/4001/p2p/12D3KooWKKZUR5o8BeSGMNu43gWKWgudWsnZHxoJU4ZYuqjC8nRU'],
+  bootstrap: ['/ip4/173.255.233.69/tcp/4001/p2p/12D3KooWFDF857ySmf1xGb9Mk3LPzCVPi6gGhavDCJfg9WpKoYd1'],
 });
 await nat.start();
 check('NAT box given a public peer does not elect itself as relay server', !nat.node.services.relay);

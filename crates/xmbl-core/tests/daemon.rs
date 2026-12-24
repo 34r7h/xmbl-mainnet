@@ -4630,3 +4630,92 @@ fn daemon_runs_consensus_v2_with_no_launcher_env() {
         String::from_utf8_lossy(&stop.stderr)
     );
 }
+
+/// A real `xmbl-node` booted with no `bootstrap_peers` in its config and `XMBL_BOOTSTRAP_PEERS` unset dials
+/// `PUBLISHED_SEEDS` and nothing else.
+#[test]
+fn daemon_dials_published_seeds_when_bootstrap_unset() {
+    let root = scratch("pubseeds");
+    let roles = json!({
+        "storage": false,
+        "compute": false,
+        "validate": false,
+        "lead": false,
+        "contracts": false,
+        "relay": false
+    });
+    let cfg_path = write_config(&root, "d", roles);
+    let cfg: Value = serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert!(
+        !cfg.as_object().unwrap().contains_key("bootstrap_peers"),
+        "config must omit bootstrap_peers"
+    );
+    let mut c = node_cmd(&cfg_path, &root.join("d.lock"), "start");
+    c.env("HOME", &root)
+        .env("XMBL_MDNS", "0")
+        .env("XCS_SYNC", "0")
+        .env_remove("XMBL_BOOTSTRAP_PEERS")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = c.spawn().unwrap();
+    let err = child.stderr.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for l in BufReader::new(err).lines().map_while(Result::ok) {
+            let _ = tx.send(l);
+        }
+    });
+    let pid = child.id();
+    let (done_tx, done) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done_tx.send(child.wait().ok().and_then(|s| s.code()));
+    });
+    let prefix = "xmbl-node: bootstrap dialing ";
+    let expected: Vec<String> = xmbl_core::daemon::PUBLISHED_SEEDS
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let mut seen = Vec::new();
+    let mut dialed = Vec::new();
+    let until = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < until && dialed.len() < expected.len() {
+        if let Ok(l) = rx.recv_timeout(Duration::from_millis(200)) {
+            if let Some(addr) = l.strip_prefix(prefix) {
+                dialed.push(addr.trim().to_string());
+            }
+            seen.push(l);
+        }
+    }
+    let until = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < until && !root.join("d/node.sock").exists() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let stop = run(&cfg_path, &root.join("d.lock"), "stop");
+    let exited = done.recv_timeout(Duration::from_secs(20)).is_ok();
+    if !exited {
+        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        let _ = done.recv_timeout(Duration::from_secs(5));
+    }
+    for l in rx.try_iter() {
+        if let Some(addr) = l.strip_prefix(prefix) {
+            dialed.push(addr.trim().to_string());
+        }
+        seen.push(l);
+    }
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(
+        dialed, expected,
+        "node without bootstrap_peers or XMBL_BOOTSTRAP_PEERS must dial PUBLISHED_SEEDS and nothing else: {seen:?}"
+    );
+    assert!(
+        exited,
+        "the node did not exit within 20 s of stop ({}): {seen:?}",
+        String::from_utf8_lossy(&stop.stderr)
+    );
+    assert_eq!(
+        stop.status.code(),
+        Some(0),
+        "stop: {}",
+        String::from_utf8_lossy(&stop.stderr)
+    );
+}
