@@ -239,10 +239,14 @@ pub struct Stores {
     pub evicted: Arc<RwLock<HashSet<String>>>,
     /// `(at ms, block rows, cube rows)`: the persisted counts `chain` reports, rescanned when stale.
     counts: Option<(u64, u64, u64)>,
+    /// Monotonic signed head height incremented whenever `xvsm.get_state_root()` advances.
+    head_height: u64,
+    last_root: String,
+    signer: Signer,
 }
 
 impl Stores {
-    fn open(dir: &Path) -> Result<(Stores, Value), String> {
+    fn open(dir: &Path, signer: Signer) -> Result<(Stores, Value), String> {
         let dflt = Options::default();
         let opts = Options {
             compressor: 1,
@@ -285,12 +289,19 @@ impl Stores {
             "replay": replay,
             "cursor": cursor,
         });
+        let mut xvsm = xvsm;
+        let initial_root = xvsm.get_state_root();
+        let init_blocks = count(&mut ledger.kv.0.borrow_mut(), b"block:", b"block;").unwrap_or(0);
+        let init_height = init_blocks.max(if report.state_rows > 0 { 1 } else { 0 });
         Ok((
             Stores {
                 xvsm,
                 ledger,
                 evicted: Arc::new(RwLock::new(evicted)),
                 counts: None,
+                head_height: init_height,
+                last_root: initial_root,
+                signer,
             },
             boot,
         ))
@@ -351,9 +362,34 @@ impl Stores {
         (self.ledger.blocks_len() + self.ledger.pool_len()) as u64
     }
 
+    /// Flush both stores to disk.
     fn flush(&mut self) {
         let _ = self.xvsm.flush();
         let _ = self.ledger.kv.0.borrow_mut().flush();
+    }
+
+    /// Build a MAYO-1 signed head commitment bound to this node's Verkle `state_root` and monotonic `height`.
+    fn signed_head_commitment(&mut self) -> Result<crate::lite_state::HeadCommitment, String> {
+        let state_root = self.xvsm.get_state_root();
+        let (blocks, cubes) = self.counts();
+        let height = self.head_height.max(blocks.unwrap_or(0));
+        self.head_height = height;
+        let (Some(addr), Some(pk), Some(sk)) = (
+            self.signer.address.as_deref(),
+            self.signer.public_key.as_deref(),
+            self.signer.secret_key.as_deref(),
+        ) else {
+            return Err("node cannot sign head commitment (no MAYO signing key)".into());
+        };
+        crate::lite_state::HeadCommitment::sign(
+            state_root,
+            height,
+            cubes.unwrap_or(0),
+            now_ms(),
+            addr.to_string(),
+            pk.to_string(),
+            sk,
+        )
     }
 }
 
@@ -527,6 +563,8 @@ struct WriteState {
     faces_sealed: u64,
 }
 
+type HeadPublisher = Box<dyn Fn(crate::lite_state::HeadCommitment) + Send>;
+
 /// The ledger thread, its write lock and the readings `chain` hands out.
 pub struct LedgerOps {
     jobs: mpsc::Sender<Job>,
@@ -540,6 +578,8 @@ pub struct LedgerOps {
     mempool: Mutex<Option<Value>>,
     /// The XZK face commitments (`XZK_COMMIT=1`, see [`crate::zk_commit`]); `None` when off.
     zk: Option<crate::zk_commit::Records>,
+    /// Optional callback invoked whenever `xvsm`'s Verkle state root changes with a MAYO-signed head.
+    head_pub: Arc<Mutex<Option<HeadPublisher>>>,
 }
 
 impl LedgerOps {
@@ -554,10 +594,13 @@ impl LedgerOps {
         } else {
             (None, None)
         };
+        let head_pub: Arc<Mutex<Option<HeadPublisher>>> = Arc::new(Mutex::new(None));
+        let head_pub_in = head_pub.clone();
+        let store_signer = signer.clone();
         std::thread::Builder::new()
             .name("xmbl-ledger".into())
             .spawn(move || {
-                let mut stores = match Stores::open(&dir) {
+                let mut stores = match Stores::open(&dir, store_signer) {
                     Ok((s, boot)) => {
                         let _ = otx.send(Ok((boot, s.evicted.clone())));
                         s
@@ -578,6 +621,18 @@ impl LedgerOps {
                             let _ = tx.send(f);
                         }
                     }
+                    let root = stores.xvsm.get_state_root();
+                    if root != stores.last_root {
+                        stores.last_root = root;
+                        let blocks = stores.counts().0.unwrap_or(0);
+                        stores.head_height = stores.head_height.max(blocks).saturating_add(1);
+                        let mut g = head_pub_in.lock().unwrap_or_else(|p| p.into_inner());
+                        if let Some(cb) = g.as_mut() {
+                            if let Ok(head) = stores.signed_head_commitment() {
+                                cb(head);
+                            }
+                        }
+                    }
                 }
                 stores.flush();
             })
@@ -593,6 +648,7 @@ impl LedgerOps {
             boot,
             mempool: Mutex::new(None),
             zk,
+            head_pub,
         };
         // the first settled reading, so a write that lands before any `chain` read still answers signed
         let first = ops.chain();
@@ -811,6 +867,50 @@ impl LedgerOps {
             let r = ledger.seal_agreed_cube(&roots, &mut hook);
             s.counts = None;
             r
+        })?
+    }
+
+    /// Register a publisher invoked whenever the Verkle state root changes.
+    pub fn set_head_publisher(
+        &self,
+        cb: impl Fn(crate::lite_state::HeadCommitment) + Send + 'static,
+    ) {
+        *self.head_pub.lock().unwrap_or_else(|p| p.into_inner()) = Some(Box::new(cb));
+    }
+
+    /// Current MAYO-1 signed head commitment from the state machine and ledger.
+    pub fn head_commitment(&self) -> Result<crate::lite_state::HeadCommitment, String> {
+        self.run(|s| s.signed_head_commitment())?
+    }
+
+    /// Read one key from the Verkle state tree together with its Verkle inclusion proof and signed head.
+    pub fn state_with_proof(&self, key: &str) -> Result<Value, String> {
+        let k = key.to_string();
+        self.run(move |s| -> Result<Value, String> {
+            let head = s.signed_head_commitment()?;
+            let root = head.state_root.clone();
+            match s.xvsm.tree_get(&k).cloned() {
+                Some(val) => {
+                    let proof = s.xvsm.generate_proof(&k)?;
+                    let proof_val = serde_json::to_value(proof).map_err(|e| e.to_string())?;
+                    Ok(json!({
+                        "ok": true,
+                        "found": true,
+                        "key": k,
+                        "value": val,
+                        "state_root": root,
+                        "proof": proof_val,
+                        "head": head,
+                    }))
+                }
+                None => Ok(json!({
+                    "ok": true,
+                    "found": false,
+                    "key": k,
+                    "state_root": root,
+                    "head": head,
+                })),
+            }
         })?
     }
 
