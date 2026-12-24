@@ -26,7 +26,9 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::Instant;
-use xmbl_cubic_ledger::ledger::{canon_d0, verify_canon_run, Added, Kv, KvOp, Ledger};
+use xmbl_cubic_ledger::ledger::{
+    canon_d0, verify_canon_run, Added, Kv, KvOp, Ledger, DEFAULT_ADOPTED_CACHE_CUBES,
+};
 use xmbl_identity::{jsjson, mayo};
 use xmbl_state_machine::persist::PersistentStateMachine;
 use xmbl_storage_compute::net::now_ms;
@@ -191,6 +193,31 @@ impl Kv for LdbKv {
                 .collect(),
         )
     }
+    fn for_each(
+        &self,
+        lo: &str,
+        hi: &str,
+        f: &mut dyn FnMut(&str, &str) -> bool,
+    ) -> Result<(), String> {
+        let mut db = self.0.borrow_mut();
+        let mut it = db.new_iter().map_err(|e| e.to_string())?;
+        it.seek(lo.as_bytes());
+        let hi_b = hi.as_bytes();
+        while let Some((k, v)) = it.current() {
+            if k.as_ref() >= hi_b {
+                break;
+            }
+            let ks = String::from_utf8_lossy(k.as_ref());
+            let vs = String::from_utf8_lossy(v.as_ref());
+            if !f(&ks, &vs) {
+                break;
+            }
+            if !it.advance() {
+                break;
+            }
+        }
+        Ok(())
+    }
     fn batch(&mut self, ops: Vec<KvOp>) -> Result<(), String> {
         let mut b = WriteBatch::default();
         for op in ops {
@@ -216,16 +243,29 @@ pub struct Stores {
 
 impl Stores {
     fn open(dir: &Path) -> Result<(Stores, Value), String> {
+        let dflt = Options::default();
         let opts = Options {
             compressor: 1,
-            ..Options::default()
+            // rusty-leveldb sizes its block cache by entry count (`block_cache_capacity_bytes / block_size`),
+            // not actual bytes. Block rows are ~10-40 KiB each, so default 1024 entries can retain ~32+ MiB;
+            // capping to 64 entries keeps the SSTable block cache to a few MiB while still accelerating lookups.
+            block_cache_capacity_bytes: 64 * dflt.block_size,
+            ..dflt
         };
         let lpath = dir.join("ledger");
         std::fs::create_dir_all(&lpath).map_err(|e| format!("{}: {e}", lpath.display()))?;
         let db = DB::open(&lpath, opts).map_err(|e| format!("ledger {}: {e}", lpath.display()))?;
         let (xvsm, report) = PersistentStateMachine::open(dir.join("xvsm"), TOTAL_SHARDS)
             .map_err(|e| format!("state machine {}: {e}", dir.join("xvsm").display()))?;
-        let mut ledger = Ledger::open(LdbKv(RefCell::new(db)), Box::new(|| now_ms() as f64));
+        let cache_cubes = std::env::var("XCS_SYNC_CACHE_CUBES")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_ADOPTED_CACHE_CUBES);
+        let mut ledger = Ledger::open_with_cache(
+            LdbKv(RefCell::new(db)),
+            Box::new(|| now_ms() as f64),
+            cache_cubes,
+        );
         // `XPC_CONSENSUS_V2=1`: a local count seals nothing; the seal rounds agree each face and cube
         ledger.set_consensus_v2(std::env::var("XPC_CONSENSUS_V2").as_deref() == Ok("1"));
         let evicted = ledger.evicted().clone();
@@ -591,17 +631,18 @@ impl LedgerOps {
     /// Every persisted cube's consensus identity, `{id, merkleRoot}`, from the `cube:` rows (unparseable rows
     /// skipped), sorted by id.
     pub fn cube_keys(&self) -> Result<Vec<(Value, Value)>, String> {
-        let rows = self.run(|s| s.ledger.kv.scan("cube:", "cube;"))??;
-        let mut cubes: Vec<(Value, Value)> = rows
-            .iter()
-            .filter_map(|(_, v)| serde_json::from_str::<Value>(v).ok())
-            .map(|c| {
-                let root = c.get("merkleRoot").cloned().unwrap_or(Value::Null);
-                (c.get("id").cloned().unwrap_or(Value::Null), root)
-            })
-            .collect();
-        cubes.sort_by_key(|(id, _)| xmbl_cubic_ledger::tx_validator::js_string(id));
-        Ok(cubes)
+        self.run(|s| {
+            let mut cubes: Vec<(Value, Value)> = Vec::new();
+            s.ledger.kv.for_each("cube:", "cube;", &mut |_, v| {
+                if let Ok(c) = serde_json::from_str::<Value>(v) {
+                    let root = c.get("merkleRoot").cloned().unwrap_or(Value::Null);
+                    cubes.push((c.get("id").cloned().unwrap_or(Value::Null), root));
+                }
+                true
+            })?;
+            cubes.sort_by_key(|(id, _)| xmbl_cubic_ledger::tx_validator::js_string(id));
+            Ok(cubes)
+        })?
     }
 
     /// Cube sync's inventory (`CubeSyncManager.localCubes`): `(id, merkleRoot)` of every `cube:` row with both,

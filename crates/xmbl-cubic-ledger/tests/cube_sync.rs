@@ -178,3 +178,130 @@ fn a_ledger_adopts_a_peers_cube_row_for_row_as_js() {
     let l = Ledger::open(l.kv, Box::new(move || now));
     check(&l, &lv["reboot"], "reboot");
 }
+
+fn synth_cube(cube_seq: usize, pad_bytes: usize) -> (String, Value) {
+    use sha2::{Digest, Sha256};
+    use xmbl_cubic_ledger::micromine::micromine;
+    use xmbl_cubic_ledger::tx_validator::micromine_body;
+
+    let sha256_hex = |b: &[u8]| -> String {
+        Sha256::digest(b)
+            .iter()
+            .map(|x| format!("{x:02x}"))
+            .collect()
+    };
+
+    let pad = "p".repeat(pad_bytes);
+    let mut blocks: Vec<(String, Value)> = Vec::with_capacity(27);
+    for j in 0..27 {
+        let seq = cube_seq * 27 + j + 1;
+        let ev_hash = sha256_hex(format!("bounded-cube-{seq}").as_bytes());
+        let stub = json!({
+            "type": "anchor",
+            "event": "task.created",
+            "hash": ev_hash,
+            "ts": 1_700_000_000_000u64 + seq as u64,
+            "prior": "",
+        });
+        let body = micromine_body(&stub).unwrap();
+        let mined = micromine(&xmbl_identity::jsjson::stringify(&body), 7).unwrap();
+        let mut tx = stub;
+        tx["xid"] = json!(mined.xid);
+        tx["nonce"] = json!(mined.nonce);
+        if pad_bytes > 0 {
+            tx["payload"] = json!(pad);
+        }
+        let cbody = consensus_body(Some(&tx)).unwrap();
+        let bhash = sha256_hex(cbody.as_bytes());
+        blocks.push((bhash, tx));
+    }
+    let mut faces_with_root: Vec<(String, Value)> = Vec::with_capacity(3);
+    for chunk in blocks.chunks(9) {
+        let mut grp = chunk.to_vec();
+        grp.sort_by(|a, b| a.0.cmp(&b.0));
+        let hashes: Vec<String> = grp.iter().map(|(h, _)| h.clone()).collect();
+        let root = face_root_of(&hashes).unwrap();
+        let face_blocks: Vec<Value> = grp
+            .into_iter()
+            .map(|(h, tx)| json!({ "hash": h, "tx": tx }))
+            .collect();
+        faces_with_root.push((root, json!({ "blocks": face_blocks })));
+    }
+    faces_with_root.sort_by(|a, b| a.0.cmp(&b.0));
+    let faces: Vec<Value> = faces_with_root.into_iter().map(|(_, f)| f).collect();
+    let payload = json!({ "faces": faces });
+    let verified = verify_cube(&payload, None).unwrap();
+    (verified.id, payload)
+}
+
+#[test]
+fn adopted_cubes_are_disk_backed_with_bounded_cache() {
+    let cap_cubes = 4;
+    let total_cubes = 12;
+    let now = 1_700_000_000_000.0;
+    let mut l = Ledger::open_with_cache(MemKv::default(), Box::new(move || now), cap_cubes);
+
+    let mut ids = Vec::with_capacity(total_cubes);
+    for i in 0..total_cubes {
+        let (id, payload) = synth_cube(i, 64);
+        assert_eq!(adopt(&mut l, &payload), Some(27));
+        assert!(
+            l.adopted_cache_len() <= cap_cubes * 27,
+            "cache exceeded cap after cube {i}: {} > {}",
+            l.adopted_cache_len(),
+            cap_cubes * 27
+        );
+        ids.push(id);
+    }
+
+    assert_eq!(l.adopted_cache_len(), cap_cubes * 27);
+    assert_eq!(l.blocks_len(), cap_cubes * 27);
+    assert_eq!(l.local_cubes().len(), total_cubes);
+
+    // Oldest evicted cube is served cleanly from disk and verifies against its id.
+    let evicted_payload = l
+        .build_payload(&ids[0])
+        .expect("evicted cube must still be servable from disk");
+    assert_eq!(
+        verify_cube(&evicted_payload, Some(&ids[0])).unwrap().id,
+        ids[0]
+    );
+
+    // Newest cached cube is served cleanly from RAM and verifies against its id.
+    let cached_payload = l
+        .build_payload(&ids[total_cubes - 1])
+        .expect("cached cube must be servable");
+    assert_eq!(
+        verify_cube(&cached_payload, Some(&ids[total_cubes - 1]))
+            .unwrap()
+            .id,
+        ids[total_cubes - 1]
+    );
+
+    // Reopening from disk keeps the in-memory cache bounded while preserving every persisted cube.
+    let reopened = Ledger::open_with_cache(l.kv, Box::new(move || now), cap_cubes);
+    assert_eq!(reopened.adopted_cache_len(), cap_cubes * 27);
+    assert_eq!(reopened.blocks_len(), cap_cubes * 27);
+    assert_eq!(reopened.local_cubes().len(), total_cubes);
+    let after_reboot = reopened
+        .build_payload(&ids[0])
+        .expect("evicted cube must survive reboot and serve from disk");
+    assert_eq!(
+        verify_cube(&after_reboot, Some(&ids[0])).unwrap().id,
+        ids[0]
+    );
+
+    // Zero-cache mode keeps 0 adopted blocks in memory while still persisting and serving from disk.
+    let mut disk_only = Ledger::open_with_cache(MemKv::default(), Box::new(move || now), 0);
+    for i in 100..103 {
+        let (id, payload) = synth_cube(i, 32);
+        assert_eq!(adopt(&mut disk_only, &payload), Some(27));
+        assert_eq!(disk_only.adopted_cache_len(), 0);
+        assert_eq!(disk_only.blocks_len(), 0);
+        let served = disk_only
+            .build_payload(&id)
+            .expect("disk-only cube must be servable");
+        assert_eq!(verify_cube(&served, Some(&id)).unwrap().id, id);
+    }
+    assert_eq!(disk_only.local_cubes().len(), 3);
+}
