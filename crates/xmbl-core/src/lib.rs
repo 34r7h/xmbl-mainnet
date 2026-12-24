@@ -40,7 +40,11 @@ pub mod lite_state;
 pub mod modules;
 pub mod node_config;
 #[cfg(all(feature = "net", unix))]
+pub mod probe;
+#[cfg(all(feature = "net", unix))]
 pub mod repair;
+#[cfg(all(feature = "net", unix))]
+pub mod service;
 #[cfg(all(feature = "net", unix))]
 pub mod zk_commit;
 
