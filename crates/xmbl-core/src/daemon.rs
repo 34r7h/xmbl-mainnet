@@ -2037,13 +2037,17 @@ impl Daemon {
 
 /// Read current process RSS (`VmRSS` / `RssAnon` on Linux; `ru_maxrss` on other Unix platforms)
 /// for `debug.mem`.
-fn process_mem_stats() -> Value {
-    let pid = std::process::id();
+static PEAK_RSS_KIB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Read current process resident memory in KiB (`VmRSS` on Linux, `ri_phys_footprint` on macOS,
+/// `ru_maxrss` fallback elsewhere) and update the process-wide high-water mark.
+pub fn sample_rss_kib() -> (Option<u64>, Option<u64>) {
+    use std::sync::atomic::Ordering;
+    let mut rss_kib: Option<u64> = None;
+    let mut os_peak_kib: Option<u64> = None;
+
     #[cfg(target_os = "linux")]
     {
-        let mut rss_kib: Option<u64> = None;
-        let mut rss_anon_kib: Option<u64> = None;
-        let mut rss_file_kib: Option<u64> = None;
         if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
             for line in status.lines() {
                 let parse_kb = |prefix: &str| {
@@ -2053,7 +2057,69 @@ fn process_mem_stats() -> Value {
                 };
                 if let Some(v) = parse_kb("VmRSS:") {
                     rss_kib = Some(v);
-                } else if let Some(v) = parse_kb("RssAnon:") {
+                } else if let Some(v) = parse_kb("VmHWM:") {
+                    os_peak_kib = Some(v);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn proc_pid_rusage(
+                pid: libc::c_int,
+                flavor: libc::c_int,
+                buffer: *mut u8,
+            ) -> libc::c_int;
+        }
+        const RUSAGE_INFO_V2: libc::c_int = 2;
+        let mut buf = [0u8; 512];
+        let pid = std::process::id() as libc::c_int;
+        // SAFETY: `rusage_info_v2` is <= 296 bytes; `ri_phys_footprint` is u64 at byte offset 72.
+        if unsafe { proc_pid_rusage(pid, RUSAGE_INFO_V2, buf.as_mut_ptr()) } == 0 {
+            let bytes = u64::from_ne_bytes(buf[72..80].try_into().unwrap());
+            rss_kib = Some(bytes / 1024);
+        }
+        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+        if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) } == 0 {
+            os_peak_kib = Some((ru.ru_maxrss as u64) / 1024);
+        }
+    }
+
+    #[cfg(all(not(target_os = "linux"), not(target_os = "macos")))]
+    {
+        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+        if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) } == 0 {
+            let v = ru.ru_maxrss as u64;
+            rss_kib = Some(v);
+            os_peak_kib = Some(v);
+        }
+    }
+
+    let candidate = rss_kib.into_iter().chain(os_peak_kib).max();
+    let peak = candidate.map(|c| {
+        let prev = PEAK_RSS_KIB.fetch_max(c, Ordering::Relaxed);
+        prev.max(c)
+    });
+    (rss_kib, peak)
+}
+
+fn process_mem_stats() -> Value {
+    let pid = std::process::id();
+    let (rss_kib, peak_rss_kib) = sample_rss_kib();
+    #[cfg(target_os = "linux")]
+    {
+        let mut rss_anon_kib: Option<u64> = None;
+        let mut rss_file_kib: Option<u64> = None;
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            for line in status.lines() {
+                let parse_kb = |prefix: &str| {
+                    line.strip_prefix(prefix)
+                        .and_then(|rest| rest.split_whitespace().next())
+                        .and_then(|v| v.parse::<u64>().ok())
+                };
+                if let Some(v) = parse_kb("RssAnon:") {
                     rss_anon_kib = Some(v);
                 } else if let Some(v) = parse_kb("RssFile:") {
                     rss_file_kib = Some(v);
@@ -2063,28 +2129,18 @@ fn process_mem_stats() -> Value {
         return json!({
             "pid": pid,
             "rss_kib": rss_kib,
+            "peak_rss_kib": peak_rss_kib,
             "rss_anon_kib": rss_anon_kib,
             "rss_file_kib": rss_file_kib,
         });
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
-        let max_rss_kib = if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) } == 0 {
-            #[cfg(target_os = "macos")]
-            {
-                Some((ru.ru_maxrss as u64) / 1024)
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                Some(ru.ru_maxrss as u64)
-            }
-        } else {
-            None
-        };
         json!({
             "pid": pid,
-            "max_rss_kib": max_rss_kib,
+            "rss_kib": rss_kib,
+            "peak_rss_kib": peak_rss_kib,
+            "max_rss_kib": peak_rss_kib,
         })
     }
 }
