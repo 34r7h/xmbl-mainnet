@@ -20,9 +20,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use xmbl_consensus::js::truthy;
-use xmbl_cubic_ledger::cube_sync::{
-    diff_wanted, verify_cube, TOPIC_CUBE, TOPIC_DIGEST, TOPIC_LIST,
-};
+use xmbl_cubic_ledger::cube_sync::{verify_cube, TOPIC_CUBE, TOPIC_DIGEST, TOPIC_LIST};
 use xmbl_cubic_ledger::tx_validator::js_string;
 use xmbl_identity::jsjson;
 use xmbl_networking::net::NetNode;
@@ -295,38 +293,44 @@ impl CubeSync {
             return;
         };
         self.expire_pending();
+        let slots = (self.cfg.max_in_flight - self.st().pending.len() as f64).max(0.0) as usize;
+        if slots == 0 {
+            return;
+        }
         let mine: HashSet<String> = self.local_cubes().into_iter().map(|(id, _)| id).collect();
-        let id_of = |c: &Value| c.get("id").and_then(Value::as_str).map(str::to_string);
-        let missing: Vec<&Value> = cubes
-            .iter()
-            .filter(|c| id_of(c).is_some_and(|id| !mine.contains(&id)))
-            .collect();
-        let wanted = {
+        let wanted: Vec<String> = {
             let st = self.st();
-            let fresh: Vec<Value> = missing
-                .iter()
-                .filter(|c| !st.unservable.contains_key(&id_of(c).unwrap()))
-                .map(|c| (*c).clone())
-                .collect();
+            let mut fresh: Vec<&str> = Vec::new();
+            let mut retryable: Vec<&str> = Vec::new();
+            for c in cubes {
+                let Some(id) = c.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                if mine.contains(id) || st.pending.contains_key(id) {
+                    continue;
+                }
+                match st.unservable.get(id).copied() {
+                    None => fresh.push(id),
+                    Some(n) if (n as f64) < self.cfg.max_attempts => retryable.push(id),
+                    Some(_) => {}
+                }
+            }
             let pool = if fresh.is_empty() {
-                missing
-                    .iter()
-                    .filter(|c| {
-                        (st.unservable.get(&id_of(c).unwrap()).copied().unwrap_or(0) as f64)
-                            < self.cfg.max_attempts
-                    })
-                    .map(|c| (*c).clone())
-                    .collect()
+                &mut retryable
             } else {
-                fresh
+                &mut fresh
             };
-            let slots = (self.cfg.max_in_flight - st.pending.len() as f64).max(0.0);
-            diff_wanted(&mine, &pool, slots as usize)
+            pool.sort_unstable();
+            pool.dedup();
+            pool.truncate(slots);
+            pool.iter().map(|id| (*id).to_string()).collect()
         };
         for id in wanted {
             {
                 let mut st = self.st();
-                if st.pending.contains_key(&id) {
+                if (st.pending.len() as f64) >= self.cfg.max_in_flight
+                    || st.pending.contains_key(&id)
+                {
                     continue;
                 }
                 st.pending.insert(id.clone(), now_ms());
@@ -361,6 +365,7 @@ impl CubeSync {
             let mut st = self.st();
             if let Some(id) = m["id"].as_str() {
                 st.pending.remove(id);
+                st.unservable.remove(id);
             }
             st.stats.cubes_fetched += 1;
         }

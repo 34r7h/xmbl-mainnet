@@ -4852,7 +4852,8 @@ fn synth_sync_cubes(total: usize, pad_bytes: usize) -> Vec<(String, String, Valu
 
 /// Syncing 3,000 cubes (81,000 blocks) with default cache settings persists every cube to disk,
 /// keeps `blocks_in_memory` capped, holds daemon RSS/footprint under an absolute 150 MiB ceiling,
-/// plateaus between 1,500 and 3,000 cubes, serves evicted cubes back from disk, and restarts bounded.
+/// plots RSS at 1,000, 2,000, and 3,000 cubes asserting a flat slope (no linear/superlinear growth),
+/// serves evicted cubes back from disk, and restarts bounded.
 #[test]
 fn daemon_cube_sync_rss_stays_bounded_past_cache_cap() {
     use std::collections::HashMap;
@@ -4863,12 +4864,13 @@ fn daemon_cube_sync_rss_stays_bounded_past_cache_cap() {
     };
     use xmbl_cubic_ledger::ledger::DEFAULT_ADOPTED_CACHE_CUBES;
 
-    const MIDPOINT_CUBES: usize = 1500;
-    const TOTAL_CUBES: usize = 3000;
+    const CHECKPOINTS: [usize; 3] = [1000, 2000, 3000];
+    const TOTAL_CUBES: usize = CHECKPOINTS[2];
     // 27 blocks * ~400 B payload ≈ ~20 KiB JSON/cube (~26 MiB snappy on disk at 3,000 cubes, matching prod).
     const PAD_BYTES: usize = 400;
     const RSS_CEILING_KIB: u64 = 150 * 1024;
-    const PLATEAU_MAX_GROWTH_KIB: u64 = 20 * 1024;
+    const SEGMENT_MAX_GROWTH_KIB: u64 = 15 * 1024;
+    const TOTAL_SLOPE_MAX_GROWTH_KIB: u64 = 20 * 1024;
 
     let root = scratch("syncrss");
     let cubes = synth_sync_cubes(TOTAL_CUBES, PAD_BYTES);
@@ -4884,7 +4886,7 @@ fn daemon_cube_sync_rss_stays_bounded_past_cache_cap() {
         .collect();
     drop(cubes);
     let exposed: Arc<Mutex<Vec<(String, String)>>> =
-        Arc::new(Mutex::new(all_meta[..MIDPOINT_CUBES].to_vec()));
+        Arc::new(Mutex::new(all_meta[..CHECKPOINTS[0]].to_vec()));
     let served_back: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
 
     // In-process libp2p peer serving cubes on sync:digest / sync:list / sync:cube.
@@ -5027,42 +5029,53 @@ fn daemon_cube_sync_rss_stays_bounded_past_cache_cap() {
     };
 
     let max_cached_blocks = (DEFAULT_ADOPTED_CACHE_CUBES * 27) as u64;
+    let mut mem_at = [0u64; 3];
+    let mut ch_after = Value::Null;
 
-    // Phase 1: sync the first 1,500 cubes (40,500 blocks).
-    wait_count(MIDPOINT_CUBES as u64, 120);
-    let ch_mid = ok(&sock, json!({ "op": "chain" }));
-    let mem_mid = process_footprint_kib(node.pid);
-    assert!(
-        ch_mid["cube_curve"]["blocks_in_memory"].as_u64().unwrap() <= max_cached_blocks,
-        "blocks_in_memory exceeded default cap at {MIDPOINT_CUBES} cubes: {ch_mid}"
-    );
-    assert!(
-        mem_mid <= RSS_CEILING_KIB,
-        "RSS/footprint at {MIDPOINT_CUBES} cubes ({:.1} MiB) exceeded 150 MiB ceiling",
-        mem_mid as f64 / 1024.0
-    );
+    // Sync in three checkpoints (1,000 -> 2,000 -> 3,000 cubes / 81,000 blocks) and plot RSS/footprint.
+    for (idx, &target) in CHECKPOINTS.iter().enumerate() {
+        if idx > 0 {
+            let slice = all_meta[..target].to_vec();
+            let pub_dig = json!({
+                "nodeId": peer_id,
+                "count": slice.len(),
+                "digest": set_digest(&slice),
+            });
+            *exposed.lock().unwrap() = slice;
+            let _ = block_on(peer.publish(
+                TOPIC_DIGEST,
+                xmbl_identity::jsjson::stringify(&pub_dig).into_bytes(),
+            ));
+        }
+        wait_count(target as u64, 180);
+        let ch = ok(&sock, json!({ "op": "chain" }));
+        let mem = process_footprint_kib(node.pid);
+        mem_at[idx] = mem;
+        assert!(
+            ch["cube_curve"]["blocks_in_memory"].as_u64().unwrap() <= max_cached_blocks,
+            "blocks_in_memory exceeded default cap at {target} cubes: {ch}"
+        );
+        assert!(
+            mem <= RSS_CEILING_KIB,
+            "RSS/footprint at {target} cubes ({:.1} MiB) exceeded 150 MiB ceiling",
+            mem as f64 / 1024.0
+        );
+        ch_after = ch;
+    }
 
-    // Phase 2: expose remaining 1,500 cubes (total 3,000 cubes / 81,000 blocks).
-    *exposed.lock().unwrap() = all_meta.clone();
-    let pub_dig = json!({
-        "nodeId": peer_id,
-        "count": all_meta.len(),
-        "digest": set_digest(&all_meta),
-    });
-    let _ = block_on(peer.publish(
-        TOPIC_DIGEST,
-        xmbl_identity::jsjson::stringify(&pub_dig).into_bytes(),
-    ));
-    wait_count(TOTAL_CUBES as u64, 180);
-
-    let ch_after = ok(&sock, json!({ "op": "chain" }));
-    let mem_after = process_footprint_kib(node.pid);
-    let mem_growth_kib = mem_after.saturating_sub(mem_mid);
+    let delta_1k_2k = mem_at[1].saturating_sub(mem_at[0]);
+    let delta_2k_3k = mem_at[2].saturating_sub(mem_at[1]);
+    let delta_1k_3k = mem_at[2].saturating_sub(mem_at[0]);
     eprintln!(
-        "sync RSS (3000 cubes): at {MIDPOINT_CUBES}={:.1} MiB, at {TOTAL_CUBES}={:.1} MiB, plateau_delta={:.1} MiB, blocks_in_memory={}, blocks_persisted={}",
-        mem_mid as f64 / 1024.0,
-        mem_after as f64 / 1024.0,
-        mem_growth_kib as f64 / 1024.0,
+        "sync RSS curve (cubes -> MiB): 1000={:.1}, 2000={:.1}, 3000={:.1} | slopes: 1k->2k={:+.1} MiB ({:+.2} KiB/cube), 2k->3k={:+.1} MiB ({:+.2} KiB/cube), 1k->3k={:+.1} MiB | blocks_in_memory={}, blocks_persisted={}",
+        mem_at[0] as f64 / 1024.0,
+        mem_at[1] as f64 / 1024.0,
+        mem_at[2] as f64 / 1024.0,
+        (mem_at[1] as f64 - mem_at[0] as f64) / 1024.0,
+        (mem_at[1] as f64 - mem_at[0] as f64) / 1000.0,
+        (mem_at[2] as f64 - mem_at[1] as f64) / 1024.0,
+        (mem_at[2] as f64 - mem_at[1] as f64) / 1000.0,
+        (mem_at[2] as f64 - mem_at[0] as f64) / 1024.0,
         ch_after["cube_curve"]["blocks_in_memory"],
         ch_after["cube_curve"]["blocks_persisted"],
     );
@@ -5078,20 +5091,26 @@ fn daemon_cube_sync_rss_stays_bounded_past_cache_cap() {
         "{ch_after}"
     );
     assert!(
-        ch_after["cube_curve"]["blocks_in_memory"].as_u64().unwrap() <= max_cached_blocks,
-        "blocks_in_memory exceeded default cap after {TOTAL_CUBES} cubes: {ch_after}"
+        delta_1k_2k <= SEGMENT_MAX_GROWTH_KIB,
+        "RSS/footprint slope 1000->2000 not flat: grew by {:.1} MiB ({:.1} -> {:.1} MiB)",
+        delta_1k_2k as f64 / 1024.0,
+        mem_at[0] as f64 / 1024.0,
+        mem_at[1] as f64 / 1024.0
     );
     assert!(
-        mem_after <= RSS_CEILING_KIB,
-        "RSS/footprint at {TOTAL_CUBES} cubes ({:.1} MiB) exceeded 150 MiB ceiling",
-        mem_after as f64 / 1024.0
+        delta_2k_3k <= SEGMENT_MAX_GROWTH_KIB,
+        "RSS/footprint slope 2000->3000 not flat: grew by {:.1} MiB ({:.1} -> {:.1} MiB)",
+        delta_2k_3k as f64 / 1024.0,
+        mem_at[1] as f64 / 1024.0,
+        mem_at[2] as f64 / 1024.0
     );
     assert!(
-        mem_growth_kib <= PLATEAU_MAX_GROWTH_KIB,
-        "RSS/footprint did not plateau between {MIDPOINT_CUBES} and {TOTAL_CUBES} cubes: grew by {:.1} MiB ({:.1} -> {:.1} MiB)",
-        mem_growth_kib as f64 / 1024.0,
-        mem_mid as f64 / 1024.0,
-        mem_after as f64 / 1024.0
+        delta_1k_3k <= TOTAL_SLOPE_MAX_GROWTH_KIB,
+        "RSS/footprint did not stay flat from 1000 to 3000 cubes: grew by {:.1} MiB ({:.1} -> {:.1} -> {:.1} MiB)",
+        delta_1k_3k as f64 / 1024.0,
+        mem_at[0] as f64 / 1024.0,
+        mem_at[1] as f64 / 1024.0,
+        mem_at[2] as f64 / 1024.0
     );
 
     // Proof that evicted cube #0 is still served back from disk on sync:cube.
