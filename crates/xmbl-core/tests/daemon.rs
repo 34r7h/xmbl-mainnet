@@ -4719,3 +4719,387 @@ fn daemon_dials_published_seeds_when_bootstrap_unset() {
         String::from_utf8_lossy(&stop.stderr)
     );
 }
+
+/// Current Resident Set Size of `pid` in KiB.
+fn process_rss_kib(pid: u32) -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                if let Some(kb) = rest.split_whitespace().next() {
+                    return kb.parse::<u64>().unwrap();
+                }
+            }
+        }
+        panic!("VmRSS not found in /proc/{pid}/status");
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let out = Command::new("ps")
+            .args(["-o", "rss=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "ps failed for pid {pid}");
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<u64>()
+            .unwrap()
+    }
+}
+
+/// Build a self-certifying cube whose 27 anchor txs each carry `pad_bytes` of payload (~27 * pad_bytes JSON).
+fn synth_sync_cube(cube_seq: usize, pad_bytes: usize) -> (String, String, Value) {
+    use sha2::{Digest, Sha256};
+    use xmbl_cubic_ledger::cube_sync::{face_root_of, verify_cube};
+    use xmbl_cubic_ledger::ledger::consensus_body;
+    use xmbl_cubic_ledger::micromine::micromine;
+    use xmbl_cubic_ledger::tx_validator::micromine_body;
+
+    let sha256_hex = |b: &[u8]| -> String {
+        Sha256::digest(b)
+            .iter()
+            .map(|x| format!("{x:02x}"))
+            .collect()
+    };
+
+    let pad = "x".repeat(pad_bytes);
+    let mut blocks: Vec<(String, Value)> = Vec::with_capacity(27);
+    for j in 0..27 {
+        let seq = cube_seq * 27 + j + 1;
+        let ev_hash = sha256_hex(format!("rss-cube-{seq}").as_bytes());
+        let stub = json!({
+            "type": "anchor",
+            "event": "task.created",
+            "hash": ev_hash,
+            "ts": 1_700_000_000_000u64 + seq as u64,
+            "prior": "",
+        });
+        let body = micromine_body(&stub).unwrap();
+        let mined = micromine(&xmbl_identity::jsjson::stringify(&body), 7).unwrap();
+        let mut tx = stub;
+        tx["xid"] = json!(mined.xid);
+        tx["nonce"] = json!(mined.nonce);
+        tx["payload"] = json!(pad);
+        let cbody = consensus_body(Some(&tx)).unwrap();
+        let bhash = sha256_hex(cbody.as_bytes());
+        blocks.push((bhash, tx));
+    }
+    let mut faces_with_root: Vec<(String, Value)> = Vec::with_capacity(3);
+    for chunk in blocks.chunks(9) {
+        let mut grp = chunk.to_vec();
+        grp.sort_by(|a, b| a.0.cmp(&b.0));
+        let hashes: Vec<String> = grp.iter().map(|(h, _)| h.clone()).collect();
+        let root = face_root_of(&hashes).unwrap();
+        let face_blocks: Vec<Value> = grp
+            .into_iter()
+            .map(|(h, tx)| json!({ "hash": h, "tx": tx }))
+            .collect();
+        faces_with_root.push((root, json!({ "blocks": face_blocks })));
+    }
+    faces_with_root.sort_by(|a, b| a.0.cmp(&b.0));
+    let faces: Vec<Value> = faces_with_root.into_iter().map(|(_, f)| f).collect();
+    let payload = json!({ "faces": faces });
+    let v = verify_cube(&payload, None).unwrap();
+    (v.id, v.merkle_root, payload)
+}
+
+/// Syncing far more cubes than the in-memory cache cap (`XCS_SYNC_CACHE_CUBES`) persists every cube to disk,
+/// keeps `blocks_in_memory` capped, serves evicted cubes back from disk, and keeps daemon RSS bounded.
+#[test]
+fn daemon_cube_sync_rss_stays_bounded_past_cache_cap() {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use xmbl_cubic_ledger::cube_sync::{
+        set_digest, verify_cube, TOPIC_CUBE, TOPIC_DIGEST, TOPIC_LIST,
+    };
+
+    const CACHE_CAP_CUBES: usize = 4;
+    const WARMUP_CUBES: usize = 12;
+    const TOTAL_CUBES: usize = 80;
+    // 27 blocks * 32 KiB ≈ 864 KiB JSON per cube (~69 MiB total across 80 cubes; >80 MiB if kept resident).
+    const PAD_BYTES: usize = 32 * 1024;
+
+    let root = scratch("syncrss");
+    let cubes: Vec<(String, String, Value)> = (0..TOTAL_CUBES)
+        .map(|i| synth_sync_cube(i, PAD_BYTES))
+        .collect();
+    let cube_map: Arc<HashMap<String, Value>> = Arc::new(
+        cubes
+            .iter()
+            .map(|(id, _, payload)| (id.clone(), payload["faces"].clone()))
+            .collect(),
+    );
+    let all_meta: Vec<(String, String)> = cubes
+        .iter()
+        .map(|(id, mr, _)| (id.clone(), mr.clone()))
+        .collect();
+    let exposed: Arc<Mutex<Vec<(String, String)>>> =
+        Arc::new(Mutex::new(all_meta[..WARMUP_CUBES].to_vec()));
+    let served_back: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+
+    // In-process libp2p peer serving cubes on sync:digest / sync:list / sync:cube.
+    let peer_key = Keypair::generate_ed25519();
+    let peer = NetNode::start(
+        peer_key,
+        NodeOptions {
+            listen: vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
+            mdns: false,
+            ..NodeOptions::default()
+        },
+    )
+    .unwrap();
+    let peer_id = peer.peer_id().to_string();
+    let peer_addr = block_on(peer.addrs()).unwrap()[0].to_string();
+    for topic in [TOPIC_DIGEST, TOPIC_LIST, TOPIC_CUBE] {
+        block_on(peer.subscribe(topic)).unwrap();
+    }
+    let mut rx = peer.messages();
+    let p_in = peer.clone();
+    let p_id = peer_id.clone();
+    let exp_in = exposed.clone();
+    let map_in = cube_map.clone();
+    let back_in = served_back.clone();
+    let target_evicted_id = all_meta[0].0.clone();
+    let stop_peer = Arc::new(AtomicBool::new(false));
+    let stop_in = stop_peer.clone();
+    let peer_thread = std::thread::spawn(move || {
+        use tokio::sync::broadcast::error::TryRecvError;
+        while !stop_in.load(Ordering::Relaxed) {
+            match rx.try_recv() {
+                Ok(m) => {
+                    let Ok(msg) = serde_json::from_slice::<Value>(&m.data) else {
+                        continue;
+                    };
+                    if msg.get("nodeId").and_then(Value::as_str) == Some(p_id.as_str()) {
+                        continue;
+                    }
+                    match m.topic.as_str() {
+                        TOPIC_DIGEST => {
+                            let list = exp_in.lock().unwrap().clone();
+                            let dig = set_digest(&list);
+                            if msg.get("digest").and_then(Value::as_str) != Some(dig.as_str()) {
+                                let body = json!({
+                                    "nodeId": p_id,
+                                    "count": list.len(),
+                                    "digest": dig,
+                                });
+                                let _ = block_on(p_in.publish(
+                                    TOPIC_DIGEST,
+                                    xmbl_identity::jsjson::stringify(&body).into_bytes(),
+                                ));
+                            }
+                        }
+                        TOPIC_LIST => {
+                            if msg.get("req").and_then(Value::as_str).is_some() {
+                                let list = exp_in.lock().unwrap().clone();
+                                let rows: Vec<Value> = list
+                                    .into_iter()
+                                    .map(|(id, mr)| json!({ "id": id, "merkleRoot": mr }))
+                                    .collect();
+                                let body = json!({ "nodeId": p_id, "cubes": rows });
+                                let _ = block_on(p_in.publish(
+                                    TOPIC_LIST,
+                                    xmbl_identity::jsjson::stringify(&body).into_bytes(),
+                                ));
+                            }
+                        }
+                        TOPIC_CUBE => {
+                            if let Some(req_id) = msg.get("id").and_then(Value::as_str) {
+                                if msg.get("req").and_then(Value::as_str).is_some() {
+                                    if let Some(faces) = map_in.get(req_id) {
+                                        let body =
+                                            json!({ "nodeId": p_id, "id": req_id, "faces": faces });
+                                        let _ = block_on(p_in.publish(
+                                            TOPIC_CUBE,
+                                            xmbl_identity::jsjson::stringify(&body).into_bytes(),
+                                        ));
+                                    }
+                                } else if req_id == target_evicted_id
+                                    && msg.get("faces").is_some_and(Value::is_array)
+                                {
+                                    *back_in.lock().unwrap() = Some(msg);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Err(TryRecvError::Lagged(_)) => continue,
+                Err(TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(10)),
+                Err(TryRecvError::Closed) => break,
+            }
+        }
+    });
+
+    let roles = json!({
+        "storage": false,
+        "compute": false,
+        "validate": false,
+        "lead": false,
+        "contracts": false,
+        "relay": false
+    });
+    let mut cfg: Value =
+        serde_json::from_str(&std::fs::read_to_string(write_config(&root, "n", roles)).unwrap())
+            .unwrap();
+    cfg["bootstrap_peers"] = json!([peer_addr]);
+    let cfg_path = root.join("n.json");
+    let sock = root.join("n/node.sock");
+    let lock = root.join("n.lock");
+    std::fs::write(&cfg_path, cfg.to_string()).unwrap();
+
+    let make_cmd = || {
+        let mut c = node_cmd(&cfg_path, &lock, "start");
+        c.env("HOME", &root)
+            .env("XMBL_MDNS", "0")
+            .env("XCS_SYNC", "1")
+            .env("XCS_SYNC_DIGEST_MS", "300")
+            .env("XCS_SYNC_MAX_INFLIGHT", "8")
+            .env("XCS_SYNC_CACHE_CUBES", CACHE_CAP_CUBES.to_string());
+        c
+    };
+
+    let node = start_cmd(make_cmd(), &sock);
+
+    let wait_count = |want: u64, secs: u64| {
+        let until = Instant::now() + Duration::from_secs(secs);
+        loop {
+            let r = ok(&sock, json!({ "op": "list_cube_keys" }));
+            if r["count"].as_u64() == Some(want) {
+                return r;
+            }
+            assert!(
+                Instant::now() < until,
+                "timed out waiting for {want} synced cubes: last={r}"
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+
+    // Phase 1: sync past the 4-cube cap so cache & LevelDB buffers are warmed up.
+    wait_count(WARMUP_CUBES as u64, 60);
+    let ch_warm = ok(&sock, json!({ "op": "chain" }));
+    let rss_warm = process_rss_kib(node.pid);
+    assert!(
+        ch_warm["cube_curve"]["blocks_in_memory"].as_u64().unwrap()
+            <= (CACHE_CAP_CUBES * 27) as u64,
+        "blocks_in_memory exceeded cap during warmup: {ch_warm}"
+    );
+
+    // Phase 2: expose 52 more cubes (total 64 = 16x the cap, ~45 MiB additional JSON).
+    *exposed.lock().unwrap() = all_meta.clone();
+    let pub_dig = json!({
+        "nodeId": peer_id,
+        "count": all_meta.len(),
+        "digest": set_digest(&all_meta),
+    });
+    let _ = block_on(peer.publish(
+        TOPIC_DIGEST,
+        xmbl_identity::jsjson::stringify(&pub_dig).into_bytes(),
+    ));
+    wait_count(TOTAL_CUBES as u64, 120);
+
+    let ch_after = ok(&sock, json!({ "op": "chain" }));
+    let rss_after = process_rss_kib(node.pid);
+    let rss_growth_kib = rss_after.saturating_sub(rss_warm);
+    eprintln!(
+        "sync RSS: warm={} KiB ({:.1} MiB), after {} cubes={} KiB ({:.1} MiB), delta={} KiB ({:.1} MiB), blocks_in_memory={}, blocks_persisted={}",
+        rss_warm,
+        rss_warm as f64 / 1024.0,
+        TOTAL_CUBES,
+        rss_after,
+        rss_after as f64 / 1024.0,
+        rss_growth_kib,
+        rss_growth_kib as f64 / 1024.0,
+        ch_after["cube_curve"]["blocks_in_memory"],
+        ch_after["cube_curve"]["blocks_persisted"],
+    );
+
+    assert_eq!(
+        ch_after["cube_curve"]["cubes_persisted"],
+        json!(TOTAL_CUBES),
+        "{ch_after}"
+    );
+    assert_eq!(
+        ch_after["cube_curve"]["blocks_persisted"],
+        json!(TOTAL_CUBES * 27),
+        "{ch_after}"
+    );
+    assert!(
+        ch_after["cube_curve"]["blocks_in_memory"].as_u64().unwrap()
+            <= (CACHE_CAP_CUBES * 27) as u64,
+        "blocks_in_memory exceeded cap after {TOTAL_CUBES} cubes: {ch_after}"
+    );
+    // 68 more cubes would add ~70+ MiB if kept resident in RAM; bounded cache must stay well under 32 MiB growth.
+    assert!(
+        rss_growth_kib <= 32 * 1024,
+        "RSS grew by {} KiB ({:.1} MiB) syncing {} extra cubes (warm={} KiB, after={} KiB)",
+        rss_growth_kib,
+        rss_growth_kib as f64 / 1024.0,
+        TOTAL_CUBES - WARMUP_CUBES,
+        rss_warm,
+        rss_after
+    );
+
+    // Proof that evicted cube #0 is still served back from disk on sync:cube.
+    let req = json!({ "req": peer_id, "id": all_meta[0].0 });
+    let _ = block_on(peer.publish(
+        TOPIC_CUBE,
+        xmbl_identity::jsjson::stringify(&req).into_bytes(),
+    ));
+    let until = Instant::now() + Duration::from_secs(20);
+    let fetched = loop {
+        if let Some(m) = served_back.lock().unwrap().take() {
+            break m;
+        }
+        assert!(
+            Instant::now() < until,
+            "daemon did not serve evicted cube {} from disk",
+            all_meta[0].0
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(
+        verify_cube(&fetched, Some(&all_meta[0].0)).unwrap().id,
+        all_meta[0].0
+    );
+
+    // Stop and restart: rehydration from 64 persisted cubes must also stay bounded.
+    assert_eq!(run(&cfg_path, &lock, "stop").status.code(), Some(0));
+    assert_eq!(node.exit_code(Duration::from_secs(10)), Some(0));
+
+    let restarted = start_cmd(make_cmd(), &sock);
+    let ch_boot = ok(&sock, json!({ "op": "chain" }));
+    let rss_boot = process_rss_kib(restarted.pid);
+    eprintln!(
+        "sync RSS after restart on {} cubes: {} KiB ({:.1} MiB), blocks_in_memory={}",
+        TOTAL_CUBES,
+        rss_boot,
+        rss_boot as f64 / 1024.0,
+        ch_boot["cube_curve"]["blocks_in_memory"],
+    );
+    assert_eq!(
+        ok(&sock, json!({ "op": "list_cube_keys" }))["count"],
+        json!(TOTAL_CUBES)
+    );
+    assert!(
+        ch_boot["cube_curve"]["blocks_in_memory"].as_u64().unwrap()
+            <= (CACHE_CAP_CUBES * 27) as u64,
+        "blocks_in_memory exceeded cap after restart: {ch_boot}"
+    );
+    assert!(
+        rss_boot <= rss_warm + 32 * 1024,
+        "post-restart RSS {} KiB exceeded bound (warm {} KiB + 32 MiB)",
+        rss_boot,
+        rss_warm
+    );
+
+    assert_eq!(run(&cfg_path, &lock, "stop").status.code(), Some(0));
+    assert_eq!(restarted.exit_code(Duration::from_secs(10)), Some(0));
+    stop_peer.store(true, Ordering::Relaxed);
+    peer.shutdown();
+    let _ = peer_thread.join();
+    let _ = std::fs::remove_dir_all(&root);
+}
