@@ -1521,6 +1521,42 @@ impl Daemon {
         m
     }
 
+    /// The `debug.mem` op: live sizes of every in-memory structure across the ledger, cube sync,
+    /// consensus, `PubsubHub` subscriber queues, `BoundedGossipsub` per-peer queues/counters, and
+    /// process RSS.
+    fn debug_mem(&self) -> Value {
+        let ledger = match &self.ledger {
+            Some(l) => l.mem_stats().unwrap_or_else(|e| json!({ "error": e })),
+            None => Value::Null,
+        };
+        let cube_sync = self
+            .cube_sync
+            .as_ref()
+            .map_or(Value::Null, |cs| cs.mem_stats());
+        let consensus = self
+            .consensus
+            .as_ref()
+            .map_or(Value::Null, |c| c.mem_stats());
+        let net = futures::executor::block_on(self.node.mem_stats())
+            .unwrap_or_else(|e| json!({ "error": e }));
+        let peer_registry_peers = self
+            .registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .peers
+            .len();
+        json!({
+            "ok": true,
+            "process": process_mem_stats(),
+            "ledger": ledger,
+            "cube_sync": cube_sync,
+            "consensus": consensus,
+            "pubsub_hub": net.get("pubsub_hub").cloned().unwrap_or(Value::Null),
+            "gossipsub": net.get("gossipsub").cloned().unwrap_or(Value::Null),
+            "peer_registry": { "peers": peer_registry_peers },
+        })
+    }
+
     /// Answer one control request.
     pub fn handle(&self, req: &Value) -> Value {
         let ok = |mut m: Map<String, Value>| {
@@ -1871,6 +1907,7 @@ impl Daemon {
             },
             "leaders" => self.leaders(),
             "list_cube_keys" => self.list_cube_keys(),
+            "debug.mem" | "debug_mem" => self.debug_mem(),
             "earnings" => self.earnings(),
             "modules" => self.modules(),
             "identity_status" => self.identity_status(),
@@ -1995,6 +2032,60 @@ impl Daemon {
             }
         }
         gone.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Read current process RSS (`VmRSS` / `RssAnon` on Linux; `ru_maxrss` on other Unix platforms)
+/// for `debug.mem`.
+fn process_mem_stats() -> Value {
+    let pid = std::process::id();
+    #[cfg(target_os = "linux")]
+    {
+        let mut rss_kib: Option<u64> = None;
+        let mut rss_anon_kib: Option<u64> = None;
+        let mut rss_file_kib: Option<u64> = None;
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            for line in status.lines() {
+                let parse_kb = |prefix: &str| {
+                    line.strip_prefix(prefix)
+                        .and_then(|rest| rest.split_whitespace().next())
+                        .and_then(|v| v.parse::<u64>().ok())
+                };
+                if let Some(v) = parse_kb("VmRSS:") {
+                    rss_kib = Some(v);
+                } else if let Some(v) = parse_kb("RssAnon:") {
+                    rss_anon_kib = Some(v);
+                } else if let Some(v) = parse_kb("RssFile:") {
+                    rss_file_kib = Some(v);
+                }
+            }
+        }
+        return json!({
+            "pid": pid,
+            "rss_kib": rss_kib,
+            "rss_anon_kib": rss_anon_kib,
+            "rss_file_kib": rss_file_kib,
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+        let max_rss_kib = if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) } == 0 {
+            #[cfg(target_os = "macos")]
+            {
+                Some((ru.ru_maxrss as u64) / 1024)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                Some(ru.ru_maxrss as u64)
+            }
+        } else {
+            None
+        };
+        json!({
+            "pid": pid,
+            "max_rss_kib": max_rss_kib,
+        })
     }
 }
 

@@ -459,4 +459,24 @@ impl<K: Kv> Node<K> {
         self.take_events(true);
         self.run(sealer);
     }
+
+    /// Sizes of every in-memory consensus structure for `debug.mem`.
+    pub fn mem_stats(&self) -> Value {
+        let pending_reports: usize = self.pending.values().map(Vec::len).sum();
+        json!({
+            "ingested": self.ingested.len(),
+            "applied": self.applied.len(),
+            "pending_txs": self.pending.len(),
+            "pending_reports": pending_reports,
+            "claimed": self.claimed.len(),
+            "jobs": self.jobs.len(),
+            "outbox": self.outbox.len(),
+            "processed": self.wf.processed.len(),
+            "raw_tx_leaders": self.wf.raw_tx_leaders.len(),
+            "mempool_raw": self.wf.mempool.raw_count(),
+            "mempool_processing": self.wf.mempool.processing.len(),
+            "mempool_tx": self.wf.mempool.tx.len(),
+            "mempool_tombstones": self.wf.mempool.tombstones_len(),
+        })
+    }
 }

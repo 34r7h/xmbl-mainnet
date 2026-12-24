@@ -410,6 +410,11 @@ impl<K: Kv> Mempool<K> {
         }
         (id, evicted)
     }
+
+    /// Number of tombstoned tx ids held in memory.
+    pub fn tombstones_len(&self) -> usize {
+        self.tombs.len()
+    }
 }
 
 /// `Set.prototype.add` for JSON values.

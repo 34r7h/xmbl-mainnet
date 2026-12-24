@@ -1579,6 +1579,73 @@ impl<K: Kv> Ledger<K> {
             .collect()
     }
 
+    /// Return at most `limit` `(id, merkleRoot)` entries from `cube_index` strictly after `after`
+    /// (in sorted id order), along with `next_cursor` (`Some(last_id)` if more entries follow) and
+    /// total persisted cube count. O(log N + limit) with zero full-catalog clone.
+    pub fn local_cubes_page(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+    ) -> (Vec<(String, String)>, Option<String>, usize) {
+        use std::ops::Bound;
+        let total = self.cube_index.len();
+        if limit == 0 || total == 0 {
+            return (Vec::new(), None, total);
+        }
+        let start = match after.filter(|s| !s.is_empty()) {
+            Some(c) => Bound::Excluded(c.to_string()),
+            None => Bound::Unbounded,
+        };
+        let mut iter = self.cube_index.range((start, Bound::Unbounded));
+        let mut page = Vec::with_capacity(limit.min(total));
+        for _ in 0..limit {
+            let Some((id, root)) = iter.next() else {
+                break;
+            };
+            page.push((id.clone(), root.clone()));
+        }
+        let has_more = iter.next().is_some();
+        let next_cursor = if has_more {
+            page.last().map(|(id, _)| id.clone())
+        } else {
+            None
+        };
+        (page, next_cursor, total)
+    }
+
+    /// Return only the ids from `ids` that are not yet present in `cube_index` (O(K log N) without
+    /// cloning the entire catalog).
+    pub fn filter_missing_cubes(&self, ids: &[String]) -> Vec<String> {
+        ids.iter()
+            .filter(|id| !self.cube_index.contains_key(id.as_str()))
+            .cloned()
+            .collect()
+    }
+
+    /// Sizes of every in-memory ledger structure for `debug.mem`.
+    pub fn mem_stats(&self) -> Value {
+        json!({
+            "arena": self.arena.len(),
+            "arena_cap": self.arena.capacity(),
+            "blocks": self.blocks.len(),
+            "adopted_cache_blocks": self.adopted.len(),
+            "adopted_cache_cubes": self.adopted.by_cube.len(),
+            "adopted_cache_cap_blocks": self.adopted.max_blocks(),
+            "adopted_cache_cap_cubes": self.adopted.max_cubes(),
+            "adopted_block_count": self.adopted_block_count,
+            "pool": self.pool.len(),
+            "persisted_pool": self.persisted_pool.len(),
+            "pending_faces": self.pending.len(),
+            "anchor_keys": self.anchor_keys.len(),
+            "local_anchor_keys": self.local_anchor_keys.len(),
+            "cube_index": self.cube_index.len(),
+            "cubes": self.cubes.len(),
+            "agreed": self.agreed.len(),
+            "evicted": self.evicted.len(),
+            "sealed_buf": self.sealed.len(),
+        })
+    }
+
     /// `CubeSyncManager.buildPayload(cubeId)`: the cube's 27 members from their rows, `{faces: [{blocks: [{hash,
     /// tx}]}]}` in face-index order, or `None` when its members cannot all be named. A member belongs by its
     /// row's `location.cubeIndex`: the cube's content id, or — beyond the JS, which serves only those — the

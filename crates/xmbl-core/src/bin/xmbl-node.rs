@@ -35,15 +35,23 @@ fn main() {
             let s = daemon::cmd_status(&cfg).unwrap_or_else(|e| fail(e));
             println!("{}", serde_json::to_string_pretty(&s).unwrap_or_default());
         }
-        // `xmbl-node call '<json>'`: one control-socket request, e.g. '{"op":"compute_capacity"}'.
+        // `xmbl-node call '<json>'` or shorthand `xmbl-node call <op>` (e.g. `xmbl-node call debug.mem`).
         "call" => {
-            let req = args
+            let raw = args
                 .get(1)
                 .filter(|a| !a.starts_with("--"))
                 .cloned()
                 .unwrap_or_else(|| r#"{"op":"status"}"#.into());
-            let req: serde_json::Value =
-                serde_json::from_str(&req).unwrap_or_else(|e| fail(format!("request: {e}")));
+            let trimmed = raw.trim();
+            let req: serde_json::Value = if !trimmed.is_empty()
+                && trimmed
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+            {
+                serde_json::json!({ "op": trimmed })
+            } else {
+                serde_json::from_str(&raw).unwrap_or_else(|e| fail(format!("request: {e}")))
+            };
             let c = daemon::load_config(&cfg).unwrap_or_else(|e| fail(e));
             let dir =
                 std::path::Path::new(c["data_dir"].as_str().unwrap_or("./xmbl-data")).to_path_buf();

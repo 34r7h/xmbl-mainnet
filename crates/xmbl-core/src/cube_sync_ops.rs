@@ -17,7 +17,7 @@
 use crate::ledger_ops::LedgerOps;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use xmbl_consensus::js::truthy;
@@ -26,6 +26,10 @@ use xmbl_cubic_ledger::tx_validator::js_string;
 use xmbl_identity::jsjson;
 use xmbl_networking::net::NetNode;
 use xmbl_storage_compute::net::now_ms;
+
+/// Default page size for paginated `sync:list` replies (`XCS_SYNC_LIST_PAGE_SIZE`).
+/// Keeps every `sync:list` payload under ~40 KiB instead of publishing the full cube catalog.
+pub const DEFAULT_SYNC_LIST_PAGE_SIZE: usize = 256;
 
 /// Typed `sync:list` payload avoiding a 2,500+ element `serde_json::Value` tree allocation per message.
 #[derive(Deserialize)]
@@ -39,6 +43,9 @@ struct ListMsgIn {
     node_id: Option<String>,
     req: Option<Value>,
     to: Option<String>,
+    cursor: Option<String>,
+    #[serde(rename = "nextCursor")]
+    next_cursor: Option<String>,
     cubes: Option<Vec<ListCubeIn>>,
 }
 
@@ -54,6 +61,11 @@ struct ListMsgOut<'a> {
     #[serde(rename = "nodeId")]
     node_id: &'a str,
     cubes: Vec<ListCubeOut<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cursor: Option<&'a str>,
+    #[serde(rename = "nextCursor", skip_serializing_if = "Option::is_none")]
+    next_cursor: Option<&'a str>,
+    total: usize,
 }
 
 /// The manager's settings, read from the environment as the JS reads them (`Number(v) || default`).
@@ -66,6 +78,7 @@ pub struct SyncConfig {
     pub max_attempts: f64,
     pub serve_cooldown_ms: f64,
     pub req_cooldown_ms: f64,
+    pub page_size: usize,
 }
 
 /// `Number(v) || dflt`: an unset, empty, non-numeric or zero value is the default.
@@ -97,6 +110,11 @@ impl SyncConfig {
         let interval_ms = js_number_or(e("XCS_SYNC_DIGEST_MS"), 30000.0);
         let default_serve_cd = (interval_ms / 2.0).clamp(100.0, 5000.0);
         let default_req_cd = interval_ms.clamp(200.0, 15000.0);
+        let page_size = (js_number_or(
+            e("XCS_SYNC_LIST_PAGE_SIZE"),
+            DEFAULT_SYNC_LIST_PAGE_SIZE as f64,
+        ) as usize)
+            .clamp(1, 512);
         SyncConfig {
             enabled: e("XCS_SYNC").as_deref() != Some("0"),
             interval_ms,
@@ -105,6 +123,7 @@ impl SyncConfig {
             max_attempts: js_number_or(e("XCS_SYNC_MAX_ATTEMPTS"), 3.0),
             serve_cooldown_ms: nonneg_number_or(e("XCS_SYNC_SERVE_COOLDOWN_MS"), default_serve_cd),
             req_cooldown_ms: nonneg_number_or(e("XCS_SYNC_REQ_COOLDOWN_MS"), default_req_cd),
+            page_size,
         }
     }
 }
@@ -139,10 +158,14 @@ struct State {
     pending: HashMap<String, u64>,
     /// id → requests that went unanswered
     unservable: HashMap<String, u64>,
-    /// (digest, timestamp_ms) of the last `sync:list` broadcast we served, for burst coalescing.
-    last_list_served: Option<(String, u64)>,
+    /// Digest for which `last_list_served` timestamps apply.
+    last_served_digest: String,
+    /// cursor → timestamp_ms of the last `sync:list` page we served for `last_served_digest`.
+    last_list_served: HashMap<String, u64>,
     /// peer_id → (peer_digest, timestamp_ms) of our last `sync:list {req}` to that peer.
     last_list_req: HashMap<String, (String, u64)>,
+    /// peer_id → saved pagination cursor to resume from on next digest or page advance.
+    peer_cursors: HashMap<String, String>,
     stats: SyncStats,
 }
 
@@ -176,6 +199,20 @@ impl CubeSync {
 
     pub fn stats(&self) -> SyncStats {
         self.st().stats.clone()
+    }
+
+    /// Sizes of every in-memory cube-sync structure for `debug.mem`.
+    pub fn mem_stats(&self) -> Value {
+        let st = self.st();
+        json!({
+            "pending": st.pending.len(),
+            "unservable": st.unservable.len(),
+            "last_list_req": st.last_list_req.len(),
+            "last_list_served": st.last_list_served.len(),
+            "peer_cursors": st.peer_cursors.len(),
+            "page_size": self.cfg.page_size,
+            "stats": st.stats.to_json(),
+        })
     }
 
     /// Subscribe, answer the three topics, and advertise now and every `interval_ms`. `false` when sync is off.
@@ -242,10 +279,6 @@ impl CubeSync {
         self.publish_bytes(topic, jsjson::stringify(&msg).into_bytes());
     }
 
-    fn local_cubes(&self) -> Vec<(String, String)> {
-        self.ledger.local_cubes().unwrap_or_default()
-    }
-
     fn cube_digest(&self) -> (usize, String) {
         self.ledger
             .cube_digest()
@@ -309,18 +342,18 @@ impl CubeSync {
         }
         self.expire_pending();
         const MAX_LIST_REQ_PEERS: usize = 512;
-        {
+        let saved_cursor = {
             let mut st = self.st();
             if (st.pending.len() as f64) >= self.cfg.max_in_flight {
                 return;
             }
+            let key = m
+                .get("nodeId")
+                .and_then(Value::as_str)
+                .unwrap_or("_")
+                .to_string();
             if self.cfg.req_cooldown_ms > 0.0 {
                 let now = now_ms();
-                let key = m
-                    .get("nodeId")
-                    .and_then(Value::as_str)
-                    .unwrap_or("_")
-                    .to_string();
                 if let Some((last_dig, at)) = st.last_list_req.get(&key) {
                     if last_dig == peer_digest
                         && (now.saturating_sub(*at) as f64) < self.cfg.req_cooldown_ms
@@ -335,70 +368,104 @@ impl CubeSync {
                         st.last_list_req.remove(&evict_k);
                     }
                 }
-                st.last_list_req.insert(key, (peer_digest.to_string(), now));
+                st.last_list_req
+                    .insert(key.clone(), (peer_digest.to_string(), now));
             }
-        }
+            st.peer_cursors.get(&key).cloned()
+        };
         let mut req = json!({ "req": self.node_id });
         if let Some(to) = m.get("nodeId") {
             req["to"] = to.clone();
         }
+        if let Some(cursor) = saved_cursor {
+            req["cursor"] = json!(cursor);
+        }
         self.publish(TOPIC_LIST, req);
     }
 
-    fn serve_list_if_allowed(&self) {
+    fn serve_list_if_allowed(&self, cursor: Option<&str>) {
+        const MAX_SERVED_CURSORS: usize = 64;
         let (_, digest) = self.cube_digest();
         let now = now_ms();
+        let cursor_norm = cursor.filter(|s| !s.is_empty());
+        let cursor_key = cursor_norm.unwrap_or("").to_string();
         {
             let mut st = self.st();
+            if st.last_served_digest != digest {
+                st.last_served_digest = digest;
+                st.last_list_served.clear();
+            }
             if self.cfg.serve_cooldown_ms > 0.0 {
-                if let Some((ref last_dig, at)) = st.last_list_served {
-                    if last_dig == &digest
-                        && (now.saturating_sub(at) as f64) < self.cfg.serve_cooldown_ms
-                    {
+                if let Some(&at) = st.last_list_served.get(&cursor_key) {
+                    if (now.saturating_sub(at) as f64) < self.cfg.serve_cooldown_ms {
                         return;
                     }
                 }
             }
-            st.last_list_served = Some((digest, now));
+            if st.last_list_served.len() >= MAX_SERVED_CURSORS
+                && !st.last_list_served.contains_key(&cursor_key)
+            {
+                if let Some(evict_k) = st.last_list_served.keys().next().cloned() {
+                    st.last_list_served.remove(&evict_k);
+                }
+            }
+            st.last_list_served.insert(cursor_key, now);
             st.stats.lists_served += 1;
         }
-        let local = self.local_cubes();
+        let Ok((page, next_cursor, total)) = self
+            .ledger
+            .local_cubes_page(cursor_norm.map(str::to_string), self.cfg.page_size)
+        else {
+            return;
+        };
         let out = ListMsgOut {
             node_id: &self.node_id,
-            cubes: local
+            cubes: page
                 .iter()
                 .map(|(id, root)| ListCubeOut {
                     id: id.as_str(),
                     merkle_root: root.as_str(),
                 })
                 .collect(),
+            cursor: cursor_norm,
+            next_cursor: next_cursor.as_deref(),
+            total,
         };
         if let Ok(bytes) = serde_json::to_vec(&out) {
             self.publish_bytes(TOPIC_LIST, bytes);
         }
     }
 
-    fn request_wanted_ids<'a>(&self, ids: impl Iterator<Item = &'a str>) {
+    /// Request missing cubes from a `sync:list` page and return `(more_missing_on_page, remaining_slots)`.
+    fn request_wanted_ids<'a>(&self, ids: impl Iterator<Item = &'a str>) -> (bool, usize) {
         self.expire_pending();
         let slots = (self.cfg.max_in_flight - self.st().pending.len() as f64).max(0.0) as usize;
         if slots == 0 {
-            return;
+            return (true, 0);
         }
-        let mine: HashSet<String> = self.local_cubes().into_iter().map(|(id, _)| id).collect();
-        let wanted: Vec<String> = {
+        let candidate_ids: Vec<String> = ids.map(str::to_string).collect();
+        if candidate_ids.is_empty() {
+            return (false, slots);
+        }
+        let missing = self
+            .ledger
+            .filter_missing_cubes(candidate_ids)
+            .unwrap_or_default();
+        let (wanted, more_missing) = {
             let st = self.st();
             let mut fresh: Vec<&str> = Vec::new();
             let mut retryable: Vec<&str> = Vec::new();
-            for id in ids {
-                if mine.contains(id) || st.pending.contains_key(id) {
+            for id in &missing {
+                if st.pending.contains_key(id.as_str()) {
                     continue;
                 }
-                match st.unservable.get(id).copied() {
-                    None => fresh.push(id),
-                    Some(n) if (n as f64) < self.cfg.max_attempts => retryable.push(id),
+                match st.unservable.get(id.as_str()).copied() {
+                    None => fresh.push(id.as_str()),
+                    Some(n) if (n as f64) < self.cfg.max_attempts => retryable.push(id.as_str()),
                     Some(_) => {}
                 }
             }
+            let total_eligible = fresh.len() + retryable.len();
             let pool = if fresh.is_empty() {
                 &mut retryable
             } else {
@@ -406,9 +473,14 @@ impl CubeSync {
             };
             pool.sort_unstable();
             pool.dedup();
+            let more_missing = total_eligible > slots;
             pool.truncate(slots);
-            pool.iter().map(|id| (*id).to_string()).collect()
+            (
+                pool.iter().map(|id| (*id).to_string()).collect::<Vec<_>>(),
+                more_missing,
+            )
         };
+        let mut issued = 0usize;
         for id in wanted {
             {
                 let mut st = self.st();
@@ -419,7 +491,50 @@ impl CubeSync {
                 }
                 st.pending.insert(id.clone(), now_ms());
             }
+            issued += 1;
             self.publish(TOPIC_CUBE, json!({ "req": self.node_id, "id": id }));
+        }
+        (more_missing, slots.saturating_sub(issued))
+    }
+
+    fn advance_pagination(
+        &self,
+        peer_id: Option<&str>,
+        next_cursor: Option<&str>,
+        more_missing_on_page: bool,
+        remaining_slots: usize,
+    ) {
+        const MAX_PEER_CURSORS: usize = 512;
+        let Some(peer) = peer_id.filter(|s| !s.is_empty()) else {
+            return;
+        };
+        if more_missing_on_page {
+            // Stay at the current cursor until every missing cube on this page has been requested.
+            return;
+        }
+        match next_cursor.filter(|s| !s.is_empty()) {
+            Some(next) => {
+                {
+                    let mut st = self.st();
+                    if st.peer_cursors.len() >= MAX_PEER_CURSORS
+                        && !st.peer_cursors.contains_key(peer)
+                    {
+                        if let Some(evict_k) = st.peer_cursors.keys().next().cloned() {
+                            st.peer_cursors.remove(&evict_k);
+                        }
+                    }
+                    st.peer_cursors.insert(peer.to_string(), next.to_string());
+                }
+                if remaining_slots > 0 {
+                    self.publish(
+                        TOPIC_LIST,
+                        json!({ "req": self.node_id, "to": peer, "cursor": next }),
+                    );
+                }
+            }
+            None => {
+                self.st().peer_cursors.remove(peer);
+            }
         }
     }
 
@@ -442,13 +557,20 @@ impl CubeSync {
                     return;
                 }
             }
-            self.serve_list_if_allowed();
+            self.serve_list_if_allowed(m.cursor.as_deref());
             return;
         }
         let Some(cubes) = m.cubes else {
             return;
         };
-        self.request_wanted_ids(cubes.iter().filter_map(|c| c.id.as_deref()));
+        let (more_missing, remaining_slots) =
+            self.request_wanted_ids(cubes.iter().filter_map(|c| c.id.as_deref()));
+        self.advance_pagination(
+            m.node_id.as_deref(),
+            m.next_cursor.as_deref(),
+            more_missing,
+            remaining_slots,
+        );
     }
 
     pub fn on_list(&self, m: &Value) {
@@ -465,16 +587,23 @@ impl CubeSync {
                     return;
                 }
             }
-            self.serve_list_if_allowed();
+            let cursor = m.get("cursor").and_then(Value::as_str);
+            self.serve_list_if_allowed(cursor);
             return;
         }
         let Some(cubes) = m.get("cubes").and_then(Value::as_array) else {
             return;
         };
-        self.request_wanted_ids(
+        let (more_missing, remaining_slots) = self.request_wanted_ids(
             cubes
                 .iter()
                 .filter_map(|c| c.get("id").and_then(Value::as_str)),
+        );
+        self.advance_pagination(
+            m.get("nodeId").and_then(Value::as_str),
+            m.get("nextCursor").and_then(Value::as_str),
+            more_missing,
+            remaining_slots,
         );
     }
 
