@@ -6453,3 +6453,279 @@ fn daemon_fast_catchup_500_plus_cubes_between_two_nodes() {
     assert_eq!(node_a.exit_code(Duration::from_secs(15)), Some(0));
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Verifies that peers opening `/xmbl/cube-sync/1.0.0` streams, sending large `cubes` requests
+/// (> 256 KiB yamux window), and never reading a single byte cannot exhaust the server's 8 stream
+/// permits or block a second honest peer's catch-up.
+#[test]
+fn daemon_stalled_stream_readers_cannot_block_honest_catchup() {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use xmbl_core::cube_sync_ops::CUBE_SYNC_PROTOCOL;
+    use xmbl_cubic_ledger::cube_sync::{set_digest, TOPIC_CUBE, TOPIC_DIGEST, TOPIC_LIST};
+    use xmbl_storage_compute::frames::write_frame;
+
+    const TOTAL_CUBES: usize = 64;
+    // Large enough padding so a 16-cube batch (~550 KiB) exceeds yamux's 256 KiB receive window
+    // and guarantees `write_frame` blocks when the remote peer never reads.
+    const PAD_BYTES: usize = 900;
+
+    let root = scratch("stallreaders");
+    let cubes = synth_sync_cubes(TOTAL_CUBES, PAD_BYTES);
+    let cube_map: Arc<HashMap<String, Value>> = Arc::new(
+        cubes
+            .iter()
+            .map(|(id, _, payload)| (id.clone(), payload["faces"].clone()))
+            .collect(),
+    );
+    let mut all_meta: Vec<(String, String)> = cubes
+        .iter()
+        .map(|(id, mr, _)| (id.clone(), mr.clone()))
+        .collect();
+    all_meta.sort_by(|a, b| a.0.cmp(&b.0));
+    drop(cubes);
+
+    // 1. Seed `node_a` with 64 cubes, then stop the temporary mock seeder.
+    let seeder = NetNode::start(
+        Keypair::generate_ed25519(),
+        NodeOptions {
+            listen: vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
+            mdns: false,
+            ..NodeOptions::default()
+        },
+    )
+    .unwrap();
+    let seeder_id = seeder.peer_id().to_string();
+    let seeder_addr = block_on(seeder.addrs()).unwrap()[0].to_string();
+    for topic in [TOPIC_DIGEST, TOPIC_LIST, TOPIC_CUBE] {
+        block_on(seeder.subscribe(topic)).unwrap();
+    }
+    let mut srx = seeder.messages_for(&[TOPIC_DIGEST, TOPIC_LIST, TOPIC_CUBE]);
+    let stop_seeder = Arc::new(AtomicBool::new(false));
+    let s_stop = stop_seeder.clone();
+    let s_node = seeder.clone();
+    let s_id = seeder_id.clone();
+    let s_meta = all_meta.clone();
+    let s_map = cube_map.clone();
+    let seeder_thread = std::thread::spawn(move || {
+        use tokio::sync::broadcast::error::TryRecvError;
+        let dig = set_digest(&s_meta);
+        while !s_stop.load(Ordering::Relaxed) {
+            match srx.try_recv() {
+                Ok(m) => {
+                    let Ok(msg) = serde_json::from_slice::<Value>(&m.data) else {
+                        continue;
+                    };
+                    if msg.get("nodeId").and_then(Value::as_str) == Some(s_id.as_str()) {
+                        continue;
+                    }
+                    match m.topic.as_str() {
+                        TOPIC_DIGEST => {
+                            if msg.get("digest").and_then(Value::as_str) != Some(dig.as_str()) {
+                                let body = json!({
+                                    "nodeId": s_id,
+                                    "count": s_meta.len(),
+                                    "digest": dig,
+                                });
+                                let _ = block_on(s_node.publish(
+                                    TOPIC_DIGEST,
+                                    xmbl_identity::jsjson::stringify(&body).into_bytes(),
+                                ));
+                            }
+                        }
+                        TOPIC_LIST if msg.get("req").and_then(Value::as_str).is_some() => {
+                            let rows: Vec<Value> = s_meta
+                                .iter()
+                                .map(|(id, mr)| json!({ "id": id, "merkleRoot": mr }))
+                                .collect();
+                            let body =
+                                json!({ "nodeId": s_id, "cubes": rows, "total": s_meta.len() });
+                            let _ = block_on(s_node.publish(
+                                TOPIC_LIST,
+                                xmbl_identity::jsjson::stringify(&body).into_bytes(),
+                            ));
+                        }
+                        TOPIC_CUBE => {
+                            if let Some(req_id) = msg.get("id").and_then(Value::as_str) {
+                                if msg.get("req").and_then(Value::as_str).is_some() {
+                                    if let Some(faces) = s_map.get(req_id) {
+                                        let body = json!({
+                                            "nodeId": s_id,
+                                            "id": req_id,
+                                            "faces": faces,
+                                        });
+                                        let _ = block_on(s_node.publish(
+                                            TOPIC_CUBE,
+                                            xmbl_identity::jsjson::stringify(&body).into_bytes(),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Err(TryRecvError::Lagged(_)) => continue,
+                Err(TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(5)),
+                Err(TryRecvError::Closed) => break,
+            }
+        }
+    });
+
+    let master_path = root.join(".xmbl/keys/xmbl-master.key");
+    let _master = xmbl_identity::keystore::ensure_master_key(Some(&master_path)).unwrap();
+    let roles = json!({
+        "storage": true,
+        "compute": false,
+        "validate": false,
+        "lead": false,
+        "contracts": false,
+        "relay": false
+    });
+
+    let id_a = root.join("keys/nodea/xmbl.json");
+    xmbl_identity::keystore::ensure_identity_at_path(
+        &id_a,
+        Some(&master_path),
+        "2026-01-01T00:00:00.000Z",
+    )
+    .unwrap();
+    let mut cfg_a: Value = serde_json::from_str(
+        &std::fs::read_to_string(write_config(&root, "a", roles.clone())).unwrap(),
+    )
+    .unwrap();
+    cfg_a["identity_path"] = json!(id_a.display().to_string());
+    cfg_a["bootstrap_peers"] = json!([seeder_addr]);
+    let cfg_a_path = root.join("a.json");
+    let sock_a = root.join("a/node.sock");
+    let lock_a = root.join("a.lock");
+    std::fs::write(&cfg_a_path, cfg_a.to_string()).unwrap();
+
+    // Configure a short write timeout (1s) and stream cap (4s) on node_a so stalled readers
+    // hit the write timeout deterministically inside the test window.
+    let mut cmd_a = node_cmd(&cfg_a_path, &lock_a, "start");
+    cmd_a
+        .env("HOME", &root)
+        .env("XMBL_MDNS", "0")
+        .env("XCS_SYNC", "1")
+        .env("XCS_SYNC_DIGEST_MS", "500")
+        .env("XCS_SYNC_STREAM_WRITE_TIMEOUT_MS", "1000")
+        .env("XCS_SYNC_STREAM_MAX_MS", "4000");
+    let node_a = start_cmd(cmd_a, &sock_a);
+
+    let until = Instant::now() + Duration::from_secs(60);
+    loop {
+        if ok(&sock_a, json!({ "op": "list_cube_keys" }))["count"].as_u64()
+            == Some(TOTAL_CUBES as u64)
+        {
+            break;
+        }
+        assert!(Instant::now() < until, "timed out seeding node_a");
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    let addr_a = ok(&sock_a, json!({ "op": "addrs" }))["addrs"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let digest_a = ok(&sock_a, json!({ "op": "list_cube_keys" }))["set_digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    stop_seeder.store(true, Ordering::Relaxed);
+    seeder.shutdown();
+    let _ = seeder_thread.join();
+
+    // 2. Spawn 4 stalled peers that open 2 streams each (8 streams total = 100% of server permits),
+    // send a 16-cube batch request (~550 KiB reply > 256 KiB yamux window), and NEVER read a byte.
+    let batch_ids: Vec<&str> = all_meta
+        .iter()
+        .take(16)
+        .map(|(id, _)| id.as_str())
+        .collect();
+    let batch_req = serde_json::to_vec(&json!({ "op": "cubes", "ids": batch_ids })).unwrap();
+    let mut stalled_nodes = Vec::new();
+    let mut pinned_streams = Vec::new();
+    for _ in 0..4 {
+        let p = NetNode::start(
+            Keypair::generate_ed25519(),
+            NodeOptions {
+                listen: vec![],
+                mdns: false,
+                ..NodeOptions::default()
+            },
+        )
+        .unwrap();
+        for _ in 0..2 {
+            let (mut s, _) = block_on(p.open_stream(&addr_a, CUBE_SYNC_PROTOCOL)).unwrap();
+            block_on(write_frame(&mut s, &batch_req)).unwrap();
+            // Intentionally hold `s` open and NEVER read from it.
+            pinned_streams.push(s);
+        }
+        stalled_nodes.push(p);
+    }
+
+    // 3. Boot honest empty `node_b` while all 8 stalled streams are held open without reading.
+    // `node_a`'s write_frame timeout (1s) must reclaim permits so `node_b` catches up cleanly over stream.
+    let id_b = root.join("keys/nodeb/xmbl.json");
+    xmbl_identity::keystore::ensure_identity_at_path(
+        &id_b,
+        Some(&master_path),
+        "2026-01-01T00:00:00.000Z",
+    )
+    .unwrap();
+    let mut cfg_b: Value =
+        serde_json::from_str(&std::fs::read_to_string(write_config(&root, "b", roles)).unwrap())
+            .unwrap();
+    cfg_b["identity_path"] = json!(id_b.display().to_string());
+    cfg_b["bootstrap_peers"] = json!([addr_a]);
+    let cfg_b_path = root.join("b.json");
+    let sock_b = root.join("b/node.sock");
+    let lock_b = root.join("b.lock");
+    std::fs::write(&cfg_b_path, cfg_b.to_string()).unwrap();
+
+    let mut cmd_b = node_cmd(&cfg_b_path, &lock_b, "start");
+    cmd_b
+        .env("HOME", &root)
+        .env("XMBL_MDNS", "0")
+        .env("XCS_SYNC", "1")
+        .env_remove("XCS_SYNC_DIGEST_MS")
+        .env_remove("XCS_SYNC_MAX_INFLIGHT");
+    let node_b = start_cmd(cmd_b, &sock_b);
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let r = ok(&sock_b, json!({ "op": "list_cube_keys" }));
+        if r["count"].as_u64() == Some(TOTAL_CUBES as u64) {
+            assert_eq!(r["set_digest"].as_str(), Some(digest_a.as_str()));
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "stalled readers blocked honest node_b catch-up (got {}): {}",
+            r["count"],
+            ok(&sock_b, json!({ "op": "debug.mem" }))
+        );
+        std::thread::sleep(Duration::from_millis(150));
+    }
+
+    let dbg_b = ok(&sock_b, json!({ "op": "debug.mem" }));
+    assert!(
+        dbg_b["cube_sync"]["stats"]["streamCubesFetched"]
+            .as_u64()
+            .unwrap_or(0)
+            >= TOTAL_CUBES as u64,
+        "expected honest node_b to catch up over /xmbl/cube-sync/1.0.0 after write timeout reclaimed permits: {dbg_b}"
+    );
+
+    drop(pinned_streams);
+    for p in stalled_nodes {
+        p.shutdown();
+    }
+    assert_eq!(run(&cfg_b_path, &lock_b, "stop").status.code(), Some(0));
+    assert_eq!(node_b.exit_code(Duration::from_secs(15)), Some(0));
+    assert_eq!(run(&cfg_a_path, &lock_a, "stop").status.code(), Some(0));
+    assert_eq!(node_a.exit_code(Duration::from_secs(15)), Some(0));
+    let _ = std::fs::remove_dir_all(&root);
+}

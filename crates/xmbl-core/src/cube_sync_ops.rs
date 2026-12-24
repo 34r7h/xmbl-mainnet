@@ -50,12 +50,33 @@ const MAX_SYNC_RESP_FRAME: usize = 2 * 1024 * 1024;
 const MAX_BATCH_RESP_BYTES: usize = 1024 * 1024;
 const MAX_CUBES_PER_BATCH: usize = 16;
 const MAX_CONCURRENT_SYNC_SERVERS: usize = 8;
+const MAX_CONCURRENT_STREAMS_PER_PEER: usize = 2;
 const MAX_REQS_PER_STREAM: usize = 512;
 const MAX_STREAM_RECONNECTS: usize = 64;
 const STREAM_REQ_TIMEOUT: Duration = Duration::from_secs(20);
 const STREAM_SERVE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_STREAM_WRITE_TIMEOUT_MS: u64 = 20_000;
+const DEFAULT_STREAM_MAX_DURATION_MS: u64 = 5 * 60 * 1000;
+const STREAM_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const STREAM_UNSUPPORTED_TTL_MS: u64 = 5 * 60 * 1000;
 const MAX_STREAM_UNSUPPORTED_PEERS: usize = 256;
+
+fn stream_serve_timeouts() -> (Duration, Duration) {
+    let write_ms = std::env::var("XCS_SYNC_STREAM_WRITE_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|n| n.clamp(200, 120_000))
+        .unwrap_or(DEFAULT_STREAM_WRITE_TIMEOUT_MS);
+    let max_ms = std::env::var("XCS_SYNC_STREAM_MAX_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|n| n.clamp(500, 3_600_000))
+        .unwrap_or(DEFAULT_STREAM_MAX_DURATION_MS);
+    (
+        Duration::from_millis(write_ms),
+        Duration::from_millis(max_ms),
+    )
+}
 
 /// Typed `sync:list` payload avoiding a 2,500+ element `serde_json::Value` tree allocation per message.
 #[derive(Deserialize)]
@@ -397,6 +418,9 @@ impl CubeSync {
     }
 
     /// Serve `/xmbl/cube-sync/1.0.0` for point-to-point paginated list and cube-payload requests.
+    /// Bounds total concurrent streams (`MAX_CONCURRENT_SYNC_SERVERS`), per-peer streams
+    /// (`MAX_CONCURRENT_STREAMS_PER_PEER`), per-frame write time, and total stream lifetime so a
+    /// peer that sends requests and never reads cannot hold server permits indefinitely.
     fn serve_stream_sync(self: &Arc<Self>) -> Result<(), String> {
         let mut incoming = self
             .node
@@ -406,42 +430,93 @@ impl CubeSync {
         let me = self.clone();
         let rt = self.node.runtime().clone();
         let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SYNC_SERVERS));
+        let per_peer: Arc<Mutex<HashMap<PeerId, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+        let (write_timeout, max_stream_dur) = stream_serve_timeouts();
         self.node.runtime().spawn(async move {
-            while let Some((_peer, mut stream)) = incoming.next().await {
+            struct PeerSlotGuard {
+                peer: PeerId,
+                map: Arc<Mutex<HashMap<PeerId, usize>>>,
+            }
+            impl Drop for PeerSlotGuard {
+                fn drop(&mut self) {
+                    let mut m = self.map.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(n) = m.get_mut(&self.peer) {
+                        *n = n.saturating_sub(1);
+                        if *n == 0 {
+                            m.remove(&self.peer);
+                        }
+                    }
+                }
+            }
+
+            while let Some((peer, mut stream)) = incoming.next().await {
                 let Ok(permit) = sem.clone().try_acquire_owned() else {
-                    let _ = stream.close().await;
+                    let _ = tokio::time::timeout(STREAM_CLOSE_TIMEOUT, stream.close()).await;
                     continue;
+                };
+                let peer_ok = {
+                    let mut m = per_peer.lock().unwrap_or_else(|e| e.into_inner());
+                    let entry = m.entry(peer).or_insert(0);
+                    if *entry >= MAX_CONCURRENT_STREAMS_PER_PEER {
+                        false
+                    } else {
+                        *entry += 1;
+                        true
+                    }
+                };
+                if !peer_ok {
+                    drop(permit);
+                    let _ = tokio::time::timeout(STREAM_CLOSE_TIMEOUT, stream.close()).await;
+                    continue;
+                }
+                let peer_guard = PeerSlotGuard {
+                    peer,
+                    map: per_peer.clone(),
                 };
                 let me = me.clone();
                 rt.spawn(async move {
                     let _permit = permit;
-                    for _ in 0..MAX_REQS_PER_STREAM {
-                        let frame = match tokio::time::timeout(
-                            STREAM_SERVE_IDLE_TIMEOUT,
-                            read_frame_max(&mut stream, MAX_SYNC_REQ_FRAME),
-                        )
-                        .await
-                        {
-                            Ok(Ok(bytes)) => bytes,
-                            _ => break,
-                        };
-                        let Ok(req) = serde_json::from_slice::<StreamReq>(&frame) else {
-                            let err = br#"{"ok":false,"error":"invalid json request"}"#;
-                            let _ = write_frame(&mut stream, err).await;
-                            break;
-                        };
-                        let me_req = me.clone();
-                        let reply =
-                            tokio::task::spawn_blocking(move || me_req.handle_stream_req(req))
-                                .await
-                                .unwrap_or_else(|_| {
-                                    br#"{"ok":false,"error":"internal error"}"#.to_vec()
-                                });
-                        if write_frame(&mut stream, &reply).await.is_err() {
-                            break;
+                    let _peer_guard = peer_guard;
+                    let _ = tokio::time::timeout(max_stream_dur, async {
+                        for _ in 0..MAX_REQS_PER_STREAM {
+                            let frame = match tokio::time::timeout(
+                                STREAM_SERVE_IDLE_TIMEOUT,
+                                read_frame_max(&mut stream, MAX_SYNC_REQ_FRAME),
+                            )
+                            .await
+                            {
+                                Ok(Ok(bytes)) => bytes,
+                                _ => break,
+                            };
+                            let Ok(req) = serde_json::from_slice::<StreamReq>(&frame) else {
+                                let err = br#"{"ok":false,"error":"invalid json request"}"#;
+                                let _ = tokio::time::timeout(
+                                    write_timeout,
+                                    write_frame(&mut stream, err),
+                                )
+                                .await;
+                                break;
+                            };
+                            let me_req = me.clone();
+                            let reply =
+                                tokio::task::spawn_blocking(move || me_req.handle_stream_req(req))
+                                    .await
+                                    .unwrap_or_else(|_| {
+                                        br#"{"ok":false,"error":"internal error"}"#.to_vec()
+                                    });
+                            match tokio::time::timeout(
+                                write_timeout,
+                                write_frame(&mut stream, &reply),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) => {}
+                                _ => break,
+                            }
                         }
-                    }
-                    let _ = stream.close().await;
+                    })
+                    .await;
+                    let _ = tokio::time::timeout(STREAM_CLOSE_TIMEOUT, stream.close()).await;
                 });
             }
         });
@@ -1233,6 +1308,7 @@ impl CubeSync {
             return false;
         }
         let cap = self.max_in_flight_cap();
+        let floor = self.base_in_flight();
         {
             let mut st = self.st();
             if let Some(id) = m["id"].as_str() {
@@ -1248,7 +1324,6 @@ impl CubeSync {
             } else {
                 st.stats.gossip_cubes_fetched += 1;
             }
-            st.note_response_ok(cap);
         }
         if let Some(id) = m["id"].as_str() {
             if self.ledger.has_cube(id.to_string()).unwrap_or(false) {
@@ -1267,9 +1342,17 @@ impl CubeSync {
             }),
         };
         let verified = match verified {
-            Ok(v) => v,
+            Ok(v) => {
+                // Only grow the adaptive window after a cube passes cryptographic verification.
+                self.st().note_response_ok(cap);
+                v
+            }
             Err(reason) => {
-                self.st().stats.rejected += 1;
+                // Treat invalid/tampered cubes as a timeout backoff so a malicious peer cannot inflate the window.
+                let mut st = self.st();
+                st.stats.rejected += 1;
+                st.note_response_timeout(floor);
+                drop(st);
                 eprintln!("[XCS-SYNC] REJECT {label}: {reason}");
                 return false;
             }
@@ -1354,5 +1437,69 @@ mod tests {
         assert_eq!(st.adaptive_in_flight, 4);
         st.note_response_timeout(4);
         assert_eq!(st.adaptive_in_flight, 4, "never drops below base floor");
+    }
+
+    #[test]
+    fn rejected_cube_backs_off_adaptive_window_instead_of_growing() {
+        use crate::ledger_ops::Signer;
+        use xmbl_networking::net::{Keypair, NodeOptions};
+
+        let dir = std::env::temp_dir().join(format!(
+            "xmbl-sync-reject-backoff-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let ledger = Arc::new(
+            LedgerOps::open(
+                &dir,
+                Signer {
+                    address: None,
+                    public_key: None,
+                    secret_key: None,
+                },
+            )
+            .unwrap(),
+        );
+        let node = NetNode::start(
+            Keypair::generate_ed25519(),
+            NodeOptions {
+                listen: vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
+                mdns: false,
+                ..NodeOptions::default()
+            },
+        )
+        .unwrap();
+        let cfg = SyncConfig {
+            enabled: true,
+            interval_ms: 30_000.0,
+            max_in_flight: 4.0,
+            max_in_flight_cap: 32.0,
+            pending_ttl_ms: 90_000.0,
+            max_attempts: 3.0,
+            serve_cooldown_ms: 100.0,
+            req_cooldown_ms: 100.0,
+            page_size: 256,
+        };
+        let sync = CubeSync::new(node.clone(), ledger, "test-node".into(), cfg);
+        // Pretend the window previously ramped to 16 on good cubes.
+        sync.st().adaptive_in_flight = 16;
+
+        // An invalid/tampered cube must be rejected AND halve the window (16 -> 8), never grow it.
+        let bad = json!({
+            "nodeId": "evil-peer",
+            "id": "deadbeef00000000",
+            "faces": [],
+        });
+        assert!(!sync.adopt_fetched_cube(bad, true));
+        assert_eq!(sync.stats().rejected, 1);
+        assert_eq!(
+            sync.st().adaptive_in_flight,
+            8,
+            "REJECT must back off adaptive_in_flight like a timeout"
+        );
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
