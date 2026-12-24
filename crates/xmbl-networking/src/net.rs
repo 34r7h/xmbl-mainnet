@@ -33,10 +33,15 @@ pub use crate::stream::{
     AlreadyRegistered, Control, IncomingStreams, OpenStreamError, MAX_YAMUX_STREAMS,
 };
 use futures::StreamExt;
-use libp2p::core::transport::ListenerId;
+use libp2p::core::transport::{ListenerId, PortUse};
+use libp2p::core::Endpoint;
 use libp2p::swarm::behaviour::toggle::Toggle;
+use libp2p::swarm::derive_prelude::Either;
 use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
-use libp2p::swarm::{ConnectionId, NetworkBehaviour, SwarmEvent};
+use libp2p::swarm::{
+    ConnectionDenied, ConnectionHandler, ConnectionId, FromSwarm, NetworkBehaviour, NotifyHandler,
+    SwarmEvent, THandler, THandlerInEvent, THandlerOutEvent, ToSwarm,
+};
 use libp2p::{autonat, dcutr, gossipsub, identify, kad, mdns, noise, ping, relay, tcp, yamux};
 pub use libp2p::{
     identity::Keypair, identity::PublicKey, multiaddr::Protocol, Multiaddr, PeerId, Stream,
@@ -141,15 +146,206 @@ impl Default for NodeOptions {
     }
 }
 
+/// Maximum tracked connection entries in [`GuardEither`], bounding memory even if a sibling
+/// behaviour denies a connection without a subsequent `ConnectionClosed` / failure event.
+const GUARD_EITHER_MAX_CONNS: usize = 16_384;
+
+/// Wraps a [`NetworkBehaviour`] whose `ConnectionHandler` is `Either<L, R>` and guards against
+/// mismatched `ToSwarm::NotifyHandler` events that would otherwise hit `unreachable!()` in
+/// `libp2p-swarm`'s `handler/either.rs:106`.
+///
+/// Specifically works around a bug in `libp2p-relay 0.18.0` (`priv_client.rs`) where an outbound
+/// connection established over a relayed address returns `Either::Right(dummy::ConnectionHandler)`
+/// without clearing `pending_handler_commands`, and `ConnectionEstablished` then dispatches
+/// `Either::Left(cmd)` to that `Either::Right` handler.
+struct GuardEither<B> {
+    inner: B,
+    /// `true` when the established handler for `ConnectionId` was `Either::Left`, `false` for `Either::Right`.
+    is_left: HashMap<ConnectionId, bool>,
+    /// Insertion order for bounded FIFO eviction of stale entries.
+    order: VecDeque<ConnectionId>,
+    dropped: u64,
+}
+
+impl<B> GuardEither<B> {
+    fn new(inner: B) -> Self {
+        Self {
+            inner,
+            is_left: HashMap::new(),
+            order: VecDeque::new(),
+            dropped: 0,
+        }
+    }
+
+    fn record(&mut self, cid: ConnectionId, left: bool) {
+        if self.is_left.insert(cid, left).is_none() {
+            self.order.push_back(cid);
+            while self.is_left.len() > GUARD_EITHER_MAX_CONNS {
+                let Some(old) = self.order.pop_front() else {
+                    break;
+                };
+                self.is_left.remove(&old);
+            }
+            // Keep order bounded against churn from removed connections.
+            if self.order.len() > GUARD_EITHER_MAX_CONNS * 2 {
+                self.order.retain(|id| self.is_left.contains_key(id));
+            }
+        }
+    }
+
+    fn forget(&mut self, cid: ConnectionId) {
+        self.is_left.remove(&cid);
+    }
+}
+
+impl<B, L, R> NetworkBehaviour for GuardEither<B>
+where
+    B: NetworkBehaviour<ConnectionHandler = Either<L, R>>,
+    L: ConnectionHandler,
+    R: ConnectionHandler,
+{
+    type ConnectionHandler = Either<L, R>;
+    type ToSwarm = B::ToSwarm;
+
+    fn handle_pending_inbound_connection(
+        &mut self,
+        connection_id: ConnectionId,
+        local_addr: &Multiaddr,
+        remote_addr: &Multiaddr,
+    ) -> Result<(), ConnectionDenied> {
+        self.inner
+            .handle_pending_inbound_connection(connection_id, local_addr, remote_addr)
+    }
+
+    fn handle_established_inbound_connection(
+        &mut self,
+        connection_id: ConnectionId,
+        peer: PeerId,
+        local_addr: &Multiaddr,
+        remote_addr: &Multiaddr,
+    ) -> Result<THandler<Self>, ConnectionDenied> {
+        let handler = self.inner.handle_established_inbound_connection(
+            connection_id,
+            peer,
+            local_addr,
+            remote_addr,
+        )?;
+        self.record(connection_id, matches!(handler, Either::Left(_)));
+        Ok(handler)
+    }
+
+    fn handle_pending_outbound_connection(
+        &mut self,
+        connection_id: ConnectionId,
+        maybe_peer: Option<PeerId>,
+        addresses: &[Multiaddr],
+        effective_role: Endpoint,
+    ) -> Result<Vec<Multiaddr>, ConnectionDenied> {
+        self.inner.handle_pending_outbound_connection(
+            connection_id,
+            maybe_peer,
+            addresses,
+            effective_role,
+        )
+    }
+
+    fn handle_established_outbound_connection(
+        &mut self,
+        connection_id: ConnectionId,
+        peer: PeerId,
+        addr: &Multiaddr,
+        role_override: Endpoint,
+        port_use: PortUse,
+    ) -> Result<THandler<Self>, ConnectionDenied> {
+        let handler = self.inner.handle_established_outbound_connection(
+            connection_id,
+            peer,
+            addr,
+            role_override,
+            port_use,
+        )?;
+        self.record(connection_id, matches!(handler, Either::Left(_)));
+        Ok(handler)
+    }
+
+    fn on_swarm_event(&mut self, event: FromSwarm) {
+        let gone = match &event {
+            FromSwarm::ConnectionClosed(c) => Some(c.connection_id),
+            FromSwarm::DialFailure(f) => Some(f.connection_id),
+            FromSwarm::ListenFailure(f) => Some(f.connection_id),
+            _ => None,
+        };
+        self.inner.on_swarm_event(event);
+        if let Some(cid) = gone {
+            self.forget(cid);
+        }
+    }
+
+    fn on_connection_handler_event(
+        &mut self,
+        peer_id: PeerId,
+        connection_id: ConnectionId,
+        event: THandlerOutEvent<Self>,
+    ) {
+        self.inner
+            .on_connection_handler_event(peer_id, connection_id, event);
+    }
+
+    fn poll(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<ToSwarm<Self::ToSwarm, THandlerInEvent<Self>>> {
+        loop {
+            match self.inner.poll(cx) {
+                std::task::Poll::Ready(ToSwarm::NotifyHandler {
+                    peer_id,
+                    handler: NotifyHandler::One(cid),
+                    event,
+                }) => {
+                    let event_is_left = matches!(event, Either::Left(_));
+                    if let Some(&handler_is_left) = self.is_left.get(&cid) {
+                        if handler_is_left != event_is_left {
+                            self.dropped = self.dropped.saturating_add(1);
+                            eprintln!(
+                                "[xmbl-net] dropped mismatched Either handler event for {peer_id} conn={cid:?} (handler_left={handler_is_left}, event_left={event_is_left}, total_dropped={})",
+                                self.dropped
+                            );
+                            continue;
+                        }
+                    }
+                    return std::task::Poll::Ready(ToSwarm::NotifyHandler {
+                        peer_id,
+                        handler: NotifyHandler::One(cid),
+                        event,
+                    });
+                }
+                std::task::Poll::Ready(ToSwarm::NotifyHandler {
+                    peer_id,
+                    handler: NotifyHandler::Any,
+                    event,
+                }) => {
+                    // No specific ConnectionId to verify; pass through unchanged and drop only recorded mismatches.
+                    return std::task::Poll::Ready(ToSwarm::NotifyHandler {
+                        peer_id,
+                        handler: NotifyHandler::Any,
+                        event,
+                    });
+                }
+                other => return other,
+            }
+        }
+    }
+}
+
 #[derive(NetworkBehaviour)]
 struct Behaviour {
     identify: identify::Behaviour,
     ping: ping::Behaviour,
     stream: crate::stream::Behaviour,
     pubsub: gossipsub::Behaviour,
-    relay: Toggle<relay::Behaviour>,
-    relay_client: relay::client::Behaviour,
-    dcutr: dcutr::Behaviour,
+    relay: Toggle<GuardEither<relay::Behaviour>>,
+    relay_client: GuardEither<relay::client::Behaviour>,
+    dcutr: GuardEither<dcutr::Behaviour>,
     kad: kad::Behaviour<kad::store::MemoryStore>,
     mdns: Toggle<mdns::tokio::Behaviour>,
     autonat: autonat::Behaviour,
@@ -839,10 +1035,13 @@ async fn run(
             stream: crate::stream::Behaviour::new(),
             pubsub,
             relay: Toggle::from(relay_server.then(|| {
-                relay::Behaviour::new(k.public().to_peer_id(), relay_config(relay_data_limit()))
+                GuardEither::new(relay::Behaviour::new(
+                    k.public().to_peer_id(),
+                    relay_config(relay_data_limit()),
+                ))
             })),
-            relay_client,
-            dcutr: dcutr::Behaviour::new(k.public().to_peer_id()),
+            relay_client: GuardEither::new(relay_client),
+            dcutr: GuardEither::new(dcutr::Behaviour::new(k.public().to_peer_id())),
             kad: {
                 let id = k.public().to_peer_id();
                 let cfg = kad::Config::new(StreamProtocol::new(XMBL_KAD_PROTOCOL));
@@ -1449,5 +1648,221 @@ mod tests {
             rx_sync.try_recv(),
             Err(broadcast_err::TryRecvError::Lagged(n)) if n >= 20
         ));
+    }
+
+    #[test]
+    fn guard_either_drops_mismatched_notify_handler_without_panicking() {
+        use futures::task::noop_waker_ref;
+        use libp2p::core::upgrade::DeniedUpgrade;
+        use libp2p::swarm::behaviour::{DialFailure, ListenFailure};
+        use libp2p::swarm::handler::{ConnectionEvent, ConnectionHandlerEvent, SubstreamProtocol};
+        use libp2p::swarm::DialError;
+        use std::task::{Context, Poll};
+
+        #[derive(Debug)]
+        struct StubHandler;
+        impl ConnectionHandler for StubHandler {
+            type FromBehaviour = u32;
+            type ToBehaviour = ();
+            type InboundProtocol = DeniedUpgrade;
+            type OutboundProtocol = DeniedUpgrade;
+            type InboundOpenInfo = ();
+            type OutboundOpenInfo = ();
+
+            fn listen_protocol(&self) -> SubstreamProtocol<Self::InboundProtocol, ()> {
+                SubstreamProtocol::new(DeniedUpgrade, ())
+            }
+            fn on_behaviour_event(&mut self, _event: u32) {}
+            fn on_connection_event(
+                &mut self,
+                _event: ConnectionEvent<
+                    Self::InboundProtocol,
+                    Self::OutboundProtocol,
+                    Self::InboundOpenInfo,
+                    Self::OutboundOpenInfo,
+                >,
+            ) {
+            }
+            fn poll(
+                &mut self,
+                _cx: &mut Context<'_>,
+            ) -> Poll<ConnectionHandlerEvent<Self::OutboundProtocol, (), ()>> {
+                Poll::Pending
+            }
+        }
+
+        struct BuggyRelayLike {
+            queued: VecDeque<ToSwarm<(), Either<u32, u32>>>,
+        }
+
+        impl NetworkBehaviour for BuggyRelayLike {
+            type ConnectionHandler = Either<StubHandler, StubHandler>;
+            type ToSwarm = ();
+
+            fn handle_established_inbound_connection(
+                &mut self,
+                _cid: ConnectionId,
+                _peer: PeerId,
+                _local: &Multiaddr,
+                _remote: &Multiaddr,
+            ) -> Result<Self::ConnectionHandler, ConnectionDenied> {
+                Ok(Either::Left(StubHandler))
+            }
+
+            fn handle_established_outbound_connection(
+                &mut self,
+                _cid: ConnectionId,
+                _peer: PeerId,
+                addr: &Multiaddr,
+                _role: Endpoint,
+                _port_use: PortUse,
+            ) -> Result<Self::ConnectionHandler, ConnectionDenied> {
+                // Mirrors libp2p-relay 0.18.0: relayed outbound gets Either::Right, direct gets Either::Left.
+                if addr.iter().any(|p| matches!(p, Protocol::P2pCircuit)) {
+                    Ok(Either::Right(StubHandler))
+                } else {
+                    Ok(Either::Left(StubHandler))
+                }
+            }
+
+            fn on_swarm_event(&mut self, _event: FromSwarm) {}
+            fn on_connection_handler_event(
+                &mut self,
+                _peer: PeerId,
+                _cid: ConnectionId,
+                _event: THandlerOutEvent<Self>,
+            ) {
+            }
+            fn poll(
+                &mut self,
+                _cx: &mut Context<'_>,
+            ) -> Poll<ToSwarm<Self::ToSwarm, THandlerInEvent<Self>>> {
+                match self.queued.pop_front() {
+                    Some(ev) => Poll::Ready(ev),
+                    None => Poll::Pending,
+                }
+            }
+        }
+
+        let peer = PeerId::random();
+        let relayed_cid = ConnectionId::new_unchecked(1);
+        let direct_cid = ConnectionId::new_unchecked(2);
+        let denied_out_cid = ConnectionId::new_unchecked(3);
+        let denied_in_cid = ConnectionId::new_unchecked(4);
+        let relayed_addr: Multiaddr = format!("/ip4/127.0.0.1/tcp/4001/p2p/{peer}/p2p-circuit")
+            .parse()
+            .unwrap();
+        let direct_addr: Multiaddr = "/ip4/127.0.0.1/tcp/4001".parse().unwrap();
+
+        let mut guarded = GuardEither::new(BuggyRelayLike {
+            queued: VecDeque::from([
+                // Mismatched: Either::Left sent to relayed_cid (whose handler is Either::Right) -> would panic at handler/either.rs:106.
+                ToSwarm::NotifyHandler {
+                    peer_id: peer,
+                    handler: NotifyHandler::One(relayed_cid),
+                    event: Either::Left(42),
+                },
+                // Matching: Either::Left sent to direct_cid (whose handler is Either::Left) -> must pass through.
+                ToSwarm::NotifyHandler {
+                    peer_id: peer,
+                    handler: NotifyHandler::One(direct_cid),
+                    event: Either::Left(7),
+                },
+                // NotifyHandler::Any has no specific ConnectionId -> must pass through unchanged.
+                ToSwarm::NotifyHandler {
+                    peer_id: peer,
+                    handler: NotifyHandler::Any,
+                    event: Either::Left(99),
+                },
+            ]),
+        });
+
+        let mut relayed_handler = guarded
+            .handle_established_outbound_connection(
+                relayed_cid,
+                peer,
+                &relayed_addr,
+                Endpoint::Dialer,
+                PortUse::Reuse,
+            )
+            .unwrap();
+        let mut direct_handler = guarded
+            .handle_established_outbound_connection(
+                direct_cid,
+                peer,
+                &direct_addr,
+                Endpoint::Dialer,
+                PortUse::Reuse,
+            )
+            .unwrap();
+        let _ = guarded
+            .handle_established_outbound_connection(
+                denied_out_cid,
+                peer,
+                &direct_addr,
+                Endpoint::Dialer,
+                PortUse::Reuse,
+            )
+            .unwrap();
+        let _ = guarded
+            .handle_established_inbound_connection(denied_in_cid, peer, &direct_addr, &direct_addr)
+            .unwrap();
+
+        let mut cx = Context::from_waker(noop_waker_ref());
+        // Polling skips the mismatched event for relayed_cid and yields only the matching direct_cid event.
+        match guarded.poll(&mut cx) {
+            Poll::Ready(ToSwarm::NotifyHandler {
+                handler: NotifyHandler::One(cid),
+                event,
+                ..
+            }) => {
+                assert_eq!(cid, direct_cid);
+                assert_eq!(event, Either::Left(7));
+                direct_handler.on_behaviour_event(event);
+            }
+            other => panic!("unexpected poll result: {other:?}"),
+        }
+        assert_eq!(guarded.dropped, 1);
+
+        // NotifyHandler::Any passes through unchanged.
+        match guarded.poll(&mut cx) {
+            Poll::Ready(ToSwarm::NotifyHandler {
+                handler: NotifyHandler::Any,
+                event,
+                ..
+            }) => {
+                assert_eq!(event, Either::Left(99));
+            }
+            other => panic!("expected NotifyHandler::Any passthrough, got {other:?}"),
+        }
+        assert_eq!(guarded.dropped, 1);
+        assert!(matches!(guarded.poll(&mut cx), Poll::Pending));
+        relayed_handler.on_behaviour_event(Either::Right(9));
+
+        // DialFailure & ListenFailure drop entries for denied connections so is_left does not leak.
+        assert!(guarded.is_left.contains_key(&denied_out_cid));
+        assert!(guarded.is_left.contains_key(&denied_in_cid));
+        let dial_err = DialError::Aborted;
+        guarded.on_swarm_event(FromSwarm::DialFailure(DialFailure {
+            peer_id: Some(peer),
+            error: &dial_err,
+            connection_id: denied_out_cid,
+        }));
+        let listen_err = libp2p::swarm::ListenError::Aborted;
+        guarded.on_swarm_event(FromSwarm::ListenFailure(ListenFailure {
+            local_addr: &direct_addr,
+            send_back_addr: &direct_addr,
+            error: &listen_err,
+            connection_id: denied_in_cid,
+            peer_id: Some(peer),
+        }));
+        assert!(!guarded.is_left.contains_key(&denied_out_cid));
+        assert!(!guarded.is_left.contains_key(&denied_in_cid));
+
+        // Cap enforcement: recording more than GUARD_EITHER_MAX_CONNS bounds is_left.
+        for i in 100..(100 + GUARD_EITHER_MAX_CONNS + 32) {
+            guarded.record(ConnectionId::new_unchecked(i), true);
+        }
+        assert!(guarded.is_left.len() <= GUARD_EITHER_MAX_CONNS);
     }
 }

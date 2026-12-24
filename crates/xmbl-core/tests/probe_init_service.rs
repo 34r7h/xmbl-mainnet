@@ -17,7 +17,8 @@ use xmbl_core::daemon::{is_alive, PUBLISHED_SEEDS};
 use xmbl_core::node_config::validate_config;
 use xmbl_core::probe::{
     classify_data_dir_persistent, classify_virt, detect_supervisor_with,
-    parse_proc_mounts_for_path, recommend, RecommendInput, VirtHints,
+    parse_proc_mounts_for_path, parse_semver_triple, recommend, rustc_meets_min, RecommendInput,
+    VirtHints, MIN_RUSTC_VERSION,
 };
 use xmbl_networking::net::{Keypair, NetNode, NodeOptions};
 
@@ -124,6 +125,29 @@ fn probe_json_schema_and_loopback_seed_autonat() {
         report["toolchain"]["rustc"]["present"].is_boolean(),
         "{report}"
     );
+    assert_eq!(
+        report["toolchain"]["min_rustc"],
+        json!(MIN_RUSTC_VERSION),
+        "{report}"
+    );
+    assert!(report["toolchain"]["meets_min"].is_boolean(), "{report}");
+    assert_eq!(
+        parse_semver_triple("rustc 1.85.1 (4eb161250 2025-03-15)"),
+        Some((1, 85, 1))
+    );
+    assert!(!rustc_meets_min(
+        Some("rustc 1.85.1 (4eb161250 2025-03-15)"),
+        MIN_RUSTC_VERSION
+    ));
+    assert!(rustc_meets_min(
+        Some("rustc 1.88.0 (6b00bc388 2025-06-23)"),
+        MIN_RUSTC_VERSION
+    ));
+    assert!(rustc_meets_min(
+        Some("rustc 1.90.0-nightly (abc1234 2025-08-01)"),
+        MIN_RUSTC_VERSION
+    ));
+    assert!(!rustc_meets_min(None, MIN_RUSTC_VERSION));
 
     let net = &report["network"];
     assert_eq!(net["outbound"], json!([]), "{report}");
@@ -518,6 +542,83 @@ fn init_auto_passes_validate_config_refuses_overwrite_and_honors_owner_overrides
     assert_eq!(cfg2["resource_caps"]["disk_mb"], json!(4096));
     assert_eq!(cfg2["resource_caps"]["compute_mem_mb"], json!(2048));
     assert_eq!(cfg2["compute_slots"]["max_slots"], json!(3));
+
+    // 4. Relative --data-dir / omitted --identity-path must be written as absolute paths, and
+    // reachable seeds probed during `init --auto` must be written to `bootstrap_peers`.
+    let seed = NetNode::start(
+        Keypair::generate_ed25519(),
+        NodeOptions {
+            listen: vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
+            mdns: false,
+            relay_server: true,
+            autonat_only_global_ips: false,
+            autonat_boot_delay: Duration::from_millis(100),
+            ..NodeOptions::default()
+        },
+    )
+    .unwrap();
+    let seed_addr = block_on(seed.addrs()).unwrap()[0].to_string();
+    let rel_cwd = root.join("workcwd");
+    std::fs::create_dir_all(&rel_cwd).unwrap();
+    let rel_cfg = rel_cwd.join("config.rel.json");
+    let out_rel = base_cmd(&root, &lock)
+        .current_dir(&rel_cwd)
+        .env(
+            "XMBL_BOOTSTRAP_PEERS",
+            format!("{seed_addr},/ip4/127.0.0.1/tcp/1"),
+        )
+        .args([
+            "init",
+            "--auto",
+            "--config",
+            &rel_cfg.display().to_string(),
+            "--data-dir",
+            "./xmbl-data",
+            "--timeout-ms",
+            "5000",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_rel.status.success(),
+        "relative init --auto failed: {}",
+        String::from_utf8_lossy(&out_rel.stderr)
+    );
+    let cfg_rel: Value = serde_json::from_str(&std::fs::read_to_string(&rel_cfg).unwrap()).unwrap();
+    assert!(validate_config(&cfg_rel).is_empty(), "{cfg_rel}");
+    let dd = Path::new(cfg_rel["data_dir"].as_str().unwrap());
+    let idp = Path::new(cfg_rel["identity_path"].as_str().unwrap());
+    assert!(
+        dd.is_absolute(),
+        "data_dir must be absolute, got {}",
+        dd.display()
+    );
+    assert!(
+        !dd.display().to_string().contains("/./"),
+        "data_dir must be normalized, got {}",
+        dd.display()
+    );
+    assert!(
+        dd.ends_with("workcwd/xmbl-data"),
+        "data_dir should resolve against cwd, got {}",
+        dd.display()
+    );
+    assert!(
+        idp.is_absolute(),
+        "identity_path must be absolute, got {}",
+        idp.display()
+    );
+    assert_eq!(
+        idp,
+        dd.join("node").join("xmbl.json"),
+        "identity_path should derive from absolute data_dir"
+    );
+    assert_eq!(
+        cfg_rel["bootstrap_peers"],
+        json!([seed_addr]),
+        "bootstrap_peers must include only reachable seeds: {cfg_rel}"
+    );
+    seed.shutdown();
     assert!(cfg2["compute_slots"]["slot_mem_mb"].as_u64().unwrap() > 0);
 
     // 4. Addition (d): `--lite` override beats probe results even on a large host.

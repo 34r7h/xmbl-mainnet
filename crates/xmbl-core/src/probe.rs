@@ -24,6 +24,8 @@ const LITE_CAP_MEM_MB: u64 = 64;
 const DEFAULT_SLOT_MEM_MB: u64 = 512;
 const DEFAULT_RESERVE_MEM_MB: u64 = 1024;
 const MAX_AUTO_SLOTS: u64 = 32;
+/// Minimum `rustc` version required to build the `--locked` workspace (`cargo build --locked`).
+pub const MIN_RUSTC_VERSION: &str = "1.88.0";
 
 /// Options for [`cmd_probe`].
 #[derive(Debug, Clone)]
@@ -82,6 +84,8 @@ pub struct ToolPresence {
 pub struct ToolchainInfo {
     pub cargo: ToolPresence,
     pub rustc: ToolPresence,
+    pub min_rustc: String,
+    pub meets_min: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -540,10 +544,84 @@ fn probe_tool(bin: &str) -> ToolPresence {
     }
 }
 
+/// Parse the first `MAJOR.MINOR[.PATCH]` semver triple out of a tool version string such as
+/// `"rustc 1.85.1 (4eb161250 2025-03-15)"` or `"1.88.0"`.
+pub fn parse_semver_triple(version: &str) -> Option<(u32, u32, u32)> {
+    for tok in version.split_whitespace() {
+        let core = tok.split('-').next().unwrap_or(tok);
+        let mut parts = core.split('.');
+        let Ok(major) = parts.next()?.parse::<u32>() else {
+            continue;
+        };
+        let Some(minor_s) = parts.next() else {
+            continue;
+        };
+        let Ok(minor) = minor_s.parse::<u32>() else {
+            continue;
+        };
+        let patch = match parts.next() {
+            Some(p) => match p.parse::<u32>() {
+                Ok(v) => v,
+                Err(_) => continue,
+            },
+            None => 0,
+        };
+        if parts.next().is_some() {
+            continue;
+        }
+        return Some((major, minor, patch));
+    }
+    None
+}
+
+/// Return `true` when `version` parses to a `rustc` release `>= min_version`.
+pub fn rustc_meets_min(version: Option<&str>, min_version: &str) -> bool {
+    let Some(v) = version.and_then(parse_semver_triple) else {
+        return false;
+    };
+    let Some(min) = parse_semver_triple(min_version) else {
+        return false;
+    };
+    v >= min
+}
+
 pub fn probe_toolchain() -> ToolchainInfo {
+    let cargo = probe_tool("cargo");
+    let rustc = probe_tool("rustc");
+    let meets_min = rustc.present && rustc_meets_min(rustc.version.as_deref(), MIN_RUSTC_VERSION);
     ToolchainInfo {
-        cargo: probe_tool("cargo"),
-        rustc: probe_tool("rustc"),
+        cargo,
+        rustc,
+        min_rustc: MIN_RUSTC_VERSION.to_string(),
+        meets_min,
+    }
+}
+
+/// Convert a possibly relative path into a clean normalized absolute path without requiring it to exist yet.
+/// Necessary so configs written by `init` work regardless of the working directory used by systemd/launchd/cron.
+pub fn absolutize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(path)
+    };
+    let mut out = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from("/")
+    } else {
+        out
     }
 }
 
@@ -930,14 +1008,18 @@ pub fn cmd_probe(opts: &ProbeOptions) -> Result<ProbeReport, String> {
     let toolchain = probe_toolchain();
     let network = probe_network(opts);
 
-    let relay_seed = network
+    let reachable_seeds: Vec<String> = network
         .outbound
         .iter()
-        .find(|s| s.reachable)
-        .or_else(|| network.outbound.first())
-        .map(|s| s.addr.clone());
+        .filter(|s| s.reachable)
+        .map(|s| s.addr.clone())
+        .collect();
+    let relay_seed = reachable_seeds
+        .first()
+        .cloned()
+        .or_else(|| network.outbound.first().map(|s| s.addr.clone()));
 
-    let recommended = recommend(&RecommendInput {
+    let mut recommended = recommend(&RecommendInput {
         cpus,
         free_mem_mb,
         free_disk_mb,
@@ -948,6 +1030,9 @@ pub fn cmd_probe(opts: &ProbeOptions) -> Result<ProbeReport, String> {
         observed_addr: network.observed_addr.clone(),
         relay_seed,
     });
+    if !reachable_seeds.is_empty() {
+        recommended["bootstrap_peers"] = json!(reachable_seeds);
+    }
 
     Ok(ProbeReport {
         os,
@@ -975,23 +1060,35 @@ pub fn cmd_probe(opts: &ProbeOptions) -> Result<ProbeReport, String> {
 /// Build a validated node config JSON object from a [`ProbeReport`] and [`InitOptions`] (applying owner
 /// overrides on top of the probe recommendation so overrides always win).
 pub fn build_init_config(report: &ProbeReport, opts: &InitOptions) -> Result<Value, String> {
-    let data_dir_str = opts.data_dir.display().to_string();
-    let identity_path = opts
+    let abs_data_dir = absolutize_path(&opts.data_dir);
+    let abs_identity_path = opts
         .identity_path
-        .clone()
-        .unwrap_or_else(|| opts.data_dir.join("node").join("xmbl.json"));
+        .as_deref()
+        .map(absolutize_path)
+        .unwrap_or_else(|| abs_data_dir.join("node").join("xmbl.json"));
 
     let mut partial = Map::new();
     partial.insert(
         "identity_path".into(),
-        json!(identity_path.display().to_string()),
+        json!(abs_identity_path.display().to_string()),
     );
-    partial.insert("data_dir".into(), json!(data_dir_str));
+    partial.insert("data_dir".into(), json!(abs_data_dir.display().to_string()));
 
     if let Some(rec) = report.recommended.as_object() {
         for (k, v) in rec {
             partial.insert(k.clone(), v.clone());
         }
+    }
+
+    let reachable_seeds: Vec<String> = report
+        .network
+        .outbound
+        .iter()
+        .filter(|s| s.reachable)
+        .map(|s| s.addr.clone())
+        .collect();
+    if !reachable_seeds.is_empty() {
+        partial.insert("bootstrap_peers".into(), json!(reachable_seeds));
     }
 
     let mut cfg = normalize_config(&Value::Object(partial));

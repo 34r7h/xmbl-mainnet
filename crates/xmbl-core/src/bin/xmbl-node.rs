@@ -82,7 +82,7 @@ fn main() {
                 );
             } else {
                 println!(
-                    "os={} arch={} cpus={} free_mem={}MB free_disk={}MB kvm={} virt={} persistent={} supervisor={} nat={} mode={}",
+                    "os={} arch={} cpus={} free_mem={}MB free_disk={}MB kvm={} virt={} persistent={} rustc_ok={} supervisor={} nat={} mode={}",
                     report.os,
                     report.arch,
                     report.cpus,
@@ -91,6 +91,7 @@ fn main() {
                     report.kvm,
                     report.virt,
                     report.data_dir_persistent,
+                    report.toolchain.meets_min,
                     report.supervisor,
                     report.network.nat_status,
                     report.recommended["mode"].as_str().unwrap_or("full"),
