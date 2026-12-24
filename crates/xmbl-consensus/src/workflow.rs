@@ -9,7 +9,7 @@
 use indexmap::{IndexMap, IndexSet};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, VecDeque};
-use xmbl_cubic_ledger::ledger::Kv;
+use xmbl_cubic_ledger::ledger::{Kv, KvOp};
 use xmbl_cubic_ledger::micromine::verify_micromine;
 use xmbl_cubic_ledger::tx_validator::{authority_of, micromine_body, validate_xid};
 use xmbl_identity::jsjson;
@@ -120,6 +120,8 @@ fn is_placeholder(id: &str) -> bool {
 /// Caps on workflow history maps so long-running nodes stay bounded in RAM.
 const MAX_PROCESSED_IDS: usize = 20_000;
 const MAX_RAW_TX_LEADERS: usize = 20_000;
+/// KV key prefix for `processed` tx ids spilled to disk once `MAX_PROCESSED_IDS` is exceeded.
+const PROCESSED_KV_PREFIX: &str = "proc:";
 
 /// The consensus workflow.
 pub struct Workflow<K: Kv> {
@@ -177,6 +179,38 @@ impl<K: Kv> Workflow<K> {
             dropped,
         };
         w
+    }
+
+    /// Whether `id` has already moved to processing (either in the bounded in-memory set or spilled to KV).
+    pub fn is_processed(&self, id: &str) -> bool {
+        self.processed.contains(id)
+            || self
+                .mempool
+                .kv
+                .get(&format!("{PROCESSED_KV_PREFIX}{id}"))
+                .ok()
+                .flatten()
+                .is_some()
+    }
+
+    /// Record `id` as processed, spilling the oldest in-memory entry to KV (`proc:<id>`) if the
+    /// bounded RAM cache exceeds `cap`. Zero KV rows are written while `processed.len() <= cap`.
+    fn mark_processed_with_cap(&mut self, id: &str, cap: usize) {
+        if self.processed.insert(id.to_string()) {
+            self.processed_order.push_back(id.to_string());
+            let mut spill = Vec::new();
+            while self.processed.len() > cap {
+                if let Some(old) = self.processed_order.pop_front() {
+                    self.processed.remove(&old);
+                    spill.push(KvOp::Put(format!("{PROCESSED_KV_PREFIX}{old}"), "1".into()));
+                } else {
+                    break;
+                }
+            }
+            if !spill.is_empty() {
+                let _ = self.mempool.kv.batch(spill);
+            }
+        }
     }
 
     /// Close: hand back the store.
@@ -393,7 +427,7 @@ impl<K: Kv> Workflow<K> {
             return Ok(None);
         }
         let id = hash_tx(tx);
-        if self.processed.contains(&id) {
+        if self.is_processed(&id) || self.raw_tx_to_id.contains_key(&id) {
             return Ok(Some(id));
         }
         self.mempool.lock_utxos(&Self::extract_utxos(tx));
@@ -505,7 +539,7 @@ impl<K: Kv> Workflow<K> {
     pub fn promote_satisfied(&mut self) -> usize {
         let mut promoted = 0;
         for (_, id) in self.raw_ids() {
-            if self.processed.contains(&id) || self.mempool.processing.contains_key(&id) {
+            if self.is_processed(&id) || self.mempool.processing.contains_key(&id) {
                 continue;
             }
             if !self.raw_tx_leaders.contains_key(&id) && (self.hooks.live)().len() > 1 {
@@ -560,7 +594,7 @@ impl<K: Kv> Workflow<K> {
             else {
                 continue;
             };
-            if self.processed.contains(&id) || now - ts <= max_age_ms {
+            if self.is_processed(&id) || now - ts <= max_age_ms {
                 continue;
             }
             if let Some(p) = self.mempool.raw.get_mut(&leader) {
@@ -595,7 +629,7 @@ impl<K: Kv> Workflow<K> {
         timestamp: Option<&Value>,
         validator: Option<&str>,
     ) -> Result<bool, String> {
-        if self.processed.contains(id) {
+        if self.is_processed(id) {
             return Ok(false);
         }
         let ts = match timestamp {
@@ -605,6 +639,21 @@ impl<K: Kv> Workflow<K> {
         let Some(task) = self.find_task(task_id) else {
             return Ok(false);
         };
+        let who = validator
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                task.get("validatorId")
+                    .filter(|v| truthy(Some(v)))
+                    .map(to_string)
+            })
+            .unwrap_or_else(|| "unknown".into());
+        // Strict idempotency per (tx, validator): if this validator already recorded a timestamp
+        // on the raw entry (e.g. after `Node::applied` evicted an old entry), do not re-apply or
+        // re-emit `validation:complete`.
+        if self.has_validator_timestamp(id, &who) {
+            return Ok(false);
+        }
         if self.opts.has_xid {
             if let Some(tx) = self.raw_entry(id).and_then(|e| e.get("txData")).cloned() {
                 if truthy(tx.get("sig")) && truthy(tx.get("from")) {
@@ -624,15 +673,6 @@ impl<K: Kv> Workflow<K> {
             .to_string();
         self.tasks
             .complete_task(&mut self.mempool, &task_leader, task_id);
-        let who = validator
-            .filter(|v| !v.is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                task.get("validatorId")
-                    .filter(|v| truthy(Some(v)))
-                    .map(to_string)
-            })
-            .unwrap_or_else(|| "unknown".into());
         self.add_validation_timestamp(id, ts.clone(), &who);
         self.emit(
             "validation:complete",
@@ -674,6 +714,17 @@ impl<K: Kv> Workflow<K> {
         }
         self.raw_tx_to_id.shift_remove(id);
         self.tasks.clear_tasks_for_raw_tx(&mut self.mempool, id);
+    }
+
+    fn has_validator_timestamp(&self, id: &str, node: &str) -> bool {
+        let Some(Value::Array(list)) = self
+            .raw_entry(id)
+            .and_then(|e| e.get("validationTimestamps"))
+        else {
+            return false;
+        };
+        list.iter()
+            .any(|v| v.get("nodeId").and_then(Value::as_str) == Some(node))
     }
 
     fn add_validation_timestamp(&mut self, id: &str, ts: Value, node: &str) {
@@ -793,16 +844,7 @@ impl<K: Kv> Workflow<K> {
             return Ok(());
         };
         let tx = entry.get("txData").cloned().unwrap_or(Value::Null);
-        if self.processed.insert(id.to_string()) {
-            self.processed_order.push_back(id.to_string());
-            while self.processed.len() > MAX_PROCESSED_IDS {
-                if let Some(old) = self.processed_order.pop_front() {
-                    self.processed.remove(&old);
-                } else {
-                    break;
-                }
-            }
-        }
+        self.mark_processed_with_cap(id, MAX_PROCESSED_IDS);
         let tx_id = tx
             .get("id")
             .filter(|v| truthy(Some(v)))
@@ -915,7 +957,7 @@ impl<K: Kv> Workflow<K> {
         let mut out = Vec::new();
         for (leader, pool) in &self.mempool.raw {
             for (id, e) in pool {
-                if self.processed.contains(id) {
+                if self.is_processed(id) {
                     continue;
                 }
                 let distinct = match e.get("validationTimestamps") {

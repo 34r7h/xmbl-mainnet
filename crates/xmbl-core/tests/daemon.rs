@@ -5614,6 +5614,7 @@ fn daemon_throttled_relay_and_debug_mem_rss_stays_flat() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
     use xmbl_consensus::gossip::TOPIC as GOSSIP_TOPIC;
+    use xmbl_core::compute_ops::REQUEST_TOPIC as COMPUTE_TOPIC;
     use xmbl_cubic_ledger::cube_sync::{set_digest, TOPIC_CUBE, TOPIC_DIGEST, TOPIC_LIST};
     use xmbl_networking::net::{Multiaddr, Protocol};
 
@@ -5673,7 +5674,13 @@ fn daemon_throttled_relay_and_debug_mem_rss_stays_flat() {
     .unwrap();
     let seeder_id = seeder.peer_id().to_string();
     let seeder_addr = block_on(seeder.addrs()).unwrap()[0].to_string();
-    for topic in [TOPIC_DIGEST, TOPIC_LIST, TOPIC_CUBE, GOSSIP_TOPIC] {
+    for topic in [
+        TOPIC_DIGEST,
+        TOPIC_LIST,
+        TOPIC_CUBE,
+        GOSSIP_TOPIC,
+        COMPUTE_TOPIC,
+    ] {
         block_on(seeder.subscribe(topic)).unwrap();
     }
     let mut srx = seeder.messages_for(&[TOPIC_DIGEST, TOPIC_LIST, TOPIC_CUBE]);
@@ -5897,16 +5904,37 @@ fn daemon_throttled_relay_and_debug_mem_rss_stays_flat() {
             .parse()
             .unwrap();
     block_on(slow_peer.dial(circuit_to_daemon)).unwrap();
-    for topic in [TOPIC_DIGEST, TOPIC_LIST, TOPIC_CUBE, GOSSIP_TOPIC] {
+    for topic in [
+        TOPIC_DIGEST,
+        TOPIC_LIST,
+        TOPIC_CUBE,
+        GOSSIP_TOPIC,
+        COMPUTE_TOPIC,
+    ] {
         block_on(slow_peer.subscribe(topic)).unwrap();
     }
-    // Keep slow_peer's inbox drained locally so the bottleneck is strictly the 8 KiB/s throttled relay link.
+    // Keep slow_peer's inbox drained locally so the bottleneck is strictly the 4 KiB/s throttled relay link,
+    // and count priority consensus messages received while bulk gossip is being dropped.
     let mut slow_rx = slow_peer.messages();
+    let slow_consensus_rx = Arc::new(AtomicUsize::new(0));
+    let slow_consensus_in = slow_consensus_rx.clone();
     let stop_slow = stop_all.clone();
     let slow_drain = std::thread::spawn(move || {
         while !stop_slow.load(Ordering::Relaxed) {
             match slow_rx.try_recv() {
-                Ok(_) => {}
+                Ok(m) => {
+                    if m.topic == GOSSIP_TOPIC
+                        && serde_json::from_slice::<Value>(&m.data)
+                            .ok()
+                            .is_some_and(|v| {
+                                v["rawTxId"]
+                                    .as_str()
+                                    .is_some_and(|s| s.starts_with("priority-probe-"))
+                            })
+                    {
+                        slow_consensus_in.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 Err(_) => std::thread::sleep(Duration::from_millis(10)),
             }
         }
@@ -5929,20 +5957,31 @@ fn daemon_throttled_relay_and_debug_mem_rss_stays_flat() {
 
     let mem_before = process_footprint_kib(node.pid);
 
-    // 5. Flood ~6.4 MiB of gossip + sync requests through daemon toward the 8 KiB/s relayed slow_peer.
+    // 5. Flood ~6.4 MiB of bulk non-priority gossip (`compute:job_request` without jobId) + sync requests
+    // through daemon toward the 4 KiB/s relayed slow_peer, while sending priority `consensus:raw_tx` probes
+    // that must bypass the bulk drop.
     let big_pad = "a".repeat(32 * 1024);
     for round in 0..200usize {
-        // Trigger daemon -> slow_peer forwarded mesh gossip (32 KiB each -> ~3.8 MiB total).
+        // Trigger daemon -> slow_peer forwarded bulk mesh gossip (32 KiB each -> ~6.4 MiB total).
         let msg = serde_json::to_vec(&json!({
-            "type": "validation_report",
-            "rawTxId": format!("relay-flood-{round}"),
-            "taskId": format!("relay-flood-{round}:v1:validate"),
-            "validatorId": "xmbl_validator_relay_test",
-            "timestamp": 1_700_000_000_000u64 + round as u64,
+            "kind": "bulk_flood",
+            "round": round,
             "pad": big_pad,
         }))
         .unwrap();
-        let _ = block_on(seeder.publish(GOSSIP_TOPIC, msg));
+        let _ = block_on(seeder.publish(COMPUTE_TOPIC, msg));
+        // Interleave small priority consensus messages that must be exempt from bulk queue drops.
+        if round % 50 == 10 {
+            let prio = serde_json::to_vec(&json!({
+                "type": "validation_report",
+                "rawTxId": format!("priority-probe-{round}"),
+                "taskId": format!("priority-probe-{round}:v1:validate"),
+                "validatorId": "xmbl_validator_relay_test",
+                "timestamp": 1_700_000_000_000u64 + round as u64,
+            }))
+            .unwrap();
+            let _ = block_on(seeder.publish(GOSSIP_TOPIC, prio));
+        }
         // Also ask daemon for paginated sync:list and sync:cube (which daemon publishes directly, never forwards).
         if round % 3 == 0 {
             let _ = block_on(seeder.publish(
@@ -6021,28 +6060,40 @@ fn daemon_throttled_relay_and_debug_mem_rss_stays_flat() {
     );
     assert!(
         dbg["gossipsub"]["dropped_peer_msgs"].as_u64().unwrap() > 0,
-        "expected per-peer queue cap to drop excess RPCs to 8 KiB/s relayed peer: {dbg}"
+        "expected per-peer queue cap to drop excess bulk RPCs to 4 KiB/s relayed peer: {dbg}"
+    );
+    assert!(
+        dbg["gossipsub"]["priority_sent_msgs"].as_u64().unwrap() > 0,
+        "expected priority consensus/head messages to be exempted from bulk drop: {dbg}"
     );
     let max_peer_msgs = dbg["gossipsub"]["peer_queue_max_msgs"].as_u64().unwrap();
     let max_peer_bytes = dbg["gossipsub"]["peer_queue_max_bytes"].as_u64().unwrap();
+    // Allow a small slack over the bulk cap for the tiny priority consensus probes exempted above.
     for (pid, pstats) in dbg["gossipsub"]["peers"].as_object().unwrap() {
         let qm = pstats["queued_msgs"].as_u64().unwrap();
         let qb = pstats["queued_bytes"].as_u64().unwrap();
         assert!(
-            qm <= max_peer_msgs && qb <= max_peer_bytes,
+            qm <= max_peer_msgs + 16 && qb <= max_peer_bytes + 64 * 1024,
             "peer {pid} exceeded queue cap ({qm} msgs / {qb} bytes vs {max_peer_msgs} / {max_peer_bytes}): {dbg}"
         );
     }
 
     let growth_kib = mem_after.saturating_sub(mem_before);
+    let priority_received = slow_consensus_rx.load(Ordering::Relaxed);
     eprintln!(
-        "throttled-relay RSS: before={:.1}MiB -> after={:.1}MiB (delta={:+.1}MiB), dropped_peer_msgs={}, blocked_forward_msgs={}, max_list_page={}",
+        "throttled-relay RSS: before={:.1}MiB -> after={:.1}MiB (delta={:+.1}MiB), dropped_peer_msgs={}, priority_sent_msgs={}, priority_received={}, blocked_forward_msgs={}, max_list_page={}",
         mem_before as f64 / 1024.0,
         mem_after as f64 / 1024.0,
         (mem_after as f64 - mem_before as f64) / 1024.0,
         dbg["gossipsub"]["dropped_peer_msgs"],
+        dbg["gossipsub"]["priority_sent_msgs"],
+        priority_received,
         dbg["gossipsub"]["blocked_forward_msgs"],
         max_list_page_seen.load(Ordering::Relaxed),
+    );
+    assert!(
+        priority_received >= 1,
+        "expected at least 1 priority consensus probe to reach slow_peer over the 4 KiB/s relay during bulk drop"
     );
     assert!(
         mem_after <= RSS_CEILING_KIB,

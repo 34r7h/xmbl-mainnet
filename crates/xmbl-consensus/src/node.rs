@@ -480,3 +480,156 @@ impl<K: Kv> Node<K> {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mempool::MempoolConfig;
+    use crate::workflow::{Hooks, Options};
+    use std::sync::Arc;
+    use xmbl_cubic_ledger::ledger::{KvOp, MemKv};
+
+    #[test]
+    fn evicted_dedupe_entries_replay_idempotently() {
+        let clock: crate::mempool::Clock = Arc::new(|| 1_700_000_000_000.0);
+        let hooks = Hooks {
+            resolve: None,
+            verify: Box::new(|_, _| true),
+            live: Box::new(|| vec!["v1".into(), "v2".into(), "v3".into()]),
+        };
+        let opts = Options {
+            finalizes: true,
+            required: 3,
+            has_xid: false,
+            validation_leaders: Some(vec!["v1".into(), "v2".into(), "v3".into()]),
+        };
+        let wf = Workflow::open(
+            MemKv::default(),
+            MempoolConfig::from_env(),
+            opts,
+            hooks,
+            clock.clone(),
+        );
+        let mut sealer = NoSeal;
+        // Node observes as a non-validator (`validates=false`) so we control every report explicitly.
+        let mut node = Node::new(wf, "observer", None, false, true, clock, &mut sealer);
+
+        let mut tx = xmbl_cubic_ledger::tx_validator::micromine_tx(&json!({
+            "type": "anchor",
+            "event": "task.created",
+            "hash": "a".repeat(64),
+            "ts": 1,
+            "from": "sender1"
+        }))
+        .unwrap();
+        tx["sig"] = json!("sig-tx-1");
+        let tag = tx["xid"].as_str().unwrap().to_string();
+        let raw_msg = json!({
+            "type": "raw_tx",
+            "leaderId": "v1",
+            "tx": tx,
+            "leaders": ["v1", "v2", "v3"],
+        });
+        node.recv(&raw_msg, &mut sealer);
+        let raw_id = node
+            .wf
+            .raw_tx_to_id
+            .keys()
+            .next()
+            .cloned()
+            .expect("tx admitted to raw mempool");
+        assert_eq!(node.wf.validation_count(&raw_id), 0);
+
+        // Apply v1's validation report -> tally becomes 1.
+        let v1_task = format!("{raw_id}:v1:validate");
+        let rep_v1 = json!({
+            "type": "validation_report",
+            "rawTxId": raw_id,
+            "taskId": v1_task,
+            "validatorId": "v1",
+            "timestamp": 1_700_000_000_001u64,
+        });
+        node.recv(&rep_v1, &mut sealer);
+        assert_eq!(node.wf.validation_count(&raw_id), 1);
+
+        // Simulate FIFO eviction of the oldest dedupe entries from `applied` and `ingested`.
+        assert!(node.applied.shift_remove(&format!("{raw_id}:v1")));
+        assert!(node.ingested.shift_remove(&format!("v1:{tag}")));
+        node.events.clear();
+
+        // Replay v1's report after eviction -> tally MUST stay 1 and no duplicate event is emitted.
+        node.recv(&rep_v1, &mut sealer);
+        assert_eq!(
+            node.wf.validation_count(&raw_id),
+            1,
+            "replayed evicted validation report must not alter tally"
+        );
+        assert!(
+            !node
+                .events
+                .iter()
+                .any(|e| e.contains("validation:complete")),
+            "replayed evicted report must not re-emit validation:complete: {:?}",
+            node.events
+        );
+
+        // Replay the raw_tx after eviction from `ingested` -> must not reset timestamps or re-emit raw_tx:added.
+        node.recv(&raw_msg, &mut sealer);
+        assert_eq!(
+            node.wf.validation_count(&raw_id),
+            1,
+            "replayed raw_tx must preserve existing validation timestamps"
+        );
+        assert!(
+            !node.events.iter().any(|e| e.contains("raw_tx:added")),
+            "replayed raw_tx must not re-emit raw_tx:added: {:?}",
+            node.events
+        );
+
+        // Complete quorum with v2 and v3 -> tx moves to processing and finalizes.
+        for v in ["v2", "v3"] {
+            node.recv(
+                &json!({
+                    "type": "validation_report",
+                    "rawTxId": raw_id,
+                    "taskId": format!("{raw_id}:{v}:validate"),
+                    "validatorId": v,
+                    "timestamp": 1_700_000_000_002u64,
+                }),
+                &mut sealer,
+            );
+        }
+        assert!(node.wf.is_processed(&raw_id));
+        assert!(node.wf.raw_tx_to_id.is_empty());
+
+        // Simulate eviction of `raw_id` from in-memory `workflow.processed` into KV (`proc:<id>`),
+        // plus eviction from `node.ingested` and `node.applied`.
+        node.wf.processed.remove(&raw_id);
+        node.wf
+            .mempool
+            .kv
+            .batch(vec![KvOp::Put(format!("proc:{raw_id}"), "1".into())])
+            .unwrap();
+        node.ingested.clear();
+        node.applied.clear();
+        node.events.clear();
+
+        // Replay both raw_tx and v1's report after processed eviction -> must be ignored completely.
+        node.recv(&raw_msg, &mut sealer);
+        node.recv(&rep_v1, &mut sealer);
+        assert!(
+            node.wf.is_processed(&raw_id),
+            "processed marker must persist in KV after RAM eviction"
+        );
+        assert!(
+            node.wf.raw_tx_to_id.is_empty(),
+            "replayed raw_tx for KV-spilled processed id must not re-enter mempool"
+        );
+        assert_eq!(node.wf.validation_count(&raw_id), 0);
+        assert!(
+            !node.events.iter().any(|e| e.contains("raw_tx:added")),
+            "replayed processed raw_tx must not emit raw_tx:added: {:?}",
+            node.events
+        );
+    }
+}

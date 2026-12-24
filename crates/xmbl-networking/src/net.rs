@@ -359,6 +359,12 @@ pub fn is_no_forward_topic(topic: &str) -> bool {
     matches!(topic, "sync:list" | "sync:cube")
 }
 
+/// Consensus-critical topics (`consensus:*` and `xmbl:head`) exempted from the bulk per-peer
+/// outbound queue drop so sync/app congestion can never starve XPC consensus or lite head updates.
+pub fn is_priority_topic(topic: &str) -> bool {
+    topic.starts_with("consensus:") || topic == "xmbl:head"
+}
+
 /// Default per-peer outbound gossipsub queue cap (messages). Prevents slow or circuit-relayed
 /// peers from piling up unbounded `Publish`/`Forward` RPCs inside `libp2p-gossipsub`'s unbounded
 /// `handler.send_queue`.
@@ -631,10 +637,17 @@ impl PeerGossipQueue {
         }
     }
 
-    fn try_admit(&mut self, msg_bytes: usize, max_msgs: usize, max_bytes: usize) -> bool {
-        if self.in_flight.len() >= max_msgs
-            || (self.in_flight_bytes.saturating_add(msg_bytes) > max_bytes
-                && !self.in_flight.is_empty())
+    fn try_admit(
+        &mut self,
+        msg_bytes: usize,
+        priority: bool,
+        max_msgs: usize,
+        max_bytes: usize,
+    ) -> bool {
+        if !priority
+            && (self.in_flight.len() >= max_msgs
+                || (self.in_flight_bytes.saturating_add(msg_bytes) > max_bytes
+                    && !self.in_flight.is_empty()))
         {
             self.dropped_msgs = self.dropped_msgs.saturating_add(1);
             self.dropped_bytes = self.dropped_bytes.saturating_add(msg_bytes as u64);
@@ -667,13 +680,15 @@ struct BoundedGossipsub {
     max_msgs: usize,
     max_bytes: usize,
     peers: HashMap<PeerId, PeerGossipQueue>,
-    pending_rpc_bytes: Option<usize>,
+    /// `(estimated_bytes, is_priority)` of the Publish/Forward RPCs just pushed into `inner`.
+    pending_rpc: Option<(usize, bool)>,
     published_msgs: u64,
     published_bytes: u64,
     forwarded_msgs: u64,
     forwarded_bytes: u64,
     blocked_forward_msgs: u64,
     blocked_forward_bytes: u64,
+    priority_sent_msgs: u64,
     dropped_peer_msgs: u64,
     dropped_peer_bytes: u64,
     by_topic: HashMap<String, TopicTelemetry>,
@@ -693,13 +708,14 @@ impl BoundedGossipsub {
             max_msgs,
             max_bytes,
             peers: HashMap::new(),
-            pending_rpc_bytes: None,
+            pending_rpc: None,
             published_msgs: 0,
             published_bytes: 0,
             forwarded_msgs: 0,
             forwarded_bytes: 0,
             blocked_forward_msgs: 0,
             blocked_forward_bytes: 0,
+            priority_sent_msgs: 0,
             dropped_peer_msgs: 0,
             dropped_peer_bytes: 0,
             by_topic: HashMap::new(),
@@ -736,7 +752,7 @@ impl BoundedGossipsub {
         let topic_str = topic.to_string();
         let data_len = data.len();
         let rpc_bytes = data_len + topic_str.len() + 128;
-        self.pending_rpc_bytes = Some(rpc_bytes);
+        self.pending_rpc = Some((rpc_bytes, is_priority_topic(&topic_str)));
         let res = self.inner.publish(topic, data);
         if res.is_ok() {
             self.published_msgs = self.published_msgs.saturating_add(1);
@@ -746,7 +762,7 @@ impl BoundedGossipsub {
                 t.published_bytes = t.published_bytes.saturating_add(data_len as u64);
             }
         } else {
-            self.pending_rpc_bytes = None;
+            self.pending_rpc = None;
         }
         res
     }
@@ -763,7 +779,7 @@ impl BoundedGossipsub {
         let is_accept = matches!(acceptance, gossipsub::MessageAcceptance::Accept);
         let is_ignore = matches!(acceptance, gossipsub::MessageAcceptance::Ignore);
         if is_accept {
-            self.pending_rpc_bytes = Some(rpc_bytes);
+            self.pending_rpc = Some((rpc_bytes, is_priority_topic(topic)));
         }
         let ok = self
             .inner
@@ -778,7 +794,7 @@ impl BoundedGossipsub {
                     t.forwarded_bytes = t.forwarded_bytes.saturating_add(data_len as u64);
                 }
             } else {
-                self.pending_rpc_bytes = None;
+                self.pending_rpc = None;
             }
         } else if is_ignore {
             self.blocked_forward_msgs = self.blocked_forward_msgs.saturating_add(1);
@@ -840,6 +856,8 @@ impl BoundedGossipsub {
             "forwarded_bytes": self.forwarded_bytes,
             "blocked_forward_msgs": self.blocked_forward_msgs,
             "blocked_forward_bytes": self.blocked_forward_bytes,
+            "priority_topics": ["consensus:*", "xmbl:head"],
+            "priority_sent_msgs": self.priority_sent_msgs,
             "dropped_peer_msgs": self.dropped_peer_msgs,
             "dropped_peer_bytes": self.dropped_peer_bytes,
             "peer_count": peers_map.len(),
@@ -951,18 +969,21 @@ impl NetworkBehaviour for BoundedGossipsub {
                         });
                     }
                     GossipEventKind::Publish | GossipEventKind::Forward => {
-                        let msg_bytes = self.pending_rpc_bytes.unwrap_or(4096);
+                        let (msg_bytes, priority) = self.pending_rpc.unwrap_or((4096, false));
                         let wire_now = self.wire_tx.read(&peer_id);
                         let pq = self
                             .peers
                             .entry(peer_id)
                             .or_insert_with(|| PeerGossipQueue::new(wire_now));
                         pq.reconcile(wire_now);
-                        if !pq.try_admit(msg_bytes, self.max_msgs, self.max_bytes) {
+                        if !pq.try_admit(msg_bytes, priority, self.max_msgs, self.max_bytes) {
                             self.dropped_peer_msgs = self.dropped_peer_msgs.saturating_add(1);
                             self.dropped_peer_bytes =
                                 self.dropped_peer_bytes.saturating_add(msg_bytes as u64);
                             continue;
+                        }
+                        if priority {
+                            self.priority_sent_msgs = self.priority_sent_msgs.saturating_add(1);
                         }
                         return Poll::Ready(ToSwarm::NotifyHandler {
                             peer_id,
@@ -972,7 +993,7 @@ impl NetworkBehaviour for BoundedGossipsub {
                     }
                 },
                 Poll::Pending => {
-                    self.pending_rpc_bytes = None;
+                    self.pending_rpc = None;
                     return Poll::Pending;
                 }
                 other => return other,
@@ -2624,6 +2645,10 @@ mod tests {
         assert!(is_no_forward_topic("sync:cube"));
         assert!(!is_no_forward_topic("sync:digest"));
         assert!(!is_no_forward_topic("consensus:raw_tx"));
+        assert!(is_priority_topic("consensus:raw_tx"));
+        assert!(is_priority_topic("xmbl:head"));
+        assert!(!is_priority_topic("sync:list"));
+        assert!(!is_priority_topic("compute:job_request"));
 
         #[derive(Debug)]
         #[allow(dead_code)]
@@ -2666,24 +2691,30 @@ mod tests {
         );
 
         let mut pq = PeerGossipQueue::new(1000);
-        // Admit 4 messages of 1000 bytes (cap: 4 msgs / 3500 bytes -> 4th exceeds byte cap).
-        assert!(pq.try_admit(1000, 4, 3500));
-        assert!(pq.try_admit(1000, 4, 3500));
-        assert!(pq.try_admit(1000, 4, 3500));
-        assert!(!pq.try_admit(1000, 4, 3500));
+        // Admit 3 bulk messages of 1000 bytes (cap: 4 msgs / 3500 bytes -> 4th bulk exceeds byte cap).
+        assert!(pq.try_admit(1000, false, 4, 3500));
+        assert!(pq.try_admit(1000, false, 4, 3500));
+        assert!(pq.try_admit(1000, false, 4, 3500));
+        assert!(!pq.try_admit(1000, false, 4, 3500));
         assert_eq!(pq.in_flight.len(), 3);
         assert_eq!(pq.in_flight_bytes, 3000);
         assert_eq!(pq.dropped_msgs, 1);
         assert_eq!(pq.dropped_bytes, 1000);
 
+        // Priority consensus/head messages are exempt from the bulk queue drop even while full.
+        assert!(pq.try_admit(256, true, 4, 3500));
+        assert_eq!(pq.in_flight.len(), 4);
+        assert_eq!(pq.in_flight_bytes, 3256);
+        assert_eq!(pq.dropped_msgs, 1);
+
         // Wire drains 1500 bytes -> first message completes, second has 500 bytes remaining.
         pq.reconcile(2500);
-        assert_eq!(pq.in_flight.len(), 2);
-        assert_eq!(pq.in_flight_bytes, 1500);
-        // Now another 1000-byte message fits.
-        assert!(pq.try_admit(1000, 4, 3500));
         assert_eq!(pq.in_flight.len(), 3);
-        assert_eq!(pq.in_flight_bytes, 2500);
+        assert_eq!(pq.in_flight_bytes, 1756);
+        // Now another 1000-byte bulk message fits.
+        assert!(pq.try_admit(1000, false, 4, 3500));
+        assert_eq!(pq.in_flight.len(), 4);
+        assert_eq!(pq.in_flight_bytes, 2756);
 
         // Wire drains past everything -> queue empties cleanly.
         pq.reconcile(10_000);
