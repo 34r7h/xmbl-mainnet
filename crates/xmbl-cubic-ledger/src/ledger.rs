@@ -1310,15 +1310,26 @@ impl<K: Kv> Ledger<K> {
     pub fn adopted_cache_cap(&self) -> usize {
         self.adopted.max_blocks()
     }
-    fn has_block(&self, id: &str) -> bool {
-        self.blocks.contains_key(id)
-            || self.adopted.contains_key(id)
+    fn has_adopted_block(&self, id: &str) -> bool {
+        self.adopted.contains_key(id)
             || self
                 .kv
                 .get(&format!("block:{id}"))
                 .ok()
                 .flatten()
                 .is_some_and(|v| v.contains("\"adopted\":true"))
+    }
+    fn has_block(&self, id: &str) -> bool {
+        self.blocks.contains_key(id) || self.has_adopted_block(id)
+    }
+    fn has_anchor_key(&self, akey: &str) -> bool {
+        self.anchor_keys.contains(akey)
+            || self
+                .kv
+                .get(&format!("akey:{akey}"))
+                .ok()
+                .flatten()
+                .is_some()
     }
     /// O(1) check whether a cube row is already persisted in this ledger.
     pub fn has_cube(&self, id: &str) -> bool {
@@ -1651,6 +1662,7 @@ impl<K: Kv> Ledger<K> {
         }
         let now = self.now_ms();
         let cache_on = self.adopted.max_blocks() > 0;
+        let mut evicted_ak_ops: Vec<KvOp> = Vec::new();
         for (bid, value, akey) in &written {
             self.blocks.remove(bid);
             self.adopted_block_count = self.adopted_block_count.saturating_add(1);
@@ -1664,6 +1676,7 @@ impl<K: Kv> Ledger<K> {
                 for old_ak in evicted_aks {
                     if !self.local_anchor_keys.contains(&old_ak) {
                         self.anchor_keys.remove(&old_ak);
+                        evicted_ak_ops.push(KvOp::Put(format!("akey:{old_ak}"), "1".into()));
                     }
                 }
             } else {
@@ -1672,7 +1685,15 @@ impl<K: Kv> Ledger<K> {
                         self.anchor_keys.remove(&old_ak);
                     }
                 }
+                if let Some(ak) = akey {
+                    if !self.local_anchor_keys.contains(ak) {
+                        evicted_ak_ops.push(KvOp::Put(format!("akey:{ak}"), "1".into()));
+                    }
+                }
             }
+        }
+        if !evicted_ak_ops.is_empty() {
+            let _ = self.kv.batch(evicted_ak_ops);
         }
         if !plan.evict_from_pool.is_empty() {
             let drop: HashSet<&str> = plan.evict_from_pool.iter().map(String::as_str).collect();
@@ -2350,6 +2371,7 @@ impl<K: Kv> Ledger<K> {
         let mut adopted_cache = AdoptedBlockCache::new(self.adopted.max_cubes());
         let mut adopted_count = 0usize;
         let mut local_anchor_keys = Vec::new();
+        let mut evicted_adopted_aks: Vec<String> = Vec::new();
         let _ = self.kv.for_each("block:", "block;", &mut |key, text| {
             rows += 1;
             let Ok(b) = jsjson::parse(text) else {
@@ -2395,10 +2417,12 @@ impl<K: Kv> Ledger<K> {
                     match Block::deserialize(text, now) {
                         Ok(x) => {
                             let k = x.key();
-                            adopted_cache.insert(k, x, akey);
+                            evicted_adopted_aks.extend(adopted_cache.insert(k, x, akey));
                         }
                         Err(_) => err = Some(format!("adopted row {id} does not deserialize")),
                     }
+                } else if let Some(ak) = akey {
+                    evicted_adopted_aks.push(ak);
                 }
             } else if !pooled_ids.contains(id) {
                 err = Some(format!("row {id} is sealed with no stamp"));
@@ -2412,6 +2436,22 @@ impl<K: Kv> Ledger<K> {
         for (_, _, _, ak) in adopted_cache.entries.values() {
             if let Some(ak) = ak {
                 self.anchor_keys.insert(ak.clone());
+            }
+        }
+        if !evicted_adopted_aks.is_empty() {
+            let mut backfill: Vec<KvOp> = Vec::new();
+            for ak in evicted_adopted_aks {
+                if !self.anchor_keys.contains(&ak)
+                    && self.kv.get(&format!("akey:{ak}")).ok().flatten().is_none()
+                {
+                    backfill.push(KvOp::Put(format!("akey:{ak}"), "1".into()));
+                    if backfill.len() >= POOL_BATCH {
+                        let _ = self.kv.batch(std::mem::take(&mut backfill));
+                    }
+                }
+            }
+            if !backfill.is_empty() {
+                let _ = self.kv.batch(backfill);
             }
         }
         for key in &doomed {
@@ -2857,7 +2897,12 @@ impl<K: Kv> Ledger<K> {
         self.anchor_keys.clear();
         self.local_anchor_keys.clear();
         self.slot_faces = [Vec::new(), Vec::new(), Vec::new()];
-        for (lo, hi) in [("block:", "block;"), ("cube:", "cube;"), ("pool:", "pool;")] {
+        for (lo, hi) in [
+            ("block:", "block;"),
+            ("cube:", "cube;"),
+            ("pool:", "pool;"),
+            ("akey:", "akey;"),
+        ] {
             let _ = clear_range(&mut self.kv, lo, hi);
         }
         self.persisted_pool.clear();
@@ -2952,7 +2997,7 @@ impl<K: Kv> Ledger<K> {
                 evicted_skipped += 1;
                 continue;
             }
-            if self.anchor_keys.contains(&k) {
+            if self.has_anchor_key(&k) {
                 held += 1;
                 continue;
             }
@@ -2981,9 +3026,7 @@ impl<K: Kv> Ledger<K> {
         }
         let mut kept = Vec::new();
         for (a, b) in fresh {
-            if self
-                .anchor_keys
-                .contains(&Self::row_key(a).unwrap_or_default())
+            if self.has_anchor_key(&Self::row_key(a).unwrap_or_default())
                 || self.has_block(&b.key())
             {
                 held += 1;
@@ -3048,10 +3091,13 @@ impl<K: Kv> Ledger<K> {
             return json!({ "evicted": false, "rows_deleted": 0 });
         }
         self.evicted.insert(key.to_string());
-        let _ = self.kv.batch(vec![KvOp::Put(
-            format!("evicted:{key}"),
-            jsjson::stringify(&json!({ "reason": reason, "at": at })),
-        )]);
+        let _ = self.kv.batch(vec![
+            KvOp::Put(
+                format!("evicted:{key}"),
+                jsjson::stringify(&json!({ "reason": reason, "at": at })),
+            ),
+            KvOp::Del(format!("akey:{key}")),
+        ]);
         self.anchor_keys.remove(key);
         self.local_anchor_keys.remove(key);
         let mut doomed = Vec::new();
@@ -3157,16 +3203,18 @@ impl<K: Kv> Ledger<K> {
             {
                 continue;
             }
+            let mut inserted_akey: Option<String> = None;
             if tx.get("type").and_then(Value::as_str) == Some("anchor")
                 && truthy_opt(tx.get("event"))
                 && truthy_opt(tx.get("hash"))
             {
                 let akey = format!("{}:{}", js_string(&tx["event"]), js_string(&tx["hash"]));
-                if self.anchor_keys.contains(&akey) {
+                if self.has_anchor_key(&akey) {
                     continue;
                 }
                 self.local_anchor_keys.insert(akey.clone());
-                self.anchor_keys.insert(akey);
+                self.anchor_keys.insert(akey.clone());
+                inserted_akey = Some(akey);
             }
             if let Some(check) = verify {
                 if truthy_opt(tx.get("sig"))
@@ -3202,10 +3250,16 @@ impl<K: Kv> Ledger<K> {
             };
             let id = block.id_text();
             let k = block.key();
+            if self.has_adopted_block(&k) || (id != k && self.has_adopted_block(&id)) {
+                if let Some(ak) = &inserted_akey {
+                    self.anchor_keys.remove(ak);
+                    self.local_anchor_keys.remove(ak);
+                }
+                continue;
+            }
             let already = self.pool.iter().any(|&i| self.arena[i].id_text() == id);
             let row = block.serialize();
             let i = self.push_block(block);
-            self.adopted.remove(&k);
             self.blocks.insert(k, i);
             if already {
                 continue;
@@ -3267,23 +3321,27 @@ impl<K: Kv> Ledger<K> {
                 pooled: self.pool.len(),
             });
         }
+        let mut inserted_akey: Option<String> = None;
         if tx.get("type").and_then(Value::as_str) == Some("anchor")
             && truthy_opt(tx.get("event"))
             && truthy_opt(tx.get("hash"))
         {
             let akey = format!("{}:{}", js_string(&tx["event"]), js_string(&tx["hash"]));
-            if self.anchor_keys.contains(&akey) {
+            if self.has_anchor_key(&akey) {
                 return Ok(Added::Duplicate {
                     pooled: self.pool.len(),
                 });
             }
-            self.anchor_keys.insert(akey);
+            self.local_anchor_keys.insert(akey.clone());
+            self.anchor_keys.insert(akey.clone());
+            inserted_akey = Some(akey);
         }
         let block = match Block::from_transaction_with(tx, None, self.now_ms()) {
             Ok(b) => b,
             Err(e) => {
                 if let Some(k) = &ckey {
                     self.anchor_keys.remove(k);
+                    self.local_anchor_keys.remove(k);
                 }
                 if e.code != Some(RefusalCode::Untyped) {
                     let ekey = if e.code == Some(RefusalCode::XidMismatch) {
@@ -3299,13 +3357,21 @@ impl<K: Kv> Ledger<K> {
             }
         };
         let id = block.id_text();
+        let k = block.key();
+        if self.has_adopted_block(&k) || (id != k && self.has_adopted_block(&id)) {
+            if let Some(ak) = &inserted_akey {
+                self.anchor_keys.remove(ak);
+                self.local_anchor_keys.remove(ak);
+            }
+            return Ok(Added::Duplicate {
+                pooled: self.pool.len(),
+            });
+        }
         let hash = block.hash.clone().unwrap_or(Value::Null);
         if !self.pool.iter().any(|&i| self.arena[i].id_text() == id) {
-            let k = block.key();
             let row = block.serialize();
             let i = self.push_block(block);
             self.pool.push(i);
-            self.adopted.remove(&k);
             self.blocks.insert(k, i);
             let _ = self.kv.batch(vec![KvOp::Put(format!("block:{id}"), row)]);
             self.persist_pool(false);
