@@ -37,7 +37,7 @@ use libp2p::core::transport::ListenerId;
 use libp2p::swarm::behaviour::toggle::Toggle;
 use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
 use libp2p::swarm::{ConnectionId, NetworkBehaviour, SwarmEvent};
-use libp2p::{dcutr, gossipsub, identify, kad, mdns, noise, ping, relay, tcp, yamux};
+use libp2p::{autonat, dcutr, gossipsub, identify, kad, mdns, noise, ping, relay, tcp, yamux};
 pub use libp2p::{
     identity::Keypair, identity::PublicKey, multiaddr::Protocol, Multiaddr, PeerId, Stream,
     StreamProtocol,
@@ -111,6 +111,10 @@ pub struct NodeOptions {
     /// Dial only these of the peers mDNS or the DHT finds; `None` dials every one. A test on a shared LAN names its
     /// own nodes here, so a discovery test never dials a live node.
     pub dial_discovered_only: Option<HashSet<PeerId>>,
+    /// Require global (non-private, non-loopback) IPs in AutoNAT probes. Default `true`; loopback tests set `false`.
+    pub autonat_only_global_ips: bool,
+    /// Delay before AutoNAT starts its first automatic probe.
+    pub autonat_boot_delay: Duration,
 }
 
 /// The mesh's own Kademlia protocol, the JS `XMBL_KAD_PROTOCOL`.
@@ -130,6 +134,8 @@ impl Default for NodeOptions {
             relay_server: false,
             mdns: mdns_enabled(std::env::var("XMBL_MDNS").ok().as_deref()),
             dial_discovered_only: None,
+            autonat_only_global_ips: true,
+            autonat_boot_delay: Duration::from_secs(15),
         }
     }
 }
@@ -145,6 +151,7 @@ struct Behaviour {
     dcutr: dcutr::Behaviour,
     kad: kad::Behaviour<kad::store::MemoryStore>,
     mdns: Toggle<mdns::tokio::Behaviour>,
+    autonat: autonat::Behaviour,
 }
 
 /// Yamux config shared by TCP, WebSocket, and circuit-relay transports. Explicitly caps concurrent substreams per
@@ -334,6 +341,17 @@ pub struct PubsubMessage {
     pub data: Vec<u8>,
 }
 
+/// Result of asking a connected peer to dial back our observed address over libp2p AutoNAT.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NatProbeOutcome {
+    /// `"public"`, `"private"`, or `"unknown"`.
+    pub nat_status: String,
+    pub inbound_reachable: bool,
+    pub observed_addr: Option<String>,
+    pub public_addr: Option<String>,
+    pub detail: Option<String>,
+}
+
 enum Cmd {
     Dial(Multiaddr, oneshot::Sender<Result<PeerId, String>>),
     Connect(PeerId, oneshot::Sender<Result<(), String>>),
@@ -341,6 +359,13 @@ enum Cmd {
     Peers(oneshot::Sender<Vec<PeerId>>),
     KnownAddrs(PeerId, oneshot::Sender<Vec<Multiaddr>>),
     LiveAddrs(PeerId, oneshot::Sender<Vec<Multiaddr>>),
+    ObservedAddrs(oneshot::Sender<Vec<Multiaddr>>),
+    MdnsPeers(oneshot::Sender<Vec<PeerId>>),
+    ProbeNat {
+        server: PeerId,
+        candidate: Option<Multiaddr>,
+        tx: oneshot::Sender<NatProbeOutcome>,
+    },
     Subscribe(String, oneshot::Sender<Result<(), String>>),
     Unsubscribe(String, oneshot::Sender<()>),
     Publish(String, Vec<u8>, oneshot::Sender<Result<(), String>>),
@@ -480,6 +505,53 @@ impl NetNode {
         self.ask(Cmd::Peers).await
     }
 
+    /// Observed external addresses reported by connected peers via libp2p identify.
+    pub async fn observed_addrs(&self) -> Result<Vec<Multiaddr>, String> {
+        self.ask(Cmd::ObservedAddrs).await
+    }
+
+    /// Peers discovered on the LAN via mDNS (excluding this node).
+    pub async fn mdns_peers(&self) -> Result<Vec<PeerId>, String> {
+        self.ask(Cmd::MdnsPeers).await
+    }
+
+    /// Ask a connected AutoNAT server (e.g. a seed node) to dial back our observed address (or `candidate`)
+    /// and wait up to `timeout` for the reachability verdict.
+    pub async fn probe_nat(
+        &self,
+        server: PeerId,
+        candidate: Option<Multiaddr>,
+        timeout: Duration,
+    ) -> Result<NatProbeOutcome, String> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd
+            .send(Cmd::ProbeNat {
+                server,
+                candidate,
+                tx,
+            })
+            .map_err(|_| "network node stopped".to_string())?;
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(outcome)) => Ok(outcome),
+            Ok(Err(_)) => Err("network node stopped".into()),
+            Err(_) => {
+                let observed = self
+                    .observed_addrs()
+                    .await
+                    .ok()
+                    .and_then(|v| v.into_iter().next())
+                    .map(|a| a.to_string());
+                Ok(NatProbeOutcome {
+                    nat_status: "unknown".into(),
+                    inbound_reachable: false,
+                    observed_addr: observed,
+                    public_addr: None,
+                    detail: Some("autonat probe timed out".into()),
+                })
+            }
+        }
+    }
+
     /// Open `protocol` to `target`: a peer id string (connected, or reachable at a learned address) or a multiaddr
     /// ending in `/p2p/<id>` (dialled first). Returns the stream and the peer.
     pub async fn open_stream(
@@ -582,6 +654,8 @@ async fn run(
     let agent = opts.agent.clone();
     let relay_server = opts.relay_server;
     let use_mdns = opts.mdns;
+    let autonat_only_global = opts.autonat_only_global_ips;
+    let autonat_boot_delay = opts.autonat_boot_delay;
     let swarm = swarm.with_behaviour(|k, relay_client| {
         // Floodsub peers (the JS node) take every message on a topic they subscribe to, and every message is signed
         // by its publisher: the JS floodsub drops an unsigned one. Message ids are publisher + seqno, as floodsub's.
@@ -594,6 +668,14 @@ async fn run(
             .map_err(|e| e.to_string())?;
         let pubsub =
             gossipsub::Behaviour::new(gossipsub::MessageAuthenticity::Signed(k.clone()), cfg)?;
+        let an_cfg = autonat::Config {
+            boot_delay: autonat_boot_delay,
+            retry_interval: Duration::from_secs(5),
+            throttle_server_period: Duration::from_secs(2),
+            confidence_max: 1,
+            only_global_ips: autonat_only_global,
+            ..autonat::Config::default()
+        };
         Ok(Behaviour {
             identify: identify::Behaviour::new(
                 identify::Config::new("ipfs/0.1.0".into(), k.public()).with_agent_version(agent),
@@ -626,6 +708,7 @@ async fn run(
             } else {
                 None
             }),
+            autonat: autonat::Behaviour::new(k.public().to_peer_id(), an_cfg),
         })
     });
     let mut swarm = match swarm {
@@ -713,6 +796,12 @@ async fn run(
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     // Peers redialled once from a fresh port after a failed dial (see OutgoingConnectionError).
     let mut retried: HashSet<PeerId> = HashSet::new();
+    // Observed addresses reported by peers via identify.
+    let mut observed_by_peer: HashMap<PeerId, Multiaddr> = HashMap::new();
+    // Peers discovered on the LAN via mDNS (excluding self).
+    let mut mdns_found: BTreeSet<PeerId> = BTreeSet::new();
+    // Pending `probe_nat` callers awaiting the next AutoNAT verdict.
+    let mut nat_waiters: Vec<oneshot::Sender<NatProbeOutcome>> = Vec::new();
     let me = *swarm.local_peer_id();
     let only = opts.dial_discovered_only.clone();
     // Dial a peer discovery found, once: not this node, not a peer already connected or being dialled.
@@ -822,6 +911,69 @@ async fn run(
                     let _ = tx.send(addrs);
                 }
                 Some(Cmd::Peers(tx)) => { let _ = tx.send(swarm.connected_peers().cloned().collect()); }
+                Some(Cmd::ObservedAddrs(tx)) => {
+                    let addrs: Vec<Multiaddr> = observed_by_peer.values().cloned().collect();
+                    let _ = tx.send(addrs);
+                }
+                Some(Cmd::MdnsPeers(tx)) => {
+                    let _ = tx.send(mdns_found.iter().copied().collect());
+                }
+                Some(Cmd::ProbeNat { server, candidate, tx }) => {
+                    if let autonat::NatStatus::Public(addr) = swarm.behaviour().autonat.nat_status() {
+                        let observed = observed_by_peer.values().next().map(|a| a.to_string());
+                        let _ = tx.send(NatProbeOutcome {
+                            nat_status: "public".into(),
+                            inbound_reachable: true,
+                            observed_addr: observed,
+                            public_addr: Some(addr.to_string()),
+                            detail: None,
+                        });
+                        continue;
+                    }
+                    let server_addr = book.get(&server).and_then(|s| s.iter().next().cloned());
+                    swarm.behaviour_mut().autonat.add_server(server, server_addr);
+                    let probe_target = candidate.or_else(|| {
+                        let obs = observed_by_peer
+                            .get(&server)
+                            .or_else(|| observed_by_peer.values().next())?
+                            .clone();
+                        // Combine the observed IP with our actual direct TCP listen port (skipping
+                        // /p2p-circuit listeners whose Tcp(port) belongs to the relay, not us).
+                        let listen_tcp = swarm.listeners().find_map(|a| {
+                            if a.iter().any(|p| p == Protocol::P2pCircuit) {
+                                return None;
+                            }
+                            a.iter().find_map(|p| match p {
+                                Protocol::Tcp(port) if port > 0 => Some(port),
+                                _ => None,
+                            })
+                        });
+                        if let Some(port) = listen_tcp {
+                            let mut rewritten = Multiaddr::empty();
+                            let mut has_ip = false;
+                            for proto in obs.iter() {
+                                match proto {
+                                    Protocol::Ip4(_) | Protocol::Ip6(_) => {
+                                        has_ip = true;
+                                        rewritten.push(proto);
+                                    }
+                                    Protocol::Tcp(_) => {
+                                        rewritten.push(Protocol::Tcp(port));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if has_ip {
+                                return Some(rewritten);
+                            }
+                        }
+                        Some(obs)
+                    });
+                    if let Some(addr) = probe_target {
+                        swarm.behaviour_mut().autonat.probe_address(addr);
+                    }
+                    nat_waiters.push(tx);
+                }
                 Some(Cmd::Subscribe(topic, tx)) => {
                     let r = swarm.behaviour_mut().pubsub.subscribe(&gossipsub::IdentTopic::new(topic.clone()));
                     let _ = tx.send(r.map(|_| ()).map_err(|e| format!("subscribe {topic}: {e}")));
@@ -888,6 +1040,7 @@ async fn run(
                     });
                 }
                 SwarmEvent::Behaviour(BehaviourEvent::Identify(identify::Event::Received { peer_id, info, .. })) => {
+                    observed_by_peer.insert(peer_id, info.observed_addr.clone());
                     let hop = info.protocols.iter().any(|p| p.as_ref() == relay::HOP_PROTOCOL_NAME.as_ref());
                     if info.protocols.iter().any(|p| p.as_ref() == XMBL_KAD_PROTOCOL) {
                         // Every address the peer states, circuit and private ones included (the JS passthroughMapper).
@@ -961,8 +1114,68 @@ async fn run(
                 }
                 SwarmEvent::Behaviour(BehaviourEvent::Mdns(mdns::Event::Discovered(list))) => {
                     let mut by: HashMap<PeerId, Vec<Multiaddr>> = HashMap::new();
-                    for (p, a) in list { by.entry(p).or_default().push(a); }
+                    for (p, a) in list {
+                        if p != me {
+                            mdns_found.insert(p);
+                        }
+                        by.entry(p).or_default().push(a);
+                    }
                     for (p, addrs) in by { discovered(&mut swarm, &mut book, p, addrs); }
+                }
+                SwarmEvent::Behaviour(BehaviourEvent::Autonat(an_ev)) => {
+                    let observed = observed_by_peer.values().next().map(|a| a.to_string());
+                    let outcome = match an_ev {
+                        autonat::Event::OutboundProbe(autonat::OutboundProbeEvent::Response { address, .. }) => {
+                            Some(NatProbeOutcome {
+                                nat_status: "public".into(),
+                                inbound_reachable: true,
+                                observed_addr: observed,
+                                public_addr: Some(address.to_string()),
+                                detail: None,
+                            })
+                        }
+                        autonat::Event::StatusChanged { new: autonat::NatStatus::Public(address), .. } => {
+                            Some(NatProbeOutcome {
+                                nat_status: "public".into(),
+                                inbound_reachable: true,
+                                observed_addr: observed,
+                                public_addr: Some(address.to_string()),
+                                detail: None,
+                            })
+                        }
+                        autonat::Event::StatusChanged { new: autonat::NatStatus::Private, .. } => {
+                            Some(NatProbeOutcome {
+                                nat_status: "private".into(),
+                                inbound_reachable: false,
+                                observed_addr: observed,
+                                public_addr: None,
+                                detail: Some("autonat reported private NAT".into()),
+                            })
+                        }
+                        autonat::Event::OutboundProbe(autonat::OutboundProbeEvent::Error {
+                            peer: Some(_),
+                            error,
+                            ..
+                        }) => {
+                            let is_dial_err = matches!(
+                                error,
+                                autonat::OutboundProbeError::Response(autonat::ResponseError::DialError)
+                            );
+                            Some(NatProbeOutcome {
+                                nat_status: if is_dial_err { "private" } else { "unknown" }.into(),
+                                inbound_reachable: false,
+                                observed_addr: observed,
+                                public_addr: None,
+                                detail: Some(format!("{error:?}")),
+                            })
+                        }
+                        _ => None,
+                    };
+                    if let Some(o) = outcome {
+                        for tx in nat_waiters.drain(..) {
+                            let _ = tx.send(o.clone());
+                        }
+                    }
                 }
                 SwarmEvent::ListenerClosed { listener_id, .. } | SwarmEvent::ListenerError { listener_id, .. }
                     if reserved.map(|(_, l)| l) == Some(listener_id) =>
