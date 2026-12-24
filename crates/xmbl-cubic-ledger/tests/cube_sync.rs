@@ -305,3 +305,132 @@ fn adopted_cubes_are_disk_backed_with_bounded_cache() {
     }
     assert_eq!(disk_only.local_cubes().len(), 3);
 }
+
+#[test]
+fn evicted_adopted_anchor_dedupes_across_eviction_and_restart() {
+    let cap_cubes = 2;
+    let total_cubes = 6;
+    let now = 1_700_000_000_000.0;
+    let mut l = Ledger::open_with_cache(MemKv::default(), Box::new(move || now), cap_cubes);
+
+    let mut cube0_anchor_tx: Option<Value> = None;
+    let mut cube0_block_id: Option<String> = None;
+    for i in 0..total_cubes {
+        let (_id, payload) = synth_cube(i, 64);
+        if i == 0 {
+            let b0 = &payload["faces"][0]["blocks"][0];
+            let hash = b0["hash"].as_str().unwrap();
+            cube0_block_id = Some(hash.chars().take(16).collect());
+            cube0_anchor_tx = Some(b0["tx"].clone());
+        }
+        assert_eq!(adopt(&mut l, &payload), Some(27));
+    }
+
+    let anchor_x = cube0_anchor_tx.unwrap();
+    let block_id = cube0_block_id.unwrap();
+    assert_eq!(l.adopted_cache_len(), cap_cubes * 27);
+    assert!(l.pool_ids().is_empty());
+
+    // Confirm cube #0's block was evicted from the in-memory cache.
+    let in_mem_ids = l.snapshot()["block_ids"].as_array().unwrap().clone();
+    assert!(
+        !in_mem_ids
+            .iter()
+            .any(|v| v.as_str() == Some(block_id.as_str())),
+        "block {block_id} should have been evicted from RAM cache"
+    );
+
+    let assert_row_still_adopted = |kv: &MemKv, context: &str| {
+        let raw = kv
+            .get(&format!("block:{block_id}"))
+            .unwrap()
+            .expect("adopted block row must still exist");
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            parsed["adopted"],
+            json!(true),
+            "{context}: adopted:true row was overwritten: {raw}"
+        );
+    };
+    assert_row_still_adopted(&l.kv, "initial eviction");
+
+    // Re-submitting the evicted anchor X via add_transaction must return Duplicate, leave adopted:true intact, and not grow the pool.
+    let mut quiet = |_: &mut Value| {};
+    let res = l
+        .add_transaction(&anchor_x, "2026-01-01T00:00:00.000Z", &mut quiet)
+        .unwrap();
+    assert_eq!(res, Added::Duplicate { pooled: 0 });
+    assert!(l.pool_ids().is_empty());
+    assert_row_still_adopted(&l.kv, "after add_transaction(X)");
+
+    // Re-submitting the same anchor (event:hash) with a fresh ts/xid must also dedupe via disk-backed akey: without pooling.
+    let mut anchor_x_resub = anchor_x.clone();
+    anchor_x_resub["ts"] = json!(1_700_999_999_999u64);
+    let res2 = l
+        .add_transaction(&anchor_x_resub, "2026-01-01T00:00:01.000Z", &mut quiet)
+        .unwrap();
+    assert_eq!(res2, Added::Duplicate { pooled: 0 });
+    assert!(l.pool_ids().is_empty());
+
+    // add_sealed_batch must also skip X without pooling or overwriting adopted:true.
+    let sb = l
+        .add_sealed_batch(
+            std::slice::from_ref(&anchor_x),
+            None,
+            None,
+            "2026-01-01T00:00:02.000Z",
+            &mut quiet,
+        )
+        .unwrap();
+    assert_eq!(sb.sealed_faces, 0);
+    assert_eq!(sb.pooled, 0);
+    assert!(l.pool_ids().is_empty());
+    assert_row_still_adopted(&l.kv, "after add_sealed_batch(X)");
+
+    // Repeat after restart (reopen with same small cache cap).
+    let mut reopened = Ledger::open_with_cache(l.kv, Box::new(move || now), cap_cubes);
+    assert_eq!(reopened.adopted_cache_len(), cap_cubes * 27);
+    assert!(reopened.pool_ids().is_empty());
+    let res_r = reopened
+        .add_transaction(&anchor_x, "2026-01-01T00:00:03.000Z", &mut quiet)
+        .unwrap();
+    assert_eq!(res_r, Added::Duplicate { pooled: 0 });
+    assert!(reopened.pool_ids().is_empty());
+    assert_row_still_adopted(&reopened.kv, "after restart add_transaction(X)");
+
+    let res_r2 = reopened
+        .add_transaction(&anchor_x_resub, "2026-01-01T00:00:04.000Z", &mut quiet)
+        .unwrap();
+    assert_eq!(res_r2, Added::Duplicate { pooled: 0 });
+    assert!(reopened.pool_ids().is_empty());
+
+    let sb_r = reopened
+        .add_sealed_batch(
+            std::slice::from_ref(&anchor_x),
+            None,
+            None,
+            "2026-01-01T00:00:05.000Z",
+            &mut quiet,
+        )
+        .unwrap();
+    assert_eq!(sb_r.sealed_faces, 0);
+    assert_eq!(sb_r.pooled, 0);
+    assert!(reopened.pool_ids().is_empty());
+    assert_row_still_adopted(&reopened.kv, "after restart add_sealed_batch(X)");
+
+    // Simulate restarting an existing DB that predated akey: rows: rehydrate must backfill akey: for evicted adopted blocks.
+    let mut legacy_kv = reopened.kv;
+    legacy_kv.0.retain(|k, _| !k.starts_with("akey:"));
+    let mut migrated = Ledger::open_with_cache(legacy_kv, Box::new(move || now), cap_cubes);
+    let res_m = migrated
+        .add_transaction(&anchor_x, "2026-01-01T00:00:06.000Z", &mut quiet)
+        .unwrap();
+    assert_eq!(res_m, Added::Duplicate { pooled: 0 });
+    assert!(migrated.pool_ids().is_empty());
+    assert_row_still_adopted(&migrated.kv, "after legacy DB backfill restart");
+    let res_m2 = migrated
+        .add_transaction(&anchor_x_resub, "2026-01-01T00:00:07.000Z", &mut quiet)
+        .unwrap();
+    assert_eq!(res_m2, Added::Duplicate { pooled: 0 });
+    assert!(migrated.pool_ids().is_empty());
+}

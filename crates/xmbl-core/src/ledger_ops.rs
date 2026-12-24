@@ -75,12 +75,23 @@ pub fn running_versions() -> Value {
 }
 
 /// The running binary's sha256, the build proof `chain` signs (`RUNNING_BUILD.digest`).
+/// Streams the binary in 64 KiB chunks rather than reading the whole executable into RAM.
 pub fn build_digest() -> Option<String> {
     static DIGEST: OnceLock<Option<String>> = OnceLock::new();
     DIGEST
         .get_or_init(|| {
-            let bytes = std::fs::read(std::env::current_exe().ok()?).ok()?;
-            Some(hex(&Sha256::digest(&bytes)))
+            use std::io::Read;
+            let mut f = std::fs::File::open(std::env::current_exe().ok()?).ok()?;
+            let mut hasher = Sha256::new();
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = f.read(&mut buf).ok()?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            Some(hex(&hasher.finalize()))
         })
         .clone()
 }
@@ -243,6 +254,8 @@ pub struct Stores {
     head_height: u64,
     last_root: String,
     signer: Signer,
+    /// Adopted cubes since the last glibc `malloc_trim(0)` on Linux.
+    adopted_since_trim: u64,
 }
 
 impl Stores {
@@ -250,9 +263,11 @@ impl Stores {
         let dflt = Options::default();
         let opts = Options {
             compressor: 1,
-            // rusty-leveldb sizes its block cache by entry count (`block_cache_capacity_bytes / block_size`),
-            // not actual bytes. Block rows are ~10-40 KiB each, so default 1024 entries can retain ~32+ MiB;
-            // capping to 64 entries keeps the SSTable block cache to a few MiB while still accelerating lookups.
+            // Cap SSTable table cache (default 1024 open tables holds hundreds of index+filter blocks),
+            // write buffer (default 4 MiB -> 8 MiB across active+imm memtables), and block cache (default 1024
+            // entries * ~10-40 KiB block rows = ~32+ MiB) so LevelDB stays within a few MiB at thousands of cubes.
+            max_open_files: 64,
+            write_buffer_size: 1024 * 1024,
             block_cache_capacity_bytes: 64 * dflt.block_size,
             ..dflt
         };
@@ -302,6 +317,7 @@ impl Stores {
                 head_height: init_height,
                 last_root: initial_root,
                 signer,
+                adopted_since_trim: 0,
             },
             boot,
         ))
@@ -707,6 +723,16 @@ impl LedgerOps {
         self.run(|s| s.ledger.local_cubes())
     }
 
+    /// Cached `(count, set_digest)` over persisted cubes — O(1) when unchanged since last cube write.
+    pub fn cube_digest(&self) -> Result<(usize, String), String> {
+        self.run(|s| s.ledger.cube_digest())
+    }
+
+    /// O(1) check whether a cube is already persisted locally.
+    pub fn has_cube(&self, id: String) -> Result<bool, String> {
+        self.run(move |s| s.ledger.has_cube(&id))
+    }
+
     /// Cube sync's `buildPayload`: the cube's 27 members as `{faces:[{blocks:[{hash, tx}]}]}`, or `None` when
     /// this node cannot name all of them.
     pub fn cube_payload(&self, cube_id: String) -> Result<Option<Value>, String> {
@@ -723,15 +749,12 @@ impl LedgerOps {
     ) -> Result<Option<(usize, usize)>, String> {
         use xmbl_cubic_ledger::cube_sync::{plan_adoption, AdoptCtx};
         self.run(move |s| {
-            let have: HashSet<String> = s
-                .ledger
-                .local_cubes()
-                .into_iter()
-                .map(|(id, _)| id)
-                .collect();
+            if s.ledger.has_cube(&verified.id) {
+                return Ok(None);
+            }
             let ctx = AdoptCtx {
-                next_seq: Some(json!(have.len())),
-                have_cube_ids: have,
+                next_seq: Some(json!(s.ledger.cube_count())),
+                have_cube_ids: HashSet::new(),
                 pool_hashes: s.ledger.pool_hashes(),
                 known_block_hashes: HashSet::new(),
             };
@@ -740,6 +763,18 @@ impl LedgerOps {
             };
             s.ledger.adopt_cube(&plan)?;
             s.counts = None;
+            s.adopted_since_trim += 1;
+            if s.adopted_since_trim >= 64 {
+                s.adopted_since_trim = 0;
+                #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                unsafe {
+                    // Return freed transient serde/LevelDB pages from multi-arena glibc malloc back to the OS.
+                    extern "C" {
+                        fn malloc_trim(pad: libc::size_t) -> libc::c_int;
+                    }
+                    malloc_trim(0);
+                }
+            }
             Ok(Some((plan.blocks.len(), plan.evict_from_pool.len())))
         })?
     }

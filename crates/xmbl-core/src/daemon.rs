@@ -922,7 +922,7 @@ impl Daemon {
         let Some(jobs) = self.compute.clone() else {
             return Ok(());
         };
-        let mut rx = self.node.messages();
+        let mut rx = self.node.messages_for(&[compute_ops::REQUEST_TOPIC]);
         futures::executor::block_on(self.node.subscribe(compute_ops::REQUEST_TOPIC))?;
         let net = self.node.clone();
         std::thread::Builder::new()
@@ -1006,7 +1006,7 @@ impl Daemon {
             write(json!({ "ok": false, "error": "subscribe requires a topic" }));
             return;
         };
-        let mut rx = self.node.messages();
+        let mut rx = self.node.messages_for(&[&topic]);
         if let Err(e) = futures::executor::block_on(self.node.subscribe(&topic)) {
             write(json!({ "ok": false, "error": e }));
             return;
@@ -1240,7 +1240,7 @@ impl Daemon {
 
     /// Subscribe to consensus gossip, record every presence heard, and announce this node's own.
     fn gossip(&self) -> Result<(), String> {
-        let mut rx = self.node.messages();
+        let mut rx = self.node.messages_for(&[TOPIC]);
         futures::executor::block_on(self.node.subscribe(TOPIC))?;
         let reg = self.registry.clone();
         let conflict = self.address_conflict.clone();
