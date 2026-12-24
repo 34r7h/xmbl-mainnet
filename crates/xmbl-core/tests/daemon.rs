@@ -6118,3 +6118,614 @@ fn daemon_throttled_relay_and_debug_mem_rss_stays_flat() {
     let _ = seeder_thread.join();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Times a full catch-up of 600 cubes between two real `xmbl-node` daemons running with production
+/// defaults (`XCS_SYNC_DIGEST_MS` unset = 30s, `XCS_SYNC_MAX_INFLIGHT` unset = 4).
+///
+/// Before direct `/xmbl/cube-sync/1.0.0` streaming, adaptive windowing, and immediate page chaining,
+/// default 4 cubes / 30s digest took ~75 minutes for 600 cubes (~8-9 hours for 3,462 cubes).
+/// Asserts that `node_b` catches up all 600 cubes well within budget (extrapolating to < 30 min for
+/// 3,462 cubes), stays under 150 MiB RSS, and reports peak catch-up RSS via `debug.mem`.
+#[test]
+fn daemon_fast_catchup_500_plus_cubes_between_two_nodes() {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use xmbl_cubic_ledger::cube_sync::{set_digest, TOPIC_CUBE, TOPIC_DIGEST, TOPIC_LIST};
+
+    const TOTAL_CUBES: usize = 600;
+    const PAD_BYTES: usize = 200;
+    const RSS_CEILING_KIB: u64 = 150 * 1024;
+    // 600 cubes must finish well under 90s even on a busy 2-vCPU CI runner (extrapolates to < 9 min for 3,462).
+    const CATCHUP_BUDGET_SECS: u64 = 90;
+
+    let root = scratch("fastcatchup");
+    let cubes = synth_sync_cubes(TOTAL_CUBES, PAD_BYTES);
+    let cube_map: Arc<HashMap<String, Value>> = Arc::new(
+        cubes
+            .iter()
+            .map(|(id, _, payload)| (id.clone(), payload["faces"].clone()))
+            .collect(),
+    );
+    let mut all_meta: Vec<(String, String)> = cubes
+        .iter()
+        .map(|(id, mr, _)| (id.clone(), mr.clone()))
+        .collect();
+    all_meta.sort_by(|a, b| a.0.cmp(&b.0));
+    drop(cubes);
+
+    // 1. Seed `node_a` with 600 cubes via a temporary fast mock peer, then shut down the mock peer.
+    let seeder = NetNode::start(
+        Keypair::generate_ed25519(),
+        NodeOptions {
+            listen: vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
+            mdns: false,
+            ..NodeOptions::default()
+        },
+    )
+    .unwrap();
+    let seeder_id = seeder.peer_id().to_string();
+    let seeder_addr = block_on(seeder.addrs()).unwrap()[0].to_string();
+    for topic in [TOPIC_DIGEST, TOPIC_LIST, TOPIC_CUBE] {
+        block_on(seeder.subscribe(topic)).unwrap();
+    }
+    let mut srx = seeder.messages_for(&[TOPIC_DIGEST, TOPIC_LIST, TOPIC_CUBE]);
+    let stop_seeder = Arc::new(AtomicBool::new(false));
+    let s_stop = stop_seeder.clone();
+    let s_node = seeder.clone();
+    let s_id = seeder_id.clone();
+    let s_meta = all_meta.clone();
+    let s_map = cube_map.clone();
+    let seeder_thread = std::thread::spawn(move || {
+        use tokio::sync::broadcast::error::TryRecvError;
+        let dig = set_digest(&s_meta);
+        while !s_stop.load(Ordering::Relaxed) {
+            match srx.try_recv() {
+                Ok(m) => {
+                    let Ok(msg) = serde_json::from_slice::<Value>(&m.data) else {
+                        continue;
+                    };
+                    if msg.get("nodeId").and_then(Value::as_str) == Some(s_id.as_str()) {
+                        continue;
+                    }
+                    match m.topic.as_str() {
+                        TOPIC_DIGEST => {
+                            if msg.get("digest").and_then(Value::as_str) != Some(dig.as_str()) {
+                                let body = json!({
+                                    "nodeId": s_id,
+                                    "count": s_meta.len(),
+                                    "digest": dig,
+                                });
+                                let _ = block_on(s_node.publish(
+                                    TOPIC_DIGEST,
+                                    xmbl_identity::jsjson::stringify(&body).into_bytes(),
+                                ));
+                            }
+                        }
+                        TOPIC_LIST if msg.get("req").and_then(Value::as_str).is_some() => {
+                            let after = msg.get("cursor").and_then(Value::as_str).unwrap_or("");
+                            let matching: Vec<&(String, String)> = s_meta
+                                .iter()
+                                .filter(|(id, _)| after.is_empty() || id.as_str() > after)
+                                .collect();
+                            let has_more = matching.len() > 256;
+                            let slice = &matching[..matching.len().min(256)];
+                            let rows: Vec<Value> = slice
+                                .iter()
+                                .map(|(id, mr)| json!({ "id": id, "merkleRoot": mr }))
+                                .collect();
+                            let mut body = json!({
+                                "nodeId": s_id,
+                                "cubes": rows,
+                                "total": s_meta.len(),
+                            });
+                            if has_more {
+                                if let Some((last, _)) = slice.last() {
+                                    body["nextCursor"] = json!(last);
+                                }
+                            }
+                            let _ = block_on(s_node.publish(
+                                TOPIC_LIST,
+                                xmbl_identity::jsjson::stringify(&body).into_bytes(),
+                            ));
+                        }
+                        TOPIC_CUBE => {
+                            if let Some(req_id) = msg.get("id").and_then(Value::as_str) {
+                                if msg.get("req").and_then(Value::as_str).is_some() {
+                                    if let Some(faces) = s_map.get(req_id) {
+                                        let body = json!({
+                                            "nodeId": s_id,
+                                            "id": req_id,
+                                            "faces": faces,
+                                        });
+                                        let _ = block_on(s_node.publish(
+                                            TOPIC_CUBE,
+                                            xmbl_identity::jsjson::stringify(&body).into_bytes(),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Err(TryRecvError::Lagged(_)) => continue,
+                Err(TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(5)),
+                Err(TryRecvError::Closed) => break,
+            }
+        }
+    });
+
+    let master_path = root.join(".xmbl/keys/xmbl-master.key");
+    let _master = xmbl_identity::keystore::ensure_master_key(Some(&master_path)).unwrap();
+    let roles = json!({
+        "storage": true,
+        "compute": false,
+        "validate": false,
+        "lead": false,
+        "contracts": false,
+        "relay": false
+    });
+
+    // Boot node_a (seeded peer) and sync all 600 cubes into it.
+    let id_a = root.join("keys/nodea/xmbl.json");
+    xmbl_identity::keystore::ensure_identity_at_path(
+        &id_a,
+        Some(&master_path),
+        "2026-01-01T00:00:00.000Z",
+    )
+    .unwrap();
+    let mut cfg_a: Value = serde_json::from_str(
+        &std::fs::read_to_string(write_config(&root, "a", roles.clone())).unwrap(),
+    )
+    .unwrap();
+    cfg_a["identity_path"] = json!(id_a.display().to_string());
+    cfg_a["bootstrap_peers"] = json!([seeder_addr]);
+    let cfg_a_path = root.join("a.json");
+    let sock_a = root.join("a/node.sock");
+    let lock_a = root.join("a.lock");
+    std::fs::write(&cfg_a_path, cfg_a.to_string()).unwrap();
+
+    let mut cmd_a = node_cmd(&cfg_a_path, &lock_a, "start");
+    cmd_a
+        .env("HOME", &root)
+        .env("XMBL_MDNS", "0")
+        .env("XCS_SYNC", "1")
+        .env("XCS_SYNC_DIGEST_MS", "500")
+        .env_remove("XCS_SYNC_MAX_INFLIGHT")
+        .env_remove("XCS_SYNC_CACHE_CUBES");
+    let node_a = start_cmd(cmd_a, &sock_a);
+
+    // Wait for node_a to finish seeding (also exercises accelerated gossip fallback!).
+    let seed_start = Instant::now();
+    let until = Instant::now() + Duration::from_secs(120);
+    loop {
+        let r = ok(&sock_a, json!({ "op": "list_cube_keys" }));
+        if r["count"].as_u64() == Some(TOTAL_CUBES as u64) {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "timed out seeding node_a via accelerated gossip: {r}"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let seed_elapsed = seed_start.elapsed();
+    let digest_a = ok(&sock_a, json!({ "op": "list_cube_keys" }))["set_digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let addr_a = ok(&sock_a, json!({ "op": "addrs" }))["addrs"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Shut down the mock seeder so node_b syncs strictly from node_a.
+    stop_seeder.store(true, Ordering::Relaxed);
+    seeder.shutdown();
+    let _ = seeder_thread.join();
+
+    // 2. Boot empty `node_b` with PRODUCTION DEFAULTS (XCS_SYNC_DIGEST_MS unset = 30s, XCS_SYNC_MAX_INFLIGHT unset = 4).
+    let id_b = root.join("keys/nodeb/xmbl.json");
+    xmbl_identity::keystore::ensure_identity_at_path(
+        &id_b,
+        Some(&master_path),
+        "2026-01-01T00:00:00.000Z",
+    )
+    .unwrap();
+    let mut cfg_b: Value =
+        serde_json::from_str(&std::fs::read_to_string(write_config(&root, "b", roles)).unwrap())
+            .unwrap();
+    cfg_b["identity_path"] = json!(id_b.display().to_string());
+    cfg_b["bootstrap_peers"] = json!([addr_a]);
+    let cfg_b_path = root.join("b.json");
+    let sock_b = root.join("b/node.sock");
+    let lock_b = root.join("b.lock");
+    std::fs::write(&cfg_b_path, cfg_b.to_string()).unwrap();
+
+    let mut cmd_b = node_cmd(&cfg_b_path, &lock_b, "start");
+    cmd_b
+        .env("HOME", &root)
+        .env("XMBL_MDNS", "0")
+        .env("XCS_SYNC", "1")
+        .env_remove("XCS_SYNC_DIGEST_MS")
+        .env_remove("XCS_SYNC_MAX_INFLIGHT")
+        .env_remove("XCS_SYNC_MAX_INFLIGHT_MAX")
+        .env_remove("XCS_SYNC_CACHE_CUBES");
+
+    let catchup_start = Instant::now();
+    let node_b = start_cmd(cmd_b, &sock_b);
+
+    let deadline = catchup_start + Duration::from_secs(CATCHUP_BUDGET_SECS);
+    let mut peak_observed_kib = 0u64;
+    loop {
+        let r = ok(&sock_b, json!({ "op": "list_cube_keys" }));
+        peak_observed_kib = peak_observed_kib.max(process_footprint_kib(node_b.pid));
+        if r["count"].as_u64() == Some(TOTAL_CUBES as u64) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "node_b did not catch up {TOTAL_CUBES} cubes within {CATCHUP_BUDGET_SECS}s (got {}): {}",
+            r["count"],
+            ok(&sock_b, json!({ "op": "debug.mem" }))
+        );
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    let catchup_elapsed = catchup_start.elapsed();
+    let digest_b = ok(&sock_b, json!({ "op": "list_cube_keys" }))["set_digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(digest_a, digest_b, "node_b cube set must match node_a");
+
+    let dbg_b = ok(&sock_b, json!({ "op": "debug.mem" }));
+    let dbg_a = ok(&sock_a, json!({ "op": "debug.mem" }));
+    let rss_b_kib = process_footprint_kib(node_b.pid);
+    let rss_a_kib = process_footprint_kib(node_a.pid);
+    let reported_peak_b = dbg_b["process"]["peak_rss_kib"].as_u64().unwrap_or(0);
+    let catchup_peak_b = dbg_b["cube_sync"]["catchup_peak_rss_kib"]
+        .as_u64()
+        .unwrap_or(0);
+    let stream_fetched = dbg_b["cube_sync"]["stats"]["streamCubesFetched"]
+        .as_u64()
+        .unwrap_or(0);
+    let cubes_per_sec = TOTAL_CUBES as f64 / catchup_elapsed.as_secs_f64().max(0.001);
+    let est_3462_secs = 3462.0 / cubes_per_sec;
+
+    eprintln!(
+        "fast-catchup ({TOTAL_CUBES} cubes, default 30s digest / 4 base in-flight): \
+         gossip_seed={:.2}s, stream_catchup={:.2}s ({:.1} cubes/s, est_3462={:.1}s), \
+         stream_cubes_fetched={stream_fetched}, adaptive_in_flight={}, \
+         node_b_rss={:.1}MiB (peak_obs={:.1}MiB, debug.mem_peak={:.1}MiB, catchup_peak={:.1}MiB), \
+         node_a_rss={:.1}MiB",
+        seed_elapsed.as_secs_f64(),
+        catchup_elapsed.as_secs_f64(),
+        cubes_per_sec,
+        est_3462_secs,
+        dbg_b["cube_sync"]["adaptive_in_flight"],
+        rss_b_kib as f64 / 1024.0,
+        peak_observed_kib as f64 / 1024.0,
+        reported_peak_b as f64 / 1024.0,
+        catchup_peak_b as f64 / 1024.0,
+        rss_a_kib as f64 / 1024.0,
+    );
+
+    assert!(
+        stream_fetched >= TOTAL_CUBES as u64,
+        "expected node_b to fetch cubes over /xmbl/cube-sync/1.0.0 stream: {dbg_b}"
+    );
+    assert!(
+        dbg_b["cube_sync"]["adaptive_in_flight"]
+            .as_u64()
+            .unwrap_or(0)
+            > 4,
+        "expected adaptive_in_flight to ramp above default 4 during catch-up: {dbg_b}"
+    );
+    assert!(
+        reported_peak_b > 0 && catchup_peak_b > 0,
+        "debug.mem must report positive process.peak_rss_kib and cube_sync.catchup_peak_rss_kib: {dbg_b}"
+    );
+    assert!(
+        rss_b_kib <= RSS_CEILING_KIB && peak_observed_kib <= RSS_CEILING_KIB,
+        "node_b RSS ({:.1} MiB) or peak ({:.1} MiB) exceeded 150 MiB ceiling: {dbg_b}",
+        rss_b_kib as f64 / 1024.0,
+        peak_observed_kib as f64 / 1024.0,
+    );
+    assert!(
+        catchup_peak_b <= RSS_CEILING_KIB,
+        "node_b catchup_peak_rss_kib ({:.1} MiB) exceeded 150 MiB ceiling: {dbg_b}",
+        catchup_peak_b as f64 / 1024.0,
+    );
+    assert!(
+        rss_a_kib <= RSS_CEILING_KIB,
+        "node_a (server) RSS ({:.1} MiB) exceeded 150 MiB ceiling: {dbg_a}",
+        rss_a_kib as f64 / 1024.0,
+    );
+    assert!(
+        est_3462_secs < 1800.0,
+        "extrapolated 3,462-cube catch-up ({est_3462_secs:.1}s) exceeded 30-minute target"
+    );
+
+    assert_eq!(run(&cfg_b_path, &lock_b, "stop").status.code(), Some(0));
+    assert_eq!(node_b.exit_code(Duration::from_secs(15)), Some(0));
+    assert_eq!(run(&cfg_a_path, &lock_a, "stop").status.code(), Some(0));
+    assert_eq!(node_a.exit_code(Duration::from_secs(15)), Some(0));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Verifies that peers opening `/xmbl/cube-sync/1.0.0` streams, sending large `cubes` requests
+/// (> 256 KiB yamux window), and never reading a single byte cannot exhaust the server's 8 stream
+/// permits or block a second honest peer's catch-up.
+#[test]
+fn daemon_stalled_stream_readers_cannot_block_honest_catchup() {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use xmbl_core::cube_sync_ops::CUBE_SYNC_PROTOCOL;
+    use xmbl_cubic_ledger::cube_sync::{set_digest, TOPIC_CUBE, TOPIC_DIGEST, TOPIC_LIST};
+    use xmbl_storage_compute::frames::write_frame;
+
+    const TOTAL_CUBES: usize = 64;
+    // Large enough padding so a 16-cube batch (~550 KiB) exceeds yamux's 256 KiB receive window
+    // and guarantees `write_frame` blocks when the remote peer never reads.
+    const PAD_BYTES: usize = 900;
+
+    let root = scratch("stallreaders");
+    let cubes = synth_sync_cubes(TOTAL_CUBES, PAD_BYTES);
+    let cube_map: Arc<HashMap<String, Value>> = Arc::new(
+        cubes
+            .iter()
+            .map(|(id, _, payload)| (id.clone(), payload["faces"].clone()))
+            .collect(),
+    );
+    let mut all_meta: Vec<(String, String)> = cubes
+        .iter()
+        .map(|(id, mr, _)| (id.clone(), mr.clone()))
+        .collect();
+    all_meta.sort_by(|a, b| a.0.cmp(&b.0));
+    drop(cubes);
+
+    // 1. Seed `node_a` with 64 cubes, then stop the temporary mock seeder.
+    let seeder = NetNode::start(
+        Keypair::generate_ed25519(),
+        NodeOptions {
+            listen: vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
+            mdns: false,
+            ..NodeOptions::default()
+        },
+    )
+    .unwrap();
+    let seeder_id = seeder.peer_id().to_string();
+    let seeder_addr = block_on(seeder.addrs()).unwrap()[0].to_string();
+    for topic in [TOPIC_DIGEST, TOPIC_LIST, TOPIC_CUBE] {
+        block_on(seeder.subscribe(topic)).unwrap();
+    }
+    let mut srx = seeder.messages_for(&[TOPIC_DIGEST, TOPIC_LIST, TOPIC_CUBE]);
+    let stop_seeder = Arc::new(AtomicBool::new(false));
+    let s_stop = stop_seeder.clone();
+    let s_node = seeder.clone();
+    let s_id = seeder_id.clone();
+    let s_meta = all_meta.clone();
+    let s_map = cube_map.clone();
+    let seeder_thread = std::thread::spawn(move || {
+        use tokio::sync::broadcast::error::TryRecvError;
+        let dig = set_digest(&s_meta);
+        while !s_stop.load(Ordering::Relaxed) {
+            match srx.try_recv() {
+                Ok(m) => {
+                    let Ok(msg) = serde_json::from_slice::<Value>(&m.data) else {
+                        continue;
+                    };
+                    if msg.get("nodeId").and_then(Value::as_str) == Some(s_id.as_str()) {
+                        continue;
+                    }
+                    match m.topic.as_str() {
+                        TOPIC_DIGEST => {
+                            if msg.get("digest").and_then(Value::as_str) != Some(dig.as_str()) {
+                                let body = json!({
+                                    "nodeId": s_id,
+                                    "count": s_meta.len(),
+                                    "digest": dig,
+                                });
+                                let _ = block_on(s_node.publish(
+                                    TOPIC_DIGEST,
+                                    xmbl_identity::jsjson::stringify(&body).into_bytes(),
+                                ));
+                            }
+                        }
+                        TOPIC_LIST if msg.get("req").and_then(Value::as_str).is_some() => {
+                            let rows: Vec<Value> = s_meta
+                                .iter()
+                                .map(|(id, mr)| json!({ "id": id, "merkleRoot": mr }))
+                                .collect();
+                            let body =
+                                json!({ "nodeId": s_id, "cubes": rows, "total": s_meta.len() });
+                            let _ = block_on(s_node.publish(
+                                TOPIC_LIST,
+                                xmbl_identity::jsjson::stringify(&body).into_bytes(),
+                            ));
+                        }
+                        TOPIC_CUBE => {
+                            if let Some(req_id) = msg.get("id").and_then(Value::as_str) {
+                                if msg.get("req").and_then(Value::as_str).is_some() {
+                                    if let Some(faces) = s_map.get(req_id) {
+                                        let body = json!({
+                                            "nodeId": s_id,
+                                            "id": req_id,
+                                            "faces": faces,
+                                        });
+                                        let _ = block_on(s_node.publish(
+                                            TOPIC_CUBE,
+                                            xmbl_identity::jsjson::stringify(&body).into_bytes(),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Err(TryRecvError::Lagged(_)) => continue,
+                Err(TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(5)),
+                Err(TryRecvError::Closed) => break,
+            }
+        }
+    });
+
+    let master_path = root.join(".xmbl/keys/xmbl-master.key");
+    let _master = xmbl_identity::keystore::ensure_master_key(Some(&master_path)).unwrap();
+    let roles = json!({
+        "storage": true,
+        "compute": false,
+        "validate": false,
+        "lead": false,
+        "contracts": false,
+        "relay": false
+    });
+
+    let id_a = root.join("keys/nodea/xmbl.json");
+    xmbl_identity::keystore::ensure_identity_at_path(
+        &id_a,
+        Some(&master_path),
+        "2026-01-01T00:00:00.000Z",
+    )
+    .unwrap();
+    let mut cfg_a: Value = serde_json::from_str(
+        &std::fs::read_to_string(write_config(&root, "a", roles.clone())).unwrap(),
+    )
+    .unwrap();
+    cfg_a["identity_path"] = json!(id_a.display().to_string());
+    cfg_a["bootstrap_peers"] = json!([seeder_addr]);
+    let cfg_a_path = root.join("a.json");
+    let sock_a = root.join("a/node.sock");
+    let lock_a = root.join("a.lock");
+    std::fs::write(&cfg_a_path, cfg_a.to_string()).unwrap();
+
+    // Configure a short write timeout (1s) and stream cap (4s) on node_a so stalled readers
+    // hit the write timeout deterministically inside the test window.
+    let mut cmd_a = node_cmd(&cfg_a_path, &lock_a, "start");
+    cmd_a
+        .env("HOME", &root)
+        .env("XMBL_MDNS", "0")
+        .env("XCS_SYNC", "1")
+        .env("XCS_SYNC_DIGEST_MS", "500")
+        .env("XCS_SYNC_STREAM_WRITE_TIMEOUT_MS", "1000")
+        .env("XCS_SYNC_STREAM_MAX_MS", "4000");
+    let node_a = start_cmd(cmd_a, &sock_a);
+
+    let until = Instant::now() + Duration::from_secs(60);
+    loop {
+        if ok(&sock_a, json!({ "op": "list_cube_keys" }))["count"].as_u64()
+            == Some(TOTAL_CUBES as u64)
+        {
+            break;
+        }
+        assert!(Instant::now() < until, "timed out seeding node_a");
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    let addr_a = ok(&sock_a, json!({ "op": "addrs" }))["addrs"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let digest_a = ok(&sock_a, json!({ "op": "list_cube_keys" }))["set_digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    stop_seeder.store(true, Ordering::Relaxed);
+    seeder.shutdown();
+    let _ = seeder_thread.join();
+
+    // 2. Spawn 4 stalled peers that open 2 streams each (8 streams total = 100% of server permits),
+    // send a 16-cube batch request (~550 KiB reply > 256 KiB yamux window), and NEVER read a byte.
+    let batch_ids: Vec<&str> = all_meta
+        .iter()
+        .take(16)
+        .map(|(id, _)| id.as_str())
+        .collect();
+    let batch_req = serde_json::to_vec(&json!({ "op": "cubes", "ids": batch_ids })).unwrap();
+    let mut stalled_nodes = Vec::new();
+    let mut pinned_streams = Vec::new();
+    for _ in 0..4 {
+        let p = NetNode::start(
+            Keypair::generate_ed25519(),
+            NodeOptions {
+                listen: vec![],
+                mdns: false,
+                ..NodeOptions::default()
+            },
+        )
+        .unwrap();
+        for _ in 0..2 {
+            let (mut s, _) = block_on(p.open_stream(&addr_a, CUBE_SYNC_PROTOCOL)).unwrap();
+            block_on(write_frame(&mut s, &batch_req)).unwrap();
+            // Intentionally hold `s` open and NEVER read from it.
+            pinned_streams.push(s);
+        }
+        stalled_nodes.push(p);
+    }
+
+    // 3. Boot honest empty `node_b` while all 8 stalled streams are held open without reading.
+    // `node_a`'s write_frame timeout (1s) must reclaim permits so `node_b` catches up cleanly over stream.
+    let id_b = root.join("keys/nodeb/xmbl.json");
+    xmbl_identity::keystore::ensure_identity_at_path(
+        &id_b,
+        Some(&master_path),
+        "2026-01-01T00:00:00.000Z",
+    )
+    .unwrap();
+    let mut cfg_b: Value =
+        serde_json::from_str(&std::fs::read_to_string(write_config(&root, "b", roles)).unwrap())
+            .unwrap();
+    cfg_b["identity_path"] = json!(id_b.display().to_string());
+    cfg_b["bootstrap_peers"] = json!([addr_a]);
+    let cfg_b_path = root.join("b.json");
+    let sock_b = root.join("b/node.sock");
+    let lock_b = root.join("b.lock");
+    std::fs::write(&cfg_b_path, cfg_b.to_string()).unwrap();
+
+    let mut cmd_b = node_cmd(&cfg_b_path, &lock_b, "start");
+    cmd_b
+        .env("HOME", &root)
+        .env("XMBL_MDNS", "0")
+        .env("XCS_SYNC", "1")
+        .env_remove("XCS_SYNC_DIGEST_MS")
+        .env_remove("XCS_SYNC_MAX_INFLIGHT");
+    let node_b = start_cmd(cmd_b, &sock_b);
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let r = ok(&sock_b, json!({ "op": "list_cube_keys" }));
+        if r["count"].as_u64() == Some(TOTAL_CUBES as u64) {
+            assert_eq!(r["set_digest"].as_str(), Some(digest_a.as_str()));
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "stalled readers blocked honest node_b catch-up (got {}): {}",
+            r["count"],
+            ok(&sock_b, json!({ "op": "debug.mem" }))
+        );
+        std::thread::sleep(Duration::from_millis(150));
+    }
+
+    let dbg_b = ok(&sock_b, json!({ "op": "debug.mem" }));
+    assert!(
+        dbg_b["cube_sync"]["stats"]["streamCubesFetched"]
+            .as_u64()
+            .unwrap_or(0)
+            >= TOTAL_CUBES as u64,
+        "expected honest node_b to catch up over /xmbl/cube-sync/1.0.0 after write timeout reclaimed permits: {dbg_b}"
+    );
+
+    drop(pinned_streams);
+    for p in stalled_nodes {
+        p.shutdown();
+    }
+    assert_eq!(run(&cfg_b_path, &lock_b, "stop").status.code(), Some(0));
+    assert_eq!(node_b.exit_code(Duration::from_secs(15)), Some(0));
+    assert_eq!(run(&cfg_a_path, &lock_a, "stop").status.code(), Some(0));
+    assert_eq!(node_a.exit_code(Duration::from_secs(15)), Some(0));
+    let _ = std::fs::remove_dir_all(&root);
+}
