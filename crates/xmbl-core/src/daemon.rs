@@ -90,10 +90,8 @@ pub const NETWORK_ENV_DEFAULTS: [(&str, &str); 2] =
 
 /// The xmbl network's published seed nodes: where a node whose config names no `bootstrap_peers` dials first.
 /// `XMBL_BOOTSTRAP_PEERS` (comma-separated multiaddrs) replaces the list; set empty, it means no seeds.
-pub const PUBLISHED_SEEDS: [&str; 2] = [
-    "/ip4/173.255.233.69/tcp/4001/p2p/12D3KooWNZQ1moobpYd44FBKLqj23JcDqTQa4Yp2J5U1BtthyEbV",
-    "/ip4/3.107.157.5/tcp/4001/p2p/12D3KooWPPKfmdTwdXfGJXH2fNowKUZNeX63c4paggXXSchfVaHx",
-];
+pub const PUBLISHED_SEEDS: [&str; 1] =
+    ["/ip4/173.255.233.69/tcp/4001/p2p/12D3KooWFDF857ySmf1xGb9Mk3LPzCVPi6gGhavDCJfg9WpKoYd1"];
 
 /// Set each of [`NETWORK_ENV_DEFAULTS`] that the environment does not already set. Called once at `start`,
 /// before any thread exists.
@@ -1262,6 +1260,7 @@ impl Daemon {
                     let known = xmbl_networking::net::peer_of(a)
                         .is_some_and(|p| connected.contains(&p.to_string()));
                     if !known {
+                        eprintln!("xmbl-node: bootstrap dialing {a}");
                         let n = node.clone();
                         let a = a.clone();
                         let r = futures::executor::block_on(node.runtime().spawn(async move {
@@ -1910,7 +1909,7 @@ mod tests {
             bootstrap_peers(&none, Some("")).is_empty(),
             "XMBL_BOOTSTRAP_PEERS empty: no seeds"
         );
-        let one = "/ip4/10.0.0.1/tcp/4001/p2p/12D3KooWNZQ1moobpYd44FBKLqj23JcDqTQa4Yp2J5U1BtthyEbV";
+        let one = "/ip4/10.0.0.1/tcp/4001/p2p/12D3KooWFDF857ySmf1xGb9Mk3LPzCVPi6gGhavDCJfg9WpKoYd1";
         assert_eq!(
             bootstrap_peers(&none, Some(&format!(" {one} ,junk,/ip4/1.2.3.4/tcp/1"))),
             [one]

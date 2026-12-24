@@ -5,8 +5,7 @@
     "/ip4/0.0.0.0/tcp/0"
   ],
   "bootstrap_peers": [
-    "/ip4/173.255.233.69/tcp/4001/p2p/12D3KooWNZQ1moobpYd44FBKLqj23JcDqTQa4Yp2J5U1BtthyEbV",
-    "/ip4/3.107.157.5/tcp/4001/p2p/12D3KooWPPKfmdTwdXfGJXH2fNowKUZNeX63c4paggXXSchfVaHx"
+    "/ip4/173.255.233.69/tcp/4001/p2p/12D3KooWFDF857ySmf1xGb9Mk3LPzCVPi6gGhavDCJfg9WpKoYd1"
   ],
   "announce_addrs": [],
   "roles": {
